@@ -2,12 +2,14 @@
 
 本文记录已经确认的产品/架构方向，以及仍待讨论的问题。只有明确标记为“Accepted”的条目才视为已决定。
 
+> 修订：2026-12-20 依据定位收敛结论（见 DISCUSSION_LOG）与“协调系统 + Agent 双重身份”的确认，对 Accepted 区做了校准，并新增 DEC-009 起各条。
+
 ## Accepted
 
 ### DEC-001：产品定位为异构 Agent 协调中枢
-- 状态：Accepted
-- 决定：系统面向多个独立 Agent、并行会话与执行工具，负责自主规划、调度、状态跟踪、上下文交接、异常处理和结果汇总。
-- 原因：核心问题是跨 Agent、跨会话的协调与长期运行，而不是再造一个通用执行 Agent。
+- 状态：**Superseded by DEC-009**（原 Accepted）
+- 原决定：系统面向多个独立 Agent、并行会话与执行工具，负责自主规划、调度、状态跟踪、上下文交接、异常处理和结果汇总。
+- 废弃原因：其中“自主规划、任务拆解”属于可下放给外部 Agent 的通用能力，与 DISCUSSION_LOG §2.1、§4.1 冲突。保留部分（状态跟踪、上下文交接、异常处理、结果汇总）见 DEC-009。
 
 ### DEC-002：Coordinator 不替代专业执行者
 - 状态：Accepted
@@ -33,24 +35,82 @@
 - 状态：Accepted
 - 决定：先验证规划、分配、会话交接、状态跟踪和恢复，再逐步提高自主化程度。
 - 原因：避免为了“多 Agent”堆砌角色或过早追求全自动化。
+- 备注：其中“规划、分配”按 DEC-009 收窄为“工作项登记与资源选择/切换”。
+
+### DEC-009：定位收敛为“工作连续性与失效转移中枢”
+- 状态：Accepted（2026-12-20）
+- 决定：ACC 的核心资产是**工作状态的持久化与失效转移**（可类比 checkpoint + failover 控制器），不是任务图或调度优化器。规划、拆解、编码、测试、审查一律下放给外部 Agent。任务图若保留，只用于表达“多个 Attempt 归属于同一工作目标”，不作为调度优化对象。
+- 原因：单个 Agent 已能独立完成的工作不需要 ACC；ACC 的不可替代性来自跨执行者、跨会话、跨模型、跨环境的连续性。
+
+### DEC-010：ACC 的双重身份——协调系统（Control Plane）+ Agent
+- 状态：Accepted（2026-12-20）
+- 决定：项目同时按两个方面建设，二者缺一不可：
+  1. **协调系统面**：对外部异构 Agent 做登记、观察、存活判定、交接、资源切换、审计的“控制平面”。回答“外部的工作发生了什么、该不该接管、交给谁”。
+  2. **Agent 面**：ACC 自身是一个可被调用、有记忆、有决策、有工具、有权限边界的 Agent，以同伴身份参与协作。回答“用户或其他 Agent 找到 ACC 时，它如何理解请求、调用协调能力、给出结果”。
+- 关系：协调能力是 Agent 面的工具；Agent 面是协调系统的交互界面与智能层。两面共用同一套领域模型、事件账本和适配层。
+- 约束：确定性内核 + 智能外壳。状态判定、存活检测、路由、幂等与恢复由确定性逻辑完成；LLM 仅用于语义任务（交接包生成/摘要、歧义分类、自然语言交互），且不依赖持续 LLM 轮询。
+
+### DEC-011：Session 分两类——Managed 与 External
+- 状态：Accepted（2026-12-20）
+- 决定：领域对象 Session 增加 `managed_by`：
+  - **Managed**：由 ACC 拉起的执行会话（如 `traecli acp serve`、`doubao -p/--resume` 子进程）。进程退出、stdout 关闭、协议报错均为可信的显式信号，生命周期可控。
+  - **External**：用户自己在 IDE/桌面端打开的会话（如 TRAE IDE 窗口对话、豆包工作桌面端会话）。ACC 只能登记、观察（若有接口）与人工桥接，不能仅凭时间阈值判定其失效。
+- 原因：两类会话的可得信号与可控程度根本不同；不区分会导致“把不可控会话当可控”或“把进程退出误判为任务失败”。
+
+### DEC-012：首批被协调对象与接入形态
+- 状态：Accepted（2026-12-20）
+- 决定：Phase 1 首批接入 **豆包工作（豆包 CLI）** 与 **TRAE（TRAE CLI，ACP）**；Codex、Cursor 排后。接入形态优先级：
+  1. ACP（`traecli acp serve`，ACC 作为 ACP Client；也适用于 Codex/Cursor 等已提供 ACP 的 Agent）
+  2. CLI 子进程（`doubao --list` / `doubao --resume <session-id> -p` / `doubao -p`）
+  3. 人工桥接（External Session 的默认降级路径）
+- 命名约定：文档中的“豆包工作”统一写作“豆包工作（豆包 CLI）”，**不再使用“WorkBuddy”指代**，避免与腾讯 WorkBuddy AI 混淆。
+- 原因：公开文档显示这两者已提供程序化入口；TRAE CLI 的 ACP 能力覆盖新建/列出/续接/分叉/取消/换模型/用量上报，是当前最完整的目标。
 
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
 - 状态：Proposed
-- 候选：Python + FastAPI、LangGraph 或自建 Coordinator、PostgreSQL、pgvector、WebSocket、React + TypeScript、MCP、自定义 Adapter；Redis/Celery 视需求引入。
-- 尚未决定：需要基于运行模式、可恢复性、复杂度和部署成本做验证。
+- 候选：Python + FastAPI、自建确定性 Coordinator（状态机 + 定时器 + 幂等 step）、SQLite（WAL）起步、PostgreSQL 视规模升级、WebSocket / SSE、React + TypeScript、MCP 与 ACP SDK。
+- 新增依据：ACP 官方 SDK 覆盖 TypeScript、Rust、Python、Kotlin；若直接复用 Concord（Node/TypeScript）的 Relay/Codex 代码，TypeScript 成本更低。
+- 尚未决定：运行模式、语言与部署形态需通过 Spike 验证。
 
 ### DEC-008：GitHub 项目管理方式
 - 状态：Proposed
 - 候选：GitHub Projects 管理看板与路线图；Issues 跟踪需求、缺陷和技术任务；仓库 Markdown 保存长期文档；PR 管理代码交付。
 - 尚未决定：看板字段、状态流和版本里程碑需在实际配置时确认。
 
+### DEC-013：协议分工——ACP / MCP / Agent Skills / A2A / AG-UI
+- 状态：Proposed（待 Spike 后确认）
+- 倾向：
+  - **ACP**：控制外部 Agent 会话的默认协议（南北向控制面）。
+  - **MCP**：工具接入与暴露（ACC 既做 MCP Client 调工具，也做 MCP Server 把协调能力开放给宿主 Agent）。
+  - **Agent Skills（SKILL.md）**：ACC 作为 Agent 的轻量分发形态，让豆包 CLI、TRAE、Codex、Claude Code 等宿主加载同一份“使用说明 + 调用脚本”。
+  - **A2A**：作为 ACC 的对等身份对外暴露（Agent Card、任务生命周期、流式/推送）；本地单用户阶段优先级低，跨组织/远程 Agent 时再启用。
+  - **AG-UI**：工作台与 Agent 面交互的可选事件协议（共享状态、流式消息、工具调用事件）。
+- 尚未决定：哪些入口在 V0.1 真正落地（见 ROADMAP）。
+
+### DEC-014：领域模型补齐 Attempt / Handoff / Artifact / Effect
+- 状态：Proposed
+- 候选：在 Project / Task / Session / Agent / Workspace / Event 基础上增加：
+  - **Attempt**：ACC 视角的一次执行尝试，带 attempt_no、generation/fencing token，防止迟到写入覆盖新接手者。
+  - **Handoff**：一等对象，生命周期 draft → delivered → acknowledged → verified；产物同时提供结构化 JSON 与可粘贴的 Markdown。
+  - **Artifact**：可验证产物（branch+commit、patch、PR、文件集、测试报告），带来源与版本。
+  - **Effect / Intent 账本**：有副作用动作执行前登记 intent、执行后登记 outcome，outcome 未知不得自动重试。
+- 尚未决定：字段细节与是否全部进入 V0.1。
+
+### DEC-015：运行模式——事件溯源 + 确定性状态机
+- 状态：Proposed
+- 候选：Event log 为唯一真相源（append-only，带 actor、attempt、fence、causation_id）；current state 为可重建投影；Coordinator 为持久化状态机 + 定时器 + 幂等 step；交接包也是投影。起步不引入 Redis/Celery。
+- 尚未决定：是否在后期引入 Temporal 等持久化执行引擎。
+
 ## 待讨论问题
 
+- Agent 面在 V0.1 的落地形态：先做 Skill + MCP Server，还是先做独立 Agent 进程？ACC 自己的 LLM 由谁提供（宿主模型 vs 自有模型）？
+- ACC 以“团队同事”（如豆包工作伙伴/AI 同事）身份存在时的权限、记忆与审批边界。
 - Coordinator 的持久化运行与恢复机制。
-- Task / Session 关系及执行轮次模型。
+- Task / Session / Attempt 关系及执行轮次模型。
 - Agent 能力声明与调度评分方式。
 - 资源冲突检测与隔离粒度。
 - 记忆数据结构、来源追踪和过期策略。
 - 自动执行与人工审批的风险边界。
+- 豆包 CLI 的事件流格式、退出码与额度耗尽表现；TRAE CLI 权益与桌面 IDE 会话的可接续范围。
