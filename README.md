@@ -10,6 +10,7 @@ ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。
 
 ## 文档导航
 
+- [代码复用与移植清单](docs/CODE_REUSE_PLAN.md)
 - [讨论归档：ACC 的职责边界与核心价值](docs/DISCUSSION_LOG.md)
 - [产品需求文档](docs/PRD.md)
 - [架构设计草案](docs/ARCHITECTURE.md)
