@@ -59,27 +59,40 @@ ACC 同时是两样东西，缺一不可：
 
 ### 3.2 Agent 面（Agent Runtime）
 
-Agent 面是“操作协调系统的那个智能体”，由四部分组成：
+Agent 面是“操作协调系统的那个智能体”。按 DEC-017，它采用**单内核、双入口**：一个确定性内核，Skill 与 MCP 两个并行入口，不自建 LLM 循环。
 
-- **Agent Loop**：perceive（事件 / 信号 / 用户或他方 Agent 的请求）→ decide（确定性规则优先，LLM 兜底）→ act（调用 Toolbelt）→ remember（写记忆与事件）。
+- **内核（`acc` CLI + 本地存储）**：协调能力的唯一实现；工具输入输出用同一份 JSON schema 定义，生成 CLI 子命令与 MCP tools 两套壳。
 - **Memory**：项目级记忆、工作项上下文、交接摘要；区分事实 / 自述 / 推断 / 未知，带来源、时间与可信度。
-- **Toolbelt**：把 3.1 的协调能力包装成工具（登记会话、查询状态、生成交接包、发起续接、读取额度、登记 intent 等），默认以 MCP tools 形式暴露。
-- **Surfaces（对外入口，单内核、多入口）**：
-  1. **Agent Skill（SKILL.md）**——最轻量；宿主 Agent（豆包 CLI、TRAE、Codex、Claude Code 等）加载同一份说明与脚本，用宿主模型驱动 ACC 的 CLI/MCP。此模式下 ACC 不需要自己的 LLM。
-  2. **MCP Server**——把协调能力开放给任意 MCP 宿主（豆包工作“自定义连接器”支持 HTTP / STDIO，可直接接入）。
-  3. **A2A Server（预留）**——以 Agent Card 声明能力，供远程/跨组织的对等 Agent 委派任务。
-  4. **ACP Agent（可选）**——反向实现 ACP Agent 侧，使 ACC 能作为外部智能体出现在 IDE 中（优先级最低）。
-  5. **Workbench / CLI**——人直接使用的入口。
+- **决策逻辑**：perceive（事件 / 信号 / 用户或他方 Agent 的请求）→ decide（确定性规则优先；语义判断交给在场的宿主模型或模板）→ act（调用 3.1 / 3.4 的协调能力）→ remember（写记忆与事件）。
+- **两个 P0 入口（并行）**：
+  1. **Agent Skill（SKILL.md + 脚本）**——默认入口。宿主 Agent（豆包 CLI、TRAE、Codex 等）加载同一份“说明书”：何时想到 ACC、调用哪条 `acc` 命令、按什么格式汇报。渐进披露，平时只占 name + description，最省配额；适合能装 Skill 且能跑命令的宿主。
+  2. **MCP Server（stdio / HTTP）**——结构化入口。把同一组能力注册为类型化工具，适合只能配连接器的宿主（豆包工作「自定义连接器」）或需要可靠函数调用的场景。
+- **预留入口**：A2A Server（Agent Card，对等委派）、ACP Agent（出现在 IDE 中的外部智能体）、Workbench / 人工 CLI。
+- **运行模式**：仅 **Embedded**（借宿主模型，零额外 Token；同时承担“推送型通道”——Agent 在检查点把状态与交接包写回 ACC，标注为“Agent 自述”）。
 
-Agent 面的运行模式：
-- **Embedded（寄生式智能）**：作为 Skill / MCP 被宿主加载，理解与表达由宿主模型完成，零额外 Token。**免费套餐基线下的默认且唯一形态（DEC-016）**；同时承担“推送型通道”——Agent 在工作检查点把状态与交接包写回 ACC。
-- **Standalone（独立进程 + 自有模型）**：需要自备模型或 API Key，免费基线下取消/后置，不进入 V0.1。
+**三个候选方向的裁决（DEC-017）**：
+
+| 方向 | 裁决 | 理由 |
+|---|---|---|
+| ① 手动接 API 模型（自建 LLM 循环） | **不列入路线图** | 自付 API Key 违反 DEC-016；变成“又一个通用 Agent”，与 DEC-009 冲突；所需的语义判断由宿主模型或模板完成即可 |
+| ② 宿主 Agent + MCP 连接 | **P0 入口之一** | 类型化、可靠；豆包工作等连接器型宿主唯一可用形态 |
+| ③ 单纯 Skill | **P0 入口之一（默认）** | 最省配额、兼容面最广、实现成本最低 |
+
+**自主性从哪里来**：不需要自建模型。若 Phase 3 需要无人值守巡检，优先评估“调度器 + 免费宿主 CLI 无头模式（如 `doubao -p`、`codex exec`）借脑”——由宿主 CLI 的模型执行 ACC Skill，仍零 API Key；只有在借脑不可行且用户明确接受付费时，才重新评估自带模型。
+
+**Skill 的已知局限**（由 MCP 与工作台补位）：触发依赖模型判断、每条命令可能要宿主过权限审批、输出是文本而非类型化结构。
 
 面向免费套餐的宿主机形态（待实测确认）：豆包工作「自定义连接器」（MCP，HTTP / STDIO）；TRAE（桌面端，免费版支持 Skills / MCP / 自定义智能体）。
 
 ### 3.3 共享底座
 
 Event Store（append-only）+ 领域状态投影 + Artifact Store + SQLite（WAL）起步。Event log 为唯一真相源；重启后由事件重建状态。
+
+### 3.4 工具 schema（单一事实来源）
+
+- 每个协调操作定义一次：`name`、`description`、`input schema`、`output schema`、风险级别（是否需审批）。
+- 生成物：`acc <subcommand>` CLI 入口（供 Skill 脚本调用）与 MCP tool（供 MCP Server 暴露）。
+- 候选工具清单（V0.1）：`acc_status`、`acc_list_sessions`、`acc_register_workitem`、`acc_handoff_prepare`、`acc_handoff_ack`、`acc_resume`、`acc_record_intent`、`acc_quota`。
 
 ## 4. 核心运行闭环
 
@@ -98,7 +111,7 @@ Event Store（append-only）+ 领域状态投影 + Artifact Store + SQLite（WAL
 1. 收到请求：来自人（对话/工作台）、宿主 Agent（Skill/MCP 工具调用）或对等 Agent（A2A）。
 2. 理解意图：查询状态、请求接管、登记工作、查询进度、请求审批等。
 3. 查询领域状态与记忆 → 用确定性规则给出结论或动作；语义性判断用 LLM，输出落到枚举值。
-4. 调用 Toolbelt 执行动作（必要时触发 4.1 的协调闭环），受 Policy & Approval 约束。
+4. 调用 3.4 的工具（CLI 或 MCP）执行动作（必要时触发 4.1 的协调闭环），受 Policy & Approval 约束。
 5. 写入记忆与事件，以结构化 + 可读形式回复。
 
 ### 4.3 两面的交汇点
