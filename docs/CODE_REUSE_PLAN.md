@@ -81,10 +81,10 @@ ACH 更适合复用状态包格式和校验思路，不适合把它的完整 Har
 | [schemas/bindings.schema.json](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/schemas/bindings.schema.json) | 评估复用 | 将任务/状态包与实际路径、资源绑定 |
 | [assets/state-templates/current-goal.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/assets/state-templates/current-goal.template.md) | 作为可选字段参考 | 保存原始目标，不让 ACC 重新规划 |
 | [assets/state-templates/confirmed-constraints.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/assets/state-templates/confirmed-constraints.template.md) | 作为可选字段参考 | 保留接手者必须遵守的约束 |
-| [assets/state-templates/decisions.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a029ebcb1f066b/assets/state-templates/decisions.template.md) | 作为可选字段参考 | 保留已确认决定及来源 |
-| [assets/state-templates/pending-items.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a029ebcb1f066b/assets/state-templates/pending-items.template.md) | 作为可选字段参考 | 保留未完成事项 |
-| [assets/state-templates/active-context.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a029ebcb1f066b/assets/state-templates/active-context.template.md) | 仅在复杂交接时使用 | 补充当前活动路线、产物、阻塞和下一步读取信息 |
-| [assets/state-templates/artifact-provenance-index.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a029ebcb1f066b/assets/state-templates/artifact-provenance-index.template.md) | 选择性使用 | 追踪交接产物的来源 |
+| [assets/state-templates/decisions.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/assets/state-templates/decisions.template.md) | 作为可选字段参考 | 保留已确认决定及来源 |
+| [assets/state-templates/pending-items.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/assets/state-templates/pending-items.template.md) | 作为可选字段参考 | 保留未完成事项 |
+| [assets/state-templates/active-context.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/assets/state-templates/active-context.template.md) | 仅在复杂交接时使用 | 补充当前活动路线、产物、阻塞和下一步读取信息 |
+| [assets/state-templates/artifact-provenance-index.template.md](https://github.com/bagbag16/agent-continuity-harness/blob/af8777948126cdfa79b208ee11a069ebcb1f066b/assets/state-templates/artifact-provenance-index.template.md) | 选择性使用 | 追踪交接产物的来源 |
 
 ### 4.2 ACC 应采用的最小交接包
 
