@@ -25,7 +25,8 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 当前讨论基线
 
-- 外部 Agent（首批为豆包工作（豆包 CLI）与 TRAE（TRAE CLI，ACP）；Codex、Cursor 排后）承担可独立完成的专业任务。
+- **免费套餐基线（DEC-016）**：所有被协调 Agent 与 ACC 自身按免费套餐权限设计——不假设付费/企业权益（TRAE CLI、OpenAPI、AI 同事等），ACC 不自备 LLM API Key；额度耗尽是常态。首批 Managed 目标为 Codex CLI（ChatGPT Free），豆包 CLI 视免费可用性而定，TRAE 降为 External-only（人工桥接 / Skill 推送）。
+- 外部 Agent（首批为 Codex CLI 与豆包工作（豆包 CLI）；TRAE、Cursor 随后）承担可独立完成的专业任务。
 - ACC 的核心资产是工作状态的持久化与失效转移，不重复外部 Agent 的规划与执行能力（DEC-009）。
 - ACC 同时按“协调系统 + Agent”两个方面建设（DEC-010）。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。

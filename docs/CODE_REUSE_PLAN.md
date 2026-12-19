@@ -1,7 +1,7 @@
 # 代码复用与移植清单
 
 > 状态：候选清单 / 尚未批准开始代码移植  
-> 日期：2026-12-19（2026-12-20 修订：统一“豆包工作（豆包 CLI）”命名，新增 TRAE 接入，按 DEC-012 调整接入形态）  
+> 日期：2026-12-19（2026-12-20 修订：统一“豆包工作（豆包 CLI）”命名，新增 TRAE 接入，按 DEC-012 调整接入形态；再按 DEC-016 免费套餐基线重排优先级）  
 > 目的：在保留原生 Agent、原生账号与订阅额度的前提下，识别 ACC 可以直接复用、适配或仅参考的现有实现。  
 > 本文是源码审查清单，不是把候选项目整套引入 ACC 的决定。
 
@@ -10,6 +10,7 @@
 ## 1. 当前已确认的约束
 
 1. **原生 Agent 优先**：Cursor、Codex、豆包工作、TRAE 等继续运行在各自原生产品、账号、订阅与工作环境中。ACC 不得要求它们迁移到 ACC 自己托管的 Harness。
+1.5 **免费套餐基线（DEC-016）**：所有被协调 Agent 与 ACC 自身一律按免费套餐权限设计，不依赖付费订阅、企业版或付费 API Key；接入面以免费版真实可用的为准。
 2. **ACC 低消耗**：基础状态跟踪、事件记录、超时检测、重试与路由优先使用本地确定性逻辑；不得依赖持续 LLM 轮询。
 3. **协调与接续，不做项目经理**：不重新实现项目规划、通用任务拆解、代码执行、测试、审查等 Agent 自身已有能力。
 4. **能力按接入对象声明**：不能因为一个 Agent 支持创建任务，就推断它支持列出、恢复、暂停、继续或接管任意既有 Session。
@@ -123,15 +124,16 @@ OpenMA 的运行时源码与其自有 Session、EventLog、Sandbox、Execution S
 
 这部分不是代码搬运，而是 ACC 自己实现的适配器。不得把云端托管接口误认为本地原生 Session 接口。
 
-| 接入对象 | 接入形态 | ACC 角色 | 可复用来源 | 当前明确边界 / 待验证项 |
-|---|---|---|---|---|
-| **TRAE（首批）** | **TRAE CLI + ACP**：`traecli acp serve`（stdin/stdout 逐行 JSON-RPC，ACP v1） | **ACP Client**，拉起并拥有子进程（Managed Session） | ACP 官方 SDK（TypeScript `@agentclientprotocol/sdk`、Rust `agent-client-protocol`、Python、Kotlin）；Trae 扩展 `_meta` 仅按需读取，未知字段必须忽略 | 已文档化：`session/new / list / load / resume / fork / close / prompt`、`session/cancel`、steering、`set_mode`（default/plan/auto/bypass_permissions）、`set_config_option`（mode/model/reasoning effort）、`usage_update`、`request_permission`、`elicitation`。限制：一个 session 同时只允许一个未完成 prompt（busy 需处理）；`session/load|resume` 需提供 cwd 与 MCP 列表；session id 等均为 opaque；能力以 `initialize` 实际返回为准。**待验证**：TRAE CLI 权益（官方说明为面向企业旗舰版，个人桌面端终端 ≠ CLI 权益）；桌面 IDE 会话是否可被 ACP 接续（`session/list` 含 ACP/CLI/VS Code 等来源，但 IDE 窗口对话未见说明） |
-| **豆包工作（首批）** | **豆包 CLI + 子进程**：`doubao --list`、`doubao --resume <session-id> -p "<prompt>"`、`doubao -p`、`-C <dir>`、`--model`、`--effort`、`--permission-mode` | 子进程调用方（Managed Session） | 无现成适配代码；新写轻量 CLI Adapter；ACP 不适用（文档未提供 ACP） | 已文档化：列出历史会话 ID/标题、继续指定会话、指定模型与工作目录、权限模式 `ask_always / ask_risky / always_allow`。**待验证**：非交互模式事件流是否为逐行结构化事件、退出码语义、额度/积分耗尽时的表现、`--service-start` 后台服务能否被程序发现与派发。**边界**：只能管 CLI 会话；桌面端会话与云端任务不可控。原提到的 “Local Assistant Open API” 在公开帮助中心未找到对应文档，降级为待核实项 |
-| Codex | 原生 App Server，使用用户现有 Codex 登录态；亦可经 ACP 适配（`codex-acp`） | ACP Client 或 App Server Client | Concord Codex Client、Notifications、Adapter | 先验证读取已有 Thread、resume、turn/start/steer、额度读取及断线重连；不额外使用 API Key |
-| Cursor CLI | 原生 CLI；ACP：`cursor-agent acp` | ACP Client | Concord 中 PushPromptSession 仅可参考 | 已有 CLI Session 与持久化任务能力；外部向运行中 Session 注入、统一状态和额度接口需实测 |
-| Cursor Desktop | 暂不承诺自动接管 | 无 | 无 | 不假设 CLI 可以恢复 IDE 对话；无稳定公开桥接证据时只能人工桥接或提示用户 |
+| 接入对象 | 免费套餐下的事实（DEC-016） | 接入形态 | ACC 角色 | 可复用来源 | 当前明确边界 / 待验证项 |
+|---|---|---|---|---|---|
+| **Codex（首批首选）** | ChatGPT Free 已包含 Codex（CLI / IDE 扩展 / 桌面端；**不含 Cloud**，限额较低，滚动 5 小时窗口） | 原生 App Server（用户现有 Codex 登录态）；或 ACP 适配 `codex-acp` | ACP Client / App Server Client（Managed Session） | Concord Codex Client、Notifications、Adapter；ACP 官方 SDK | 先验证读取已有 Thread、resume、turn/start/steer、额度读取及断线重连；不额外使用 API Key。**待验证**：Free 套餐下 `codex-acp` / App Server 可用性与限额表现 |
+| **豆包工作（首批备选）** | 免费版有每日签到额度（200/日、周一翻倍，30 天累计 8800，有效期 30 天；新用户 30 天体验），低消耗任务有免费机制；免费额度不含生视频与 Pro 模型。**豆包 CLI 在免费账号下是否可用未文档化** | A. 豆包 CLI + 子进程：`doubao --list`、`doubao --resume <session-id> -p`、`-p`、`-C`、`--model`、`--effort`、`--permission-mode`；B. 豆包工作桌面端「自定义连接器」（MCP，HTTP / STDIO）接入 ACC | A：子进程调用方（Managed）；B：External + 推送型 | 无现成适配代码；新写轻量 CLI Adapter + MCP Server | 已文档化：列出历史会话、续接、指定模型/目录、权限模式 `ask_always / ask_risky / always_allow`。**待验证**：① 免费账号能否用 `doubao` CLI；② 非交互输出是否为逐行结构化事件、退出码语义、额度耗尽表现；③ `--service-start` 能否被程序发现；④ 自定义连接器在免费版是否可用。**边界**：桌面端会话与云端任务不可控 |
+| **TRAE（免费基线下降级为 External-only）** | **TRAE CLI / OpenAPI / Admin API 仅企业旗舰版（259 元/席/月，3 席起）；免费个人版只有桌面端 / 网页 / 移动端**。国内免费版 500 积分/月、全部功能可用、2 个云端任务并发；国际站 Free 仅 Auto 模式、不含 SOLO | A. 人工桥接；B. 在 TRAE 内装载 ACC Skill / MCP（若免费版支持）→ 宿主 Agent 主动推送检查点 | External + 推送型 | 无程序化适配器。ACP 路径（`traecli acp serve`：`session/new / list / load / resume / fork / close / prompt`、`cancel`、steering、`set_mode`、`set_config_option`、`usage_update`、`request_permission`）**仅在获得企业旗舰版权限后启用**，代码可预留 | 免费版边界：不能拉起、不能读取、不能续接会话。**待验证**：TRAE 免费个人版 Skills / MCP 是否可用；桌面 IDE 会话能否人工接续（复制交接包进新对话） |
+| Cursor CLI | Free 有有限 Agent / Chat 用量、不含第三方模型、不含云端 Agent；社区反馈 CLI 与编辑器共享同一份少量额度，长会话数分钟即耗尽 | 原生 CLI；ACP：`cursor-agent acp` | ACP Client（Managed，额度极小） | Concord 中 PushPromptSession 仅可参考 | 只作“额度耗尽 → 交接”场景的验证对象；外部向运行中 Session 注入、统一状态和额度接口需实测 |
+| Cursor Desktop | 同上；桌面端无稳定外部桥接 | 人工桥接 | External | 无 | 不假设 CLI 可以恢复 IDE 对话 |
 
-> 以上 TRAE 与豆包 CLI 的“已文档化”来自 2026-12-20 查阅的官方公开文档（见 RESEARCH_DUAL_ASPECTS.md 第 7 节来源），尚未在本机实测。
+> 表中“免费套餐下的事实”来自 2026-12-20 查阅的官方文档、定价页与公开报道（见 RESEARCH_DUAL_ASPECTS.md 第 6 节），尚未在本机实测。
+> 接入优先级（DEC-016 修订）：**Codex CLI（Managed）→ 豆包 CLI（若免费可用，Managed）→ 豆包工作自定义连接器 / TRAE Skill 推送（External+Push）→ 人工桥接**。TRAE CLI ACP 作为获得企业权益后的预留路径保留在文档中。
 
 ### 接入能力必须逐项声明（四级：observe / steer / resume / replace）
 
@@ -162,71 +164,75 @@ Concord 当前 package.json 声明 Node.js `>=22.12`，使用 pnpm、TypeScript�
 
 评估标准按总运行复杂度和维护成本，而不是只比较代码行数。ACC 低消耗要求首先针对持续 LLM 消耗；本地进程、数据库和轮询也必须控制资源开销。
 
-## 8. 建议移植顺序与验收（2026-12-20 按 DEC-012 重排）
+## 8. 建议移植顺序与验收（2026-12-20 按 DEC-016 免费套餐基线重排）
 
-> 顺序调整：先做 TRAE（ACP 能力最全，ACC 只需实现 ACP Client）与豆包 CLI（子进程调用，成本最低），Codex/Cursor 后置。
+> 顺序调整：所有目标按免费套餐设计。**Codex CLI（免费）是首选 Managed 目标**；豆包 CLI 可用则第二；TRAE 免费版无 CLI/OpenAPI，降为 External-only；Cursor CLI 只作额度耗尽验证。TRAE ACP 路径保留为“获得企业旗舰版权限后”的预留项。
 
 ### M0：验证运行前提（不复制业务代码）
 
 - [ ] 固定上述三个上游 commit。
 - [ ] 记录 Concord 的完整依赖树、Node 版本和构建命令。
 - [ ] 跑通 Concord 自带的单元测试，确认基线可复现。
-- [ ] 检查 Codex App Server 当前版本和登录态要求。
-- [ ] 明确 ACC 进程如何安全发现本机原生 Agent，不读取或导出凭据。
 - [ ] 对每个候选文件记录直接依赖、内部调用方、测试文件和许可证声明。
-- [ ] 核实 `traecli` 是否可用及账号权益（官方说明 TRAE CLI 2.0 面向企业旗舰版），记录 `initialize` 实际返回的 `agentCapabilities`、`authMethods`。
-- [ ] 核实 `doubao` CLI 是否可用、登录态是否有效，记录 `doubao --help` 实际参数。
+- [ ] 明确 ACC 进程如何安全发现本机原生 Agent，不读取或导出凭据。
+- [ ] 核实 Codex CLI 在 ChatGPT Free 登录态下可用，记录版本、限额窗口与 `/status` 输出。
+- [ ] 核实 `doubao` CLI 在免费账号下是否可用、登录态是否有效，记录 `doubao --help` 实际参数。
+- [ ] 核实 TRAE 免费个人版是否可加载 Skills / MCP（不期望有 `traecli`）。
+- [ ] 核实豆包工作免费版是否可添加「自定义连接器」（MCP）。
 
-**退出条件：** 能确定最小可复用文件集合、两个首批目标的可运行前提，且不需要把 Concord 的项目管理/任务规划模型带入 ACC。
+**退出条件：** 能确定最小可复用文件集合、免费套餐下真实可用的接入面清单，且不需要把 Concord 的项目管理/任务规划模型带入 ACC。
 
-### M1：TRAE ACP Adapter Spike（ACC 作为 ACP Client）
+### M1：Codex CLI 接入 Spike（免费套餐，ACC 作为 ACP Client 或 App Server Client）
 
-- [ ] 以子进程启动 `traecli acp serve`，stdin/stdout 逐行 JSON-RPC；日志走 stderr。
-- [ ] 完成 `initialize`，以返回的 protocolVersion、capabilities、authMethods 为准，不硬编码模型/认证方式。
-- [ ] 验证 `session/new`、`session/list`、`session/prompt`，持续消费 `session/update`（而非只等最终响应）。
-- [ ] 验证 `session/load` 与 `session/resume` 的回放差异；验证 `session/fork`、`session/close`。
-- [ ] 验证 `session/request_permission` 与 `elicitation/create` 的审批回传。
-- [ ] 验证 `session/set_config_option` 切换 model / mode / reasoning effort（对应“同会话换模型续接”）。
-- [ ] 验证 `usage_update`、`session/cancel`、steering 与 busy 错误处理；验证子进程异常退出时的显式信号。
-- [ ] 明确边界：ACP 管的是 ACC 拉起的会话；桌面 IDE 窗口对话能否接续需实测记录。
+- [ ] 比较两条路径：`codex-acp` 适配器 vs 原生 Codex App Server，复用 Concord Codex Client / Notifications。
+- [ ] 以子进程方式发起会话，完成握手，以返回的 capabilities / authMethods 为准，不硬编码模型或认证方式。
+- [ ] 验证新建、列出、读取已有 Thread、resume、turn/start、steer。
+- [ ] 持续消费流式事件（而非只等最终输出）；区分“已送达 / 已开始执行 / 已完成 / 已取消 / 进程退出”。
+- [ ] 读取额度/限额信息；构造一次额度耗尽，记录其显式信号形态（错误码、提示文本、退出码）。
+- [ ] 验证“同会话换模型”或“新会话续接”的可行做法。
+- [ ] 验证子进程异常退出时的显式信号与重连。
 
-**退出条件：** ACC 能可靠地创建、列出、续接、分叉、取消一个 TRAE CLI 会话，并区分“已送达 / 已开始执行 / 已完成 / 已取消 / 进程退出”。
+**退出条件：** ACC 在免费账号下能可靠创建、续接、取消一个 Codex CLI 会话，并识别额度耗尽；能区分“进程退出”与“任务完成”。
 
-### M2：豆包 CLI Adapter Spike（子进程调用）
+### M2：豆包 CLI / 豆包工作 Adapter Spike（先确认免费可用性）
 
-- [ ] 用 `doubao --list` 列出历史会话（ID、标题），验证输出格式可解析。
-- [ ] 用 `doubao --resume <session-id> -p "<prompt>"` 续接会话；用 `-C` 指定工作目录。
+- [ ] 若免费账号可用 `doubao` CLI：用 `doubao --list` 列出历史会话（ID、标题），验证输出可解析。
+- [ ] 用 `doubao --resume <session-id> -p "<prompt>"` 续接；用 `-C` 指定工作目录。
 - [ ] 验证 `--model`、`--effort`、`--permission-mode`（`ask_always / ask_risky / always_allow`）的实际效果。
-- [ ] 确认非交互模式输出是否为逐行结构化事件、退出码语义、错误输出位置（stdout / stderr）。
+- [ ] 确认非交互模式输出是否为逐行结构化事件、退出码语义、stdout / stderr 分工。
 - [ ] 确认额度/积分耗尽时的输出形态，以及 `--service-start` 后台服务能否被程序发现与派发。
+- [ ] 若 CLI 不可用：改为验证豆包工作「自定义连接器」（MCP）接入 ACC MCP Server 的可行性，以及人工桥接流程。
 - [ ] 记录边界：仅覆盖 CLI 会话；桌面端会话与云端任务不在范围内。
 
-**退出条件：** 明确豆包 CLI 的事件模型与可控粒度；如只能做到“发一次 prompt 并等文本输出”，则如实标注为“一次性任务通道”，不宣称支持回合级介入。
+**退出条件：** 明确豆包工作免费版下真实可用的接入面与可控粒度；如只能做到“发一次 prompt 并等文本输出”，则如实标注为“一次性任务通道”，不宣称支持回合级介入。
 
-### M3：统一接续记录与最小持久化
+### M3：统一接续记录、最小持久化与推送通道
 
-- [ ] 建立 Agent、Endpoint、Session（含 `managed_by`）、Attempt（含 fence）、Handoff、Artifact、Effect/Intent、Event 的最小数据模型。
+- [ ] 建立 Agent、Endpoint、Session（含 `managed_by`）、Attempt（含 fence）、Handoff、Artifact、Effect/Intent、Quota、Event 的最小数据模型。
 - [ ] 建立幂等键与消息回执。
-- [ ] 引入最小交接包 Schema（结构化 JSON + 可粘贴 Markdown），并保留来源和完整性状态。
-- [ ] 实现显式信号驱动的失效检测，默认事件驱动、低频兜底检查；V1 禁止纯时间阈值自动接管。
+- [ ] 引入最小交接包 Schema（结构化 JSON + 可粘贴 Markdown），保留来源和完整性状态，并遵守体量预算。
+- [ ] 实现显式信号驱动的失效检测（含额度耗尽），默认事件驱动、低频兜底检查；V1 禁止纯时间阈值自动接管。
 - [ ] 实现交接后的确认与旧执行者迟到事件隔离（generation / fencing）。
-- [ ] 实现 Agent 面最小入口：SKILL.md + MCP Server（把协调能力包装为工具）。
+- [ ] 实现 Resource Router v0：同会话换模型 → 同 Agent 新会话 → 换 Agent → wait_for_reset → 人工桥接。
+- [ ] 实现 Agent 面最小入口：SKILL.md + MCP Server（把协调能力包装为工具）；供豆包工作 / TRAE 等宿主以 Embedded 方式加载并主动推送检查点。
 
-**退出条件：** 一个工作项可以在 TRAE CLI 与豆包 CLI 之间接续（在接口允许范围内），交接记录可追溯，不会因重试造成重复执行。
+**退出条件：** 一个工作项可在 Codex CLI 与豆包 CLI（或豆包工作 MCP）之间接续，交接记录可追溯，不会因重试造成重复执行；至少一个宿主 Agent 能通过 Skill 或 MCP 调用 ACC 并推送一次状态。
 
-### M4：Codex、Cursor 与其他 Agent
+### M4：Cursor、TRAE 推送与预留路径
 
-- [ ] 验证 Codex ACP 适配（`codex-acp`）或原生 App Server 两条路径，复用 Concord 的 Codex Client / Notifications。
-- [ ] 先验证 Cursor CLI（含 `cursor-agent acp`）的真实控制能力。
-- [ ] 只有在官方接口允许时才实现运行中 Session 消息注入。
-- [ ] Cursor Desktop 与 CLI Session 分开建模。
-- [ ] 不支持自动恢复的场景提供明确降级与人工桥接。
+- [ ] 验证 Cursor CLI（含 `cursor-agent acp`）在免费额度下的真实控制能力；重点记录“额度极小 → 数分钟耗尽”的表现，作为额度耗尽交接对象。
+- [ ] Cursor Desktop 与 CLI Session 分开建模；不支持自动恢复的场景提供明确降级与人工桥接。
+- [ ] 在 TRAE 免费版中测试装载 ACC Skill / MCP 并推送检查点的可行性（External + Push）。
+- [ ] TRAE 桌面 IDE 会话按 External Session 记录；人工桥接为默认路径。
+- [ ] 预留：若日后获得 TRAE 企业旗舰版权限，再启用 `traecli acp serve` 的 ACP 适配（`session/new|list|load|resume|fork|close|prompt`、`cancel`、steering、`set_mode`、`set_config_option`、`usage_update`、`request_permission`）。
 
 ## 9. 移植时禁止做的事
 
 - 不把 Concord 的 task decomposition、Planner、项目看板、review workflow 一并搬入。
 - 不把 OpenMA 的 Sandbox、托管 Session 和模型执行网关引入 ACC 基础路径。
 - 不使用 Cursor SDK/API Key 路径替代用户现有订阅，除非用户另行明确接受额外计费。
+- **不依赖任何付费/企业专属能力作为默认路径**：TRAE CLI、TRAE OpenAPI / Admin API、豆包工作 AI 同事、团队工作伙伴、Codex Cloud、Cursor 云端 Agent 等均不在免费基线内。
+- **ACC 自身不接入 LLM API Key、不自建 LLM 轮询**（免费基线）。
 - 不因云端任务 API 存在，就默认豆包工作桌面端/本地 Session 也支持相同能力。
 - 不让 ACC 为每个 Agent 定期调用 LLM 检查状态。
 - 不把消息发送成功等同于 Agent 已接收、已执行或任务已恢复。
@@ -237,10 +243,10 @@ Concord 当前 package.json 声明 Node.js `>=22.12`，使用 pnpm、TypeScript�
 
 1. ACC 是否采用 Node.js / TypeScript 作为核心运行时，还是仅用它承载 ACP/CLI Adapter？（ACP 官方 SDK 同时提供 TS、Python、Rust、Kotlin，两种语言都可行）
 2. 最小持久化使用 SQLite 是否足够？
-3. 豆包 CLI 非交互模式的事件模型、退出码与额度耗尽表现如何？
-4. TRAE CLI 的可用权益，以及桌面 IDE 会话是否可被 ACP 接续？
-5. Codex App Server 的版本兼容与稳定性如何管理？
+3. 免费账号下 `doubao` CLI 是否可用？其事件模型、退出码与额度耗尽表现如何？
+4. Codex CLI 在 ChatGPT Free 下的限额表现与 `codex-acp` 兼容性？
+5. 豆包工作「自定义连接器」与 TRAE 免费版 Skills / MCP 是否可用（推送型通道是否成立）？
 6. Cursor 桌面端在没有公开 Session 桥接时，ACC 的实际降级体验是什么？
-7. Agent 面 V0.1 先做 Skill、MCP Server 还是独立进程？ACC 自己的模型由谁提供？
+7. 各 Agent 的额度重置窗口如何获取与建模（豆包按日/签到、TRAE 按月、Codex 滚动 5 小时、Cursor 不公开）？
 
 以上事项在完成 Spike 前均不视为已决定。

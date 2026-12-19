@@ -58,13 +58,26 @@
 - 原因：两类会话的可得信号与可控程度根本不同；不区分会导致“把不可控会话当可控”或“把进程退出误判为任务失败”。
 
 ### DEC-012：首批被协调对象与接入形态
-- 状态：Accepted（2026-12-20）
+- 状态：Accepted（2026-12-20）；接入优先级已由 **DEC-016** 按免费套餐基线修订
 - 决定：Phase 1 首批接入 **豆包工作（豆包 CLI）** 与 **TRAE（TRAE CLI，ACP）**；Codex、Cursor 排后。接入形态优先级：
   1. ACP（`traecli acp serve`，ACC 作为 ACP Client；也适用于 Codex/Cursor 等已提供 ACP 的 Agent）
   2. CLI 子进程（`doubao --list` / `doubao --resume <session-id> -p` / `doubao -p`）
   3. 人工桥接（External Session 的默认降级路径）
 - 命名约定：文档中的“豆包工作”统一写作“豆包工作（豆包 CLI）”，**不再使用“WorkBuddy”指代**，避免与腾讯 WorkBuddy AI 混淆。
 - 原因：公开文档显示这两者已提供程序化入口；TRAE CLI 的 ACP 能力覆盖新建/列出/续接/分叉/取消/换模型/用量上报，是当前最完整的目标。
+- 修订说明：TRAE CLI 属企业旗舰版权益，免费套餐下不可得；按 DEC-016，首批顺序改为 Codex CLI 优先，TRAE 降为 External-only。
+
+### DEC-016：免费套餐优先（Free-tier baseline）
+- 状态：Accepted（2026-12-20）——**本约束覆盖所有与接入对象相关的设计**
+- 背景：假设用户所有 Agent 账号均为免费套餐。免费套餐的能力、配额与恢复窗口与付费/企业版差异很大，且“额度耗尽是常态，不是异常”。
+- 决定：
+  1. **不假设任何付费或企业专属能力**。TRAE CLI / OpenAPI / Admin API 属 TRAE 企业旗舰版，免费版没有；免费版 TRAE 只有桌面端 / 网页 / 移动端，ACC 拿不到程序化会话接口。豆包工作的 AI 同事、团队工作伙伴等企业能力同理不作假设。Codex Cloud 不在 Free/Go 套餐内。
+  2. **ACC 自身不使用付费 API Key、不自建 LLM 轮询**。只用确定性逻辑；Agent 面在免费基线下的默认且唯一形态是 **Embedded**（借宿主 Agent 的模型，通过 SKILL.md / MCP 调用 ACC）。Standalone 自有模型模式取消或后置。
+  3. **配额是一等约束**。Resource Router 增加 `wait_for_reset` 路径与额度感知：优先低倍率/免费模型（如豆包工作对低消耗任务有免费机制），记录各 Agent 的额度重置窗口（豆包：签到额度、按日重置；TRAE：500 积分/月；Codex：滚动 5 小时窗口；Cursor：有限且不公开数字），额度耗尽时触发交接而不是重试。
+  4. **逆向通道（Push over Pull）**：对拿不到 CLI/API 的 Agent（免费版 TRAE、豆包工作桌面端），由装在其中的 ACC Skill / MCP 工具在检查点主动向 ACC 写入状态与交接包（标注为“Agent 自述”，不等于已验证事实）；拿不到 Skill 装载能力时退到人工桥接。
+  5. **接入优先级修订 DEC-012**：Codex CLI（ChatGPT Free 已包含，本地可用，有 ACP 适配与 App Server）成为首选 Managed 目标；豆包 CLI 在免费账号下是否可用待实测，可用则第二；TRAE 降为 External-only（人工桥接 / Skill 推送）；Cursor CLI 免费额度极小，只作额度耗尽场景的验证对象。
+  6. 一切自动化路径必须有免费套餐下的降级链：Managed（ACP/CLI）→ Embedded 推送（Skill/MCP）→ 人工桥接。
+- 原因：用户当前不使用付费套餐；任何依赖付费或企业权益的设计在真实使用中不可运行。
 
 ## Proposed / Open
 

@@ -16,7 +16,7 @@ ACC 同时是两样东西，缺一不可：
 - 两面共用同一套领域模型、事件账本、产物存储与能力适配层。
 - **确定性内核，智能外壳**：状态判定、存活检测、路由、幂等与恢复全部由确定性逻辑完成；LLM 只用于语义任务（交接包生成/摘要、歧义分类、自然语言交互），不承担轮询。
 
-设计约束（沿用并强化）：不重复外部 Agent 的专业能力（规划、编码、测试、审查）；低消耗（不靠持续 LLM 轮询）；可恢复（事件日志是真相源，进程可随时重启）；可降级（任何能力缺失都退到人工桥接）。
+设计约束（沿用并强化）：**免费套餐基线（DEC-016）**——所有被协调 Agent 与 ACC 自身均按免费套餐权限设计：不假设付费/企业权益（TRAE CLI、OpenAPI、豆包 AI 同事等），ACC 不自备 LLM API Key，额度耗尽按常态处理。其余约束：不重复外部 Agent 的专业能力（规划、编码、测试、审查）；低消耗（不靠持续 LLM 轮询，ACC 自身零 Token）；可恢复（事件日志是真相源，进程可随时重启）；可降级（任何能力缺失都退到人工桥接）。
 
 ## 2. 核心领域模型
 
@@ -31,6 +31,7 @@ ACC 同时是两样东西，缺一不可：
 | Agent | 执行者或执行能力提供方 | 描述类型、能力（observe / steer / resume / replace 四级）、接口与可用性 |
 | Workspace | 实际资源集合 | 表示仓库、目录、数据库或外部资源 |
 | Effect / Intent | 副作用账本（新增） | 有副作用动作执行前登记 intent、执行后登记 outcome；outcome 未知不得自动重试 |
+| Quota | 配额快照（新增，免费基线） | 每个 Agent 账号的套餐（默认 Free）、可用额度/积分、重置窗口、耗尽事件；供路由与 `wait_for_reset` 使用 |
 | Event | 状态与操作事件 | 追加写、唯一真相源；带 actor、attempt、fence、causation_id |
 
 ### 关系约束
@@ -48,10 +49,11 @@ ACC 同时是两样东西，缺一不可：
 | 模块 | 职责 |
 |---|---|
 | Session Registry | 登记外部会话与 Managed 会话；记录 `managed_by`、所属 Attempt、上下文摘要、最后活动时间、交付信息 |
-| Adapter Layer | 屏蔽不同 Agent/协议差异。首批：**ACP Client**（如 `traecli acp serve`）、**CLI 子进程**（`doubao --list / --resume / -p`）、**人工桥接**。每个 Adapter 显式声明能力等级，未知不默认为支持 |
-| Signal & Liveness | 只信显式信号：进程退出、stdout 关闭、协议报错、429/quota、session closed。判据用 last observable progress，不用 last activity；V1 禁止纯时间阈值自动接管 |
-| Handoff Engine | 生成、投递、确认、验证交接包；保证交接包里有 Artifact 引用而不只是散文 |
-| Resource Router | 基于能力等级选择续接路径：同会话换模型 → 同 Agent 新会话 → 换 Agent → 人工桥接 |
+| Adapter Layer | 屏蔽不同 Agent/协议差异。**拉取型**（Managed）：ACP Client（如 `codex-acp`/`cursor-agent acp`；TRAE CLI 为企业专属，免费基线不可用）、CLI 子进程（`codex`、`doubao --list / --resume / -p`）；**推送型**（External）：装在宿主 Agent 里的 ACC Skill / MCP 工具主动上报检查点；**人工桥接**：复制粘贴指令与结果。每个 Adapter 显式声明能力等级，未知不默认为支持 |
+| Signal & Liveness | 只信显式信号：进程退出、stdout 关闭、协议报错、429/quota、session closed、宿主推送的 checkpoint。判据用 last observable progress，不用 last activity；V1 禁止纯时间阈值自动接管 |
+| Quota Ledger | 新增：记录每个 Agent 的套餐类型（默认 Free）、额度/积分/窗口信息（如可得）、重置时间与耗尽事件；为路由提供依据 |
+| Handoff Engine | 生成、投递、确认、验证交接包；保证交接包里有 Artifact 引用而不只是散文；为免费配额设置体量预算（条目化、引用文件而非整段抄录） |
+| Resource Router | 基于能力等级、配额与重置窗口选择路径：同会话换模型 → 同 Agent 新会话 → 换 Agent → **wait_for_reset（等额度重置）** → 人工桥接 |
 | Event Store | 追加写事件日志；状态与交接包都是它的投影 |
 | Policy & Approval | 审批策略、风险分级、幂等键、Effect/Intent 账本 |
 
@@ -69,9 +71,11 @@ Agent 面是“操作协调系统的那个智能体”，由四部分组成：
   4. **ACP Agent（可选）**——反向实现 ACP Agent 侧，使 ACC 能作为外部智能体出现在 IDE 中（优先级最低）。
   5. **Workbench / CLI**——人直接使用的入口。
 
-Agent 面的两种运行模式：
-- **Embedded（寄生式智能）**：作为 Skill / MCP 被宿主加载，理解与表达由宿主模型完成，零额外 Token。
-- **Standalone**：独立进程 + 自有（或用户配置的）模型，用于无人值守的自主协调（检测、交接、升级）。
+Agent 面的运行模式：
+- **Embedded（寄生式智能）**：作为 Skill / MCP 被宿主加载，理解与表达由宿主模型完成，零额外 Token。**免费套餐基线下的默认且唯一形态（DEC-016）**；同时承担“推送型通道”——Agent 在工作检查点把状态与交接包写回 ACC。
+- **Standalone（独立进程 + 自有模型）**：需要自备模型或 API Key，免费基线下取消/后置，不进入 V0.1。
+
+面向免费套餐的宿主机形态（待实测确认）：豆包工作「自定义连接器」（MCP，HTTP / STDIO）；TRAE（桌面端，免费版支持 Skills / MCP / 自定义智能体）。
 
 ### 3.3 共享底座
 
@@ -84,8 +88,8 @@ Event Store（append-only）+ 领域状态投影 + Artifact Store + SQLite（WAL
 1. 用户或宿主 Agent 提交目标或求助；ACC 登记为 Task（工作项），**不拆解任务**。
 2. 选择执行者并创建或连接 Session（Managed 优先），记录为 Attempt + fence。
 3. 执行过程中由 Adapter 采集显式信号与进度，写入事件日志。
-4. 检测到失效（进程退出、额度耗尽、会话回收、显式报错）→ 分类（可重试 / 可切换资源 / 需接管 / 需人工）。
-5. 生成 Handoff（结构化 + Markdown）→ 按 Resource Router 选路径续接（同会话换模型 → 同 Agent 新会话 → 换 Agent → 人工桥接）。
+4. 检测到失效（进程退出、额度耗尽、会话回收、显式报错）→ 分类（可重试 / 可切换资源 / 可接管 / 等额度重置 / 需人工）。
+5. 生成 Handoff（结构化 + Markdown，遵循配额体量预算）→ 按 Resource Router 选路径续接（同会话换模型 → 同 Agent 新会话 → 换 Agent → wait_for_reset → 人工桥接）。对 External Session，交接包可由用户粘贴，或由宿主 Agent 内的 ACC Skill 推送回执。
 6. 新 Attempt 接手并回执“我理解要做什么”；记录是否发生重复劳动。
 7. 结果验收后关闭 Attempt/Handoff；全过程可审计。
 
@@ -124,23 +128,24 @@ Event Store（append-only）+ 领域状态投影 + Artifact Store + SQLite（WAL
 
 ## 7. 候选技术方向（未定）
 
-- 运行时：TypeScript（Node ≥ 22）或 Python；ACP 官方 SDK 覆盖 TypeScript / Rust / Python / Kotlin，两种语言均可做 ACP Client。若复用 Concord（Node/TS）代码，TypeScript 成本更低。
+- 运行时：TypeScript（Node ≥ 22）或 Python；ACP 官方 SDK 覆盖 TypeScript / Rust / Python / Kotlin，两种语言均可做 ACP Client。若复用 Concord（Node/TS）代码，TypeScript 成本更低。**ACC 核心不引入 LLM SDK / API Key 依赖**（DEC-016）。
 - Coordinator：自建确定性状态机（首选），或复用 Temporal 等持久化执行引擎（后置）。
 - 存储：SQLite（WAL）起步；PostgreSQL 视规模升级。起步不引入 Redis / Celery。
-- 分发形态：SKILL.md（Agent Skills 开放标准）+ MCP Server。
+- 分发形态：SKILL.md（Agent Skills 开放标准）+ MCP Server——两者都不消耗额外 Token，符合免费基线。
 - 界面/事件：WebSocket / SSE；如做通用工作台可评估 AG-UI 事件模型。
 - 前端：React + TypeScript。
 
-评估重点：长期运行可靠性、可恢复性、状态一致性、调试能力、外部 Agent 接入难度、部署成本、与 Agent Skills / MCP / ACP 生态的契合度。
+评估重点：免费套餐下是否可运行（一票否决项）、长期运行可靠性、可恢复性、状态一致性、调试能力、外部 Agent 接入难度、部署成本、与 Agent Skills / MCP / ACP 生态的契合度。
 
 ## 8. 待解决的架构问题
 
-1. Agent 面 V0.1 先落地哪种入口（Skill / MCP Server / 独立进程）？ACC 自己的 LLM 由谁提供？
-2. ACC 以“团队同事”身份存在（如豆包工作伙伴/AI 同事）时的权限、记忆与审批边界。
+1. Agent 面 V0.1 先落地哪种入口（Skill / MCP Server）？宿主 Agent 对两类的实际支持度如何（豆包工作自定义连接器、TRAE 的 Skills/MCP 在免费版下是否可用）？
+2. ACC 以“团队同事”身份存在（如豆包工作伙伴/AI 同事）需要企业租户与付费能力，免费基线下不纳入，是否作为后续可选增强？
 3. Attempt 的 fencing 如何落到具体存储（单调递增 generation / 租约）。
-4. Handoff 的“已确认、已验证”判定标准与重复劳动率的度量口径。
-5. 豆包 CLI 的事件流格式、退出码与额度耗尽表现；TRAE CLI 权益与桌面 IDE 会话的可接续范围（见 Spike 清单）。
+4. Handoff 的“已确认、已验证”判定标准与重复劳动率的度量口径；交接包的体量预算定多少。
+5. 豆包 CLI 在免费账号下是否可用；其事件流格式、退出码与额度耗尽表现；Codex CLI（Free）经 ACP 适配或 App Server 的可用性与限额表现。
 6. 工作区冲突检测做到文件级、仓库级还是资源声明级？
 7. 记忆如何区分事实、假设、决策和过期信息？
 8. 哪些动作必须审批，哪些可按策略自动执行？
-9. 跨组织/远程 Agent 场景下是否启用 A2A，以及 Agent Card 如何与本地能力声明统一。
+9. 跨越额度重置窗口的“等待”如何建模（wait_for_reset 的定时器、超时与用户提醒）。
+10. 跨组织/远程 Agent 场景下是否启用 A2A，以及 Agent Card 如何与本地能力声明统一。

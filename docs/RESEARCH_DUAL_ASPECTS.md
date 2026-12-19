@@ -11,6 +11,7 @@
 3. **Agent 面不需要先造一个“大而全的 Agent”。** 最轻的形态是 **一份 SKILL.md + 一个 MCP Server**：宿主 Agent（豆包 CLI、TRAE、Codex、Claude Code 等）用宿主自己的模型理解请求，ACC 提供确定性的状态、交接与续接工具。ACC 自己几乎零 Token。
 4. **Agent 面有两条团队形态路线**：轻的是嵌入宿主（Skill / MCP，豆包工作的“自定义连接器”与 TRAE 的 MCP / Subagent 都可直接用）；重的是成为“伙伴 / AI 同事”（豆包工作伙伴、飞书 AI 同事——需要企业租户、独立身份、权限与审批）。建议先轻后重。
 5. **两面共用同一个内核**：一套领域模型、一份事件日志、一组适配器；协调能力是 Agent 的工具，Agent 是协调系统的界面与智能层。
+6. **第二轮补充（免费套餐基线）**：按“所有 Agent 都是免费套餐”核对后，TRAE CLI / OpenAPI 属企业旗舰版，免费版拿不到程序化入口；Codex 在 ChatGPT Free 内可用（无 Cloud）；豆包工作免费版有签到额度；Cursor Free 额度极小。因此 Managed 首选改为 Codex CLI，TRAE 降为 External-only，并新增“额度感知 + wait_for_reset + 逆向推送”三项设计要求（见第 6 节）。
 
 ---
 
@@ -169,7 +170,29 @@
 
 ---
 
-## 6. 来源
+## 6. 免费套餐基线核对（2026-12-20 第二轮调研）
+
+> 假设：用户所有 Agent 账号均为免费套餐（DEC-016）。以下为公开定价页/帮助中心/报道所载事实；“程序化入口”一列是本调研的推断。
+
+| Agent | 免费套餐事实 | 免费版可用的程序化入口 | 对 ACC 的结论 |
+|---|---|---|---|
+| **Codex** | ChatGPT Free 已包含 Codex（CLI / IDE 扩展 / 桌面端 / 网页）；**Codex Cloud 不含在 Free/Go**；限额较低，本地消息按滚动 5 小时窗口计；自动安全审查不计入限额 | 本地 Codex CLI 可用；`codex-acp` 适配器或 App Server 作为会话接口（待实测） | **免费基线下的首选 Managed 目标**（唯一同时具备“免费 + 本地 + 已有 ACP/App Server 接口”的） |
+| **豆包工作（豆包 CLI）** | 免费版有签到额度：每日 200、周一翻倍，30 天累计 8800，赠送额度有效期 30 天；新用户 30 天体验套餐（不含生视频、Pro 模型）；低消耗任务有免费机制（DeepSeek V4.1 Flash、豆包 2.1 Lite 倍率 0.01，官方/媒体称 80%+ 日常任务可免费）。团队订阅、AI 同事、工作伙伴团队能力为企业/付费能力。**豆包 CLI 是否需要订阅未文档化** | `doubao` CLI（`--list / --resume / -p / --model / --permission-mode`）——是否免费可用待实测；豆包工作桌面端「自定义连接器」（MCP，HTTP / STDIO）——免费版是否可用待实测 | 若 CLI 免费可用 → 第二 Managed 目标；否则走 MCP 连接器（推送型）或人工桥接。免费额度按日/签到，天然适合 `wait_for_reset` |
+| **TRAE** | 个人免费版（国内）：500 积分/月、所有功能可免费使用、2 个云端任务并发；国际站 Free：仅 Auto 模式、不含 SOLO 模式。**TRAE CLI 2.0 面向企业旗舰版**（259 元/席/月，3 席起）；OpenAPI / Admin API 仅旗舰版；团队版不含 TRAE CLI。个人开发者只能用桌面端自带终端——不等于 CLI 权益 | **无**（免费版没有 CLI、没有 OpenAPI、没有 Admin API） | 降为 **External-only**：人工桥接，或在 TRAE 内装 ACC Skill / MCP 让其主动推送（免费版是否支持 Skills/MCP 待实测）。ACP 路径保留为获得旗舰版权限后的预留 |
+| **Cursor** | Free：有限 Agent / Chat 用量、不含第三方模型（Claude/GPT/Gemini）、不含云端 Agent 与 Bugbot；官方不公布具体额度。Cursor 员工在论坛说明：Free 自带少量额度，Auto 模式下一个 agent 会话“数分钟可用完”，CLI 与编辑器同计 | `cursor-agent` / `cursor-agent acp` 在 Free 下可运行但额度极小 | 只作**额度耗尽 → 交接**场景的验证对象；不可作为日常主力 |
+
+### 由此产生的设计约束（已写入 DEC-016 与 ARCHITECTURE v2）
+
+1. **配额是一等公民**：额度耗尽不是异常而是常态。需要 Quota Ledger（记录套餐、额度、重置窗口、耗尽事件）与 `wait_for_reset` 路由（豆包按日/签到重置；TRAE 按月；Codex 滚动 5 小时；Cursor 不公开）。
+2. **Push over Pull（逆向通道）**：对拿不到 CLI/API 的 Agent（免费 TRAE、豆包工作桌面端），让它通过装载的 ACC Skill / MCP 工具在检查点主动把状态与交接包写回 ACC；这些记录标注为“Agent 自述”，不等于已验证事实。
+3. **ACC 自身零 Token**：不申请模型 API Key、不自建 LLM 轮询；Agent 面只保留 Embedded 形态。所有语义理解发生在宿主 Agent 的免费额度里。
+4. **交接包要为配额省着花**：体量预算、条目化、引用文件路径与 commit 而不是整段抄录对话；接手者优先复用 Artifact。
+5. **降级链**：Managed（ACP/CLI）→ Embedded 推送（Skill/MCP）→ 人工桥接；任何自动化路径缺失时都能落到下一级。
+6. **免费额度鼓励“短会话、勤交接”**：Cursor 官方建议每任务开新对话、避免长会话；这与 ACC 的“交接包 + 新 Attempt”天然一致——交接包就是给新会话的最小启动上下文。
+
+---
+
+## 7. 来源
 
 - TRAE CLI ACP 文档：https://docs.trae.cn/cli_agent-client-protocol
 - TRAE SOLO / Subagent：https://docs.trae.cn/ide/solo-coder ；https://docs.trae.ai/ide/subagents
@@ -200,3 +223,16 @@
 - SKILL.md 规范与跨 Agent 使用：https://codex.danielvaughan.com/2026/05/05/agent-skills-open-standard-portable-skills-codex-cli-cross-agent/
 - ACP SDK（TypeScript，agent/client 两侧）：https://agentclientprotocol.com/libraries/typescript ；Rust：https://crates.io/crates/agent-client-protocol/0.8.0
 - A2A 服务端托管（Microsoft Learn）：https://learn.microsoft.com/uk-ua/agent-framework/hosting/self-hosting/a2a/server
+- Codex 定价（Free 含 Codex）：https://www.shturl.cc/99a9cb609df03e2f31110def03a938c8
+- 在 ChatGPT 套餐中使用 Codex（OpenAI 帮助中心）：https://help.openai.com/zh-hans-cn/articles/11369540-using-codex-with-your-chatgpt-plan
+- 豆包免费额度活动（新京报，2026-10-30）：https://m.bjnews.com.cn/detail/1793340919129850.html
+- 豆包工作降倍率、80%+ 日常任务可免费（36氪，2026-11-24）：https://eu.36kr.com/en/p/4082307978744707
+- 豆包团队/企业订阅额度使用说明：https://www.doubao.com/work/docs/zh-cn/articles/071094041699-quota-rules
+- TRAE 产品概况（TRAE CLI 面向企业旗舰版）：http://www.shturl.cc/04fcad1d5cd5b49f9ddd32b28bb9fff7
+- TRAE 个人方案与定价（免费版 500 积分/月）：https://www.trae.cn/pricing
+- TRAE 企业版概述：https://docs.trae.cn/enterprise_trae-enterprise-edition-overview
+- TRAE 企业版套餐类型（CLI/OpenAPI 仅旗舰版）：https://docs.trae.cn/enterprise_billing-overview-for-trae-enterprise ；https://docs.volcengine.com/docs/86677
+- TRAE 国际站套餐（Free 不含 SOLO）：https://docs.trae.ai/ide/new-plans-and-billing
+- Cursor 免费版指南（2026）：https://continuumcode.ai/guides/cursor-free-plan/
+- Cursor 论坛：免费版 CLI 额度与耗尽（2026-10）：https://forum.cursor.com/t/cursor-limits-on-free-plan/176500
+- Cursor 定价：https://cursor.com/pricing
