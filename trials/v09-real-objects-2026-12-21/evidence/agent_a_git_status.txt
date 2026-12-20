@@ -1,0 +1,3 @@
+ M logslice/cli.py
+ M logslice/core.py
+?? tests/test_core.py

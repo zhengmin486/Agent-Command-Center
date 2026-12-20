@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.8 云主机常驻 Core 中继（HTTPS + mTLS + 一次性设备配对；v0.8 版本信息与两层能力共用内核）。
+"""ACC v0.9 云主机常驻 Core 中继（HTTPS + mTLS + 一次性设备配对；v0.9 版本信息同步，协议与 v0.6 相同）。
 
 设计约束：
 - Core 的 SQLite 仍是唯一真相源：审批、任务策略、白名单动作、执行结果都落在这里。
@@ -339,7 +339,7 @@ class AuthError(Exception):
 
 
 class CoreHandler(BaseHTTPRequestHandler):
-    server_version = "ACC-Core/0.8"
+    server_version = "ACC-Core/0.9"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -403,7 +403,7 @@ class CoreHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/v1/health":
-                self._send_json(200, {"ok": True, "service": "acc-core", "version": "0.8", "time": kernel.now()})
+                self._send_json(200, {"ok": True, "service": "acc-core", "version": "0.9", "time": kernel.now()})
                 return
             if path == "/v1/node/me":
                 conn = kernel.connect()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.8 Agent 两层运行时：宿主驱动层（默认）+ 可选独立 API 层。
+"""ACC v0.9 Agent 两层运行时：宿主驱动层（默认）+ 可选独立 API 层（v0.9 版本信息同步）。
 
 两层严格分开：
 1. 宿主驱动层（hosted，默认可用）：豆包等宿主 Agent 通过 Skill / MCP / CLI 调用 ACC；
@@ -30,7 +30,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import acc as kernel
 
-VERSION = "0.8"
+VERSION = "0.9"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_API_KEY_ENV = "ACC_API_KEY"
 DEFAULT_AGENT_ID = "acc-standalone"

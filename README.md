@@ -6,7 +6,7 @@
 
 Agent Command Center（ACC）协调多个独立 Agent、模型与执行会话，重点处理单个 Agent 难以独立解决的跨执行者问题，例如执行恢复、模型资源切换、会话接续和上下文交接。
 
-ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层）。
+ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层；v0.9 完成豆包与 WorkBuddy AI 真实对象验证）。
 
 ACC 具有**双重身份**（DEC-010）：
 
@@ -15,7 +15,8 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.8：Agent 两层能力（默认宿主驱动层 + 可选独立 API Agent 层；叠加 v0.7 能力边界矩阵、失效接续、资源/流量度量、v0.6 常开部署、桌面执行器、会话审批与 MCP 壳）](prototype/README.md)
+- [原型 ACC v0.9：真实对象验证（豆包 + WorkBuddy AI Session 能力实测、真实 logslice 交接与人工对照；叠加 v0.8 两层 Agent 能力、v0.7 能力边界矩阵与失效接续）](prototype/README.md)
+- [v0.9 真实对象验证与交接试验报告（2026-12-21，豆包/WorkBuddy AI 五项能力实测 + logslice A→B 交接 + 人工对照指标）](trials/v09-real-objects-2026-12-21/REPORT.md)
 - [v0.8 Agent 两层能力设计（hosted 默认零模型调用 + 可选 standalone_api 白名单/审计/密钥卫生）](docs/AGENT_LAYERS.md)
 - [v0.8 实测与交付报告（2026-12-21，两层冒烟 + 本机假 OpenAI 兼容服务端到端 + Sora/vm 全量 33 tests OK / 1 skip）](trials/v08-agent-layers-2026-12-21/REPORT.md)
 - [v0.7 能力边界与 Adapter 矩阵（四层分开、默认 unknown、证据规则）](docs/ADAPTER_MATRIX.md)
@@ -49,6 +50,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v0.6 常开部署架构（DEC-027）**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继，私有 CA、一次性配对码、客户端证书指纹与撤销，SQLite 仍是唯一真相源）；Sora Node 运行 `acc node agent` 主动出站心跳/轮询/回传，不监听入站端口；远程桌面动作仍受 `desktop.task` 任务级批准、白名单、上限与有效期约束；`acc_supervise.py` 负责崩溃重启。已通过 Pinggy raw TCP 临时隧道完成跨云主机↔Sora 实测（配对、心跳、远程截图、自动关闭、杀进程自动重启重连、撤销 401）；生产固定入口建议 Tailscale/Headscale 或 frp，移动端 UI 仍待后续。
 - **v0.7 能力边界与失效接续（DEC-028，议题 #2）**：新增 `adapter matrix/declare/probe` 把 Node 远程执行、原生 Agent 接入、Session 控制、跨 Agent 交接四层分开（默认 unknown，supported 必须附证据）；`attempt watch/heartbeat/monitor/diagnose` 基于 PID/心跳/session/Node 在线度检出 Agent 失效并分类，网络/ACC 自身故障只记 `incident` 不归咎 Agent；`handoff prepare` 支持约束/决策/快照，`work accept`/`handoff verify` 要求至少一个 verified 产物，`continuity report` 汇总失效到验收的耗时/人工介入/追问/重复劳动；Core 记录 `poll_interval_s` 与请求/流量计数，`metrics sample/report` 跨平台采样资源并报告零模型调用；受控测试执行器 `acc_worker.py` + `demo_v07.py` 真实跑通闭环（明确不是原生商业 Agent）；Sora 本机 Claude Code `--live` 探测因未登录 `no_credential`，原生 Session 控制能力仍标 unknown。详见 `docs/ADAPTER_MATRIX.md` 与 `trials/v07-continuity-2026-12-21/`。
 - **v0.8 Agent 两层能力（DEC-029）**：`acc agent layers` 查看两层状态；默认宿主驱动层不调用模型；显式 `acc agent run --prompt ...` 才由 ACC 调用用户配置的 OpenAI 兼容 API（`ACC_API_BASE_URL`/`ACC_API_KEY`/`ACC_API_MODEL` 或 `--model`/`--base-url`/`--api-key-env`），默认 Agent `acc-standalone`，工具白名单 10 个（只读查询、工作项登记、发起 pending 审批、归属当前 Agent 的 Attempt 进度/登记产物），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；`agent_runs`/`model_calls`/events 审计、`metrics report` 动态统计 token 调用；API Key 不落库不打印。端到端验证用本机假 OpenAI 兼容服务，未使用真实外部 API 凭据联调（诚实边界见 `docs/AGENT_LAYERS.md` 与 `trials/v08-agent-layers-2026-12-21/REPORT.md`）。
+- **v0.9 真实对象验证（DEC-030）**：在 `trials/v09-real-objects-2026-12-21/` 对豆包与 WorkBuddy AI 5.12.5 逐项实测 Session 发现/读取/发送/恢复/取消并声明能力矩阵；真实 `logslice` 开发任务由 Agent A 部分实现后中断，ACC 保存产物与交接包，Agent B 读取 `.acc/resume.md` 继续完成，独立验收 23/23（35 tests OK），人工对照同任务 23/23（30 tests OK）。对照：人工状态内容搬运 0 vs 1 次、首次有效修改 49.875s vs 77.394s（约 -35.6%）、重复实现均为 0，但 total token 1,265,184 vs 612,439（约 2.07 倍），交接减负仍需优化。**接口边界**：两者发送/取消/恢复依赖桌面 UI 自动化，WorkBuddy AI 另有本地 SQLite+JSONL 只读，豆包用 AX；未取得稳定原生会话 API，详见 `docs/ADAPTER_MATRIX.md` 与 `trials/v09-real-objects-2026-12-21/REPORT.md`。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。

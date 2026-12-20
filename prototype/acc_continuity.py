@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.8 连续性与能力边界模块（v0.7 议题 #2；v0.8 接入两层能力状态与 model_calls 度量）。
+"""ACC v0.9 连续性与能力边界模块（v0.7 议题 #2；v0.8 接入两层能力状态与 model_calls 度量；v0.9 用真实对象证据声明能力）。
 
 包含：
 - 四层能力边界矩阵与声明/探测（PC Node 远程执行 / 原生 Agent 接入 / Session 控制 / 跨 Agent 交接）。
@@ -182,7 +182,7 @@ def build_matrix(conn, only_agent=None):
     except Exception as exc:  # 能力矩阵不因可选层加载失败而不可用
         agent_layers = {"error": str(exc)}
     return {
-        "version": "0.8",
+        "version": "0.9",
         "warning": "ACC 确定性内核支持交接机制；未声明能力默认 unknown，不宣称任意商业 Agent 已自动接续。",
         "agent_layers": agent_layers,
         "layers": {k: {"label": v, "capabilities": CAPABILITY_CATALOG.get(k, {})} for k, v in LAYER_LABELS.items()},
@@ -212,7 +212,7 @@ def cmd_adapter_matrix(args):
         if args.format == "json":
             print(json.dumps(m, ensure_ascii=False, indent=2))
             return
-        print("ACC v0.8 能力边界矩阵（四层严格分开；未声明=unknown）")
+        print("ACC v0.9 能力边界矩阵（四层严格分开；未声明=unknown）")
         print("!" * 62)
         print("Agent 运行两层（详见 acc agent layers）")
         al = m.get("agent_layers", {})
@@ -829,10 +829,10 @@ def cmd_metrics_report(args):
             " COALESCE(SUM(total_tokens),0) AS tokens FROM agent_runs GROUP BY status ORDER BY status"
         ).fetchall()]
         out = {
-            "version": "0.8",
+            "version": "0.9",
             "model_calls_total": model_calls_total,
             "token_usage_total": token_usage_total,
-            "model_policy_note": ("ACC v0.8 宿主驱动层默认不调用任何模型 API；仅显式运行独立 API 层"
+            "model_policy_note": ("ACC v0.9 宿主驱动层默认不调用任何模型 API；仅显式运行独立 API 层"
                                   "（acc agent run）时调用用户配置的 OpenAI 兼容 API，调用/token 记入 model_calls，"
                                   "不保存 API Key；未调用时计数为 0。"),
             "standalone_runs": standalone_runs,
@@ -846,7 +846,7 @@ def cmd_metrics_report(args):
         if args.format == "json":
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return
-        print("ACC v0.8 成本/流量报告")
+        print("ACC v0.9 成本/流量报告")
         print(f"  模型调用：{out['model_calls_total']}  tokens={out['token_usage_total']}（{out['model_policy_note']}）")
         if standalone_runs:
             for r in standalone_runs:
@@ -953,7 +953,7 @@ def build_continuity_report(conn, work_id):
 
     resumed_at = takeover["started_at"] if takeover else None
     report = {
-        "version": "0.8",
+        "version": "0.9",
         "work": work_id,
         "work_status": w["status"],
         "goal": w["goal"],

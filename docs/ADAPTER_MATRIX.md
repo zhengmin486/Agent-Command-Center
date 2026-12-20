@@ -1,7 +1,8 @@
-# ACC v0.8 能力边界与 Adapter 矩阵（议题 #2 P0；v0.8 附 Agent 两层能力）
+# ACC v0.9 能力边界与 Adapter 矩阵（v0.9 真实对象快照 + v0.8 Agent 两层能力）
 
 > 更新：2026-12-21。原则：**默认 unknown；只有真实接口/探测有证据才声明 supported；unsupported 表示明确不支持；降级路径必须说清楚，不把人工/脚本桥接包装成“自动接续”。**
-> v0.8 补充：Agent 能力分两层——默认**宿主驱动层**（豆包等宿主经 Skill/MCP/CLI 驱动 ACC，零模型调用、不需要 API Key）与显式启用的**独立 API Agent 层**（`acc agent run`，OpenAI 兼容 API + 10 工具白名单，默认 `acc-standalone`，`managed_by=acc`、`formats=api`、`capabilities=unknown`）。`acc adapter matrix` 新增 `agent_layers` 摘要（version=0.8）；独立层只是 ACC 内部受控的 API Agent，不是原生商业 Agent，也不改变本矩阵四层的 unknown 状态。详见 `docs/AGENT_LAYERS.md`。
+> v0.8 补充：Agent 能力分两层——默认**宿主驱动层**（豆包等宿主经 Skill/MCP/CLI 驱动 ACC，零模型调用、不需要 API Key）与显式启用的**独立 API Agent 层**（`acc agent run`，OpenAI 兼容 API + 10 工具白名单，默认 `acc-standalone`，`managed_by=acc`、`formats=api`、`capabilities=unknown`）。`acc adapter matrix` 新增 `agent_layers` 摘要（version=0.9）；独立层只是 ACC 内部受控的 API Agent，不是原生商业 Agent，也不改变本矩阵四层的 unknown 状态。详见 `docs/AGENT_LAYERS.md`。
+> v0.9 补充：在 `trials/v09-real-objects-2026-12-21/` 对**豆包**与 **WorkBuddy AI 5.12.5** 做真实会话接口验证（发现/读取/发送/恢复/取消），并跑通真实 `logslice` 交接试验；能力逐项写入该试验 DB 的 `adapter_capabilities`（`evidence/matrix_v09.json` 为导出快照）。**注意：两者的发送/取消/恢复均依赖桌面 UI 自动化桥接（WorkBuddy AI 可用本地 SQLite+JSONL 只读；豆包用 AX/坐标），没有拿到可直接控制既有会话的公开原生 API；supported 表示该真实路径已实测可用，不代表存在稳定编程接口。**
 
 ## 四层严格分开
 
@@ -10,9 +11,9 @@ ACC 把“能远程操作 PC”与“能接管一个原生 Agent Session”分�
 | 层 | 含义 | 当前实现/证据 | 不代表什么 |
 | --- | --- | --- | --- |
 | 层 1 `node_remote` | PC Node 远程白名单执行（`desktop.*`） | `acc_node_agent.py` + Core mTLS 中继；Sora Node 在线、`confirm_pc=true`、`executor_enrolled=sora`；v0.6 已实测远程截图/撤销/守护重启，v0.7 持续心跳并上报 `poll_interval_s=2.0` | **不等于**能发现/读取/控制 Claude Code、Codex、WorkBuddy 等原生 Agent Session |
-| 层 2 `agent_integration` | 原生 Agent 接入：发现、会话列举/读取/发消息/恢复/取消、结果读取 | 仅 `discover` 有本机盘点证据（14 个应用）；其余能力默认 unknown | 发现可执行文件/配置目录 ≠ 已登录、可读会话、可发消息 |
-| 层 3 `session_control` | Session 控制：启动/恢复/取消/读状态/发消息 | 仅 ACC 受控测试适配器 `acc_worker.py`（`worker-a`/`worker-b`）在 v0.7 演示中实测 `start` = supported（Popen 子进程 + ACC CLI 进度/产物/完成） | 受控测试执行器**不是**原生商业 Agent，不调用 LLM；商业 Agent 仍 unknown |
-| 层 4 `handoff` | 跨 Agent 交接：ACC 内核机制 + 各 Agent 的接收/续接/验收能力 | ACC 内核 `prepare/deliver/ack/verify/resume` = supported（确定性内核+回归测试）；`worker-b` 的 `receive`/`continue` 与 `doubao` 的 `verify_handoff` 仅在受控演示中声明 supported | 内核支持交接 ≠ 目标 Agent 已能自主读取/接续；目标 `handoff.receive=unknown` 时 `handoff prepare` 会明确提示需脚本/人工驱动 |
+| 层 2 `agent_integration` | 原生 Agent 接入：发现、会话列举/读取/发消息/恢复/取消、结果读取 | v0.9 试验 DB：豆包与 WorkBuddy AI 的 `discover/session.list/session.read/session.send/session.resume/session.cancel/result.read` 均以真实操作证据声明 supported（WorkBuddy AI 本地 SQLite+JSONL 只读、桌面 UI 自动化控制；豆包桌面 UI/AX）。`evidence/matrix_v09.json` 可复核 | 均为真实桌面/本地路径验证；**不等于拿到公开原生会话 API**（CLI/端口/代码未提供可用控制接口），也不代表其它 12 个应用已接入 |
+| 层 3 `session_control` | Session 控制：启动/恢复/取消/读状态/发消息 | v0.9 试验 DB：豆包与 WorkBuddy AI 的 `start/resume/cancel/read_status/send_message` 均经桌面 UI 自动化实测声明 supported（WorkBuddy AI 的 `read_status` 另可读 SQLite `sessions.status`）；`acc_worker.py` 的受控测试执行器仍保留自己的演示声明 | 桌面 UI 自动化不是稳定原生 API；`read_status` 对豆包只是通过停止按钮/文本稳定观察，不是结构化状态字段 |
+| 层 4 `handoff` | 跨 Agent 交接：ACC 内核机制 + 各 Agent 的接收/续接/验收能力 | ACC 内核 `prepare/deliver/ack/verify/resume` = supported；v0.9 真实 `logslice` 试验中 WorkBuddy AI（`workbuddy-ai`/`workbuddy-ai-b`，同一产品的新会话 profile）`receive/continue` = supported（读取 `.acc/resume.md` 并完成剩余工作）；独立验收由 `acc-verifier` 脚本执行（`handoff.verify_handoff` 未由 WorkBuddy AI 自身声明） | 内核支持交接 ≠ 任意 Agent 已能自主读取/接续；豆包未做真实 handoff 接续（`receive/continue/verify_handoff` 仍 unknown）；WorkBuddy AI 的 `verify_handoff` 仍 unknown |
 
 ## 命令
 
@@ -30,14 +31,32 @@ acc adapter probe --agent claude-code [--live] [--cli <path>] --format json
 - `declare --state supported` 必须带非空 `--evidence`，否则报错；证据写入 `adapter_capabilities` 并记 `adapter.capability_declared` 事件。
 - `probe` 先找本机可执行文件并跑 `--version`，只能据此声明 `agent_integration.discover=supported`；`--live` 才做一次最小真实调用（如 Claude Code `-p --output-format json --max-turns 1 --session-id <uuid>`），**只有返回成功且拿到 session_id 才声明 `session_control.start` / `agent_integration.result.read` supported**；凭据不足/报错只把 `start` 记为 `unknown` 并保存失败证据，不把“CLI 存在”当“Session 可控”。`session.resume`、`session.list`、`session.send`、`session.cancel` 等未实测前保持 unknown。
 
-## 2026-12-21 Sora 实测快照（`trials/v07-continuity-2026-12-21/`）
+## 2026-12-21 v0.9 真实对象快照（`trials/v09-real-objects-2026-12-21/`）
+
+证据文件：`evidence/capabilities_workbuddy_ai.json`、`evidence/capabilities_doubao.json`、`evidence/matrix_v09.json`、`evidence/continuity_report_w1.json`；试验 DB `trials/v09-real-objects-2026-12-21/acc.db`。完整报告见同目录 `REPORT.md`。
+
+| 能力（agent_integration） | WorkBuddy AI 5.12.5 | 豆包 Windows 桌面版 | 证据摘要 |
+| --- | --- | --- | --- |
+| `discover` | supported | supported | WorkBuddy：运行中 `WorkBuddyAI-app.exe` + 配置目录 `C:/Users/<user>/.workbuddy-ai`；豆包：`Doubao.ChatApp` 窗口/AX 侧栏 |
+| `session.list` | supported（本地 SQLite `sessions` 只读） | supported（AX 侧栏 `conversation_<id>` 链接枚举） | WorkBuddy 列出本轮 A/B/B2/验证会话；豆包列出主对话/测试会话等 |
+| `session.read` | supported（JSONL 事件与 `providerData.rawUsage`） | supported（AX 文本） | WorkBuddy 解析消息/思考/工具调用/用量；豆包读取 OK/RESUMED 与取消后部分文本 |
+| `session.send` | supported（桌面 UI 自动化新建任务） | supported（桌面 UI Ctrl+Shift+K 新建对话） | WorkBuddy 新会话 `redacted-session-04-...` 回复 OK；豆包新会话 `redacted-conversation-3` 回复 OK |
+| `session.resume` | supported（桌面 UI 点开同一会话追加消息） | supported（点回同一会话追加消息） | WorkBuddy 同会话 `redacted-session-04-...` 发送 005 回复 RESUMED，JSONL 同文件增至 20269 字节；豆包同会话发送 002 回复 RESUMED，URL/ID 不变 |
+| `session.cancel` | supported（桌面 UI 点击「停止」） | supported（桌面 UI 点击右下角蓝色停止按钮） | WorkBuddy Agent A 会话 JSONL 末条 `Interrupted by user`；豆包长文请求生成到 5/20 段时停止，2 秒后及约 3 分钟后文本仍停留在 5 段 |
+| `result.read` | supported（最终回复 + rawUsage Token 明细） | supported（最终/部分回复文本；**无 Token 用量**） | WorkBuddy 有逐请求 token 统计；豆包 UI/AX 不暴露 token |
+
+- `session_control` 层同步声明：WorkBuddy AI 与豆包的 `start/resume/cancel/read_status/send_message` 均已按真实 UI/本地只读证据声明 supported；其中豆包 `read_status` 是 AX/截图中停止按钮存在/消失与文本稳定，不是结构化状态字段。
+- `handoff` 层：WorkBuddy AI（`workbuddy-ai` 与同一产品第二 profile `workbuddy-ai-b`）`receive/continue` = supported（真实 `logslice` 交接：B 读取 `.acc/resume.md`，仅改测试/README，未重写 core/cli；35 tests OK、独立验收 23/23；人工对照 30 tests OK、独立验收 23/23）；WorkBuddy AI `verify_handoff` = unknown（独立验收由 `acc-verifier` 脚本执行）；豆包 `receive/continue/verify_handoff` 均 unknown（未做真实 handoff 接续）。
+- **接口边界**：WorkBuddy AI 的会话发送/取消/恢复没有可用公开 API；`codebuddy` CLI 独立运行返回 `Authentication required`，未绕过；本地端口 18489/39141/61538 探测不是会话控制 API。豆包未发现可用本地会话 CLI/数据库，全部走桌面 UI/AX。**不要把上述 supported 解读为“存在稳定原生 API”或“任意商业 Agent 自动接续”。**
+
+## 2026-12-21 v0.7 Sora 实测快照（`trials/v07-continuity-2026-12-21/`）
 
 - 本机盘点（`discover.json`）：Windows 上发现 14 个 Agent 应用（豆包、WorkBuddy、WorkBuddy AI、TRAE CN、Cursor、Qoder、Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot）；`discovered=14, runtime=14, config_only=0`。**盘点只是元数据登记。**
 - Claude Code（`native-probe.json`，真实 CLI v2.1.349）：
   - `agent_integration.discover = supported`（证据：`E:\Program Files\ClaudeCode\claude.EXE`，version 2.1.349）。
   - `--live` 最小 print 探测返回 `is_error=true, api_error=no_credential, result="Not logged in"`，`usage` 所有 token=0、耗时 0.921s、session_id 已生成但无有效会话产出；因此 `session_control.start = unknown`（不是 unsupported，也不是 supported）。
   - `session.list/read/send/resume/cancel` 与 `result.read` 均未实测 → unknown。
-- 其余 13 个本机应用：未做真实接口登录/调用探测（`codex` CLI 不在 PATH；Cursor 等为桌面应用），全部能力保持 unknown。
+- 其余 13 个本机应用（v0.7 当时）：未做真实接口登录/调用探测（`codex` CLI 不在 PATH；Cursor 等为桌面应用），全部能力保持 unknown；其中豆包与 WorkBuddy AI 已在 v0.9 另做真实验证（见上方快照）。
 - 受控测试适配器（仅在 `demo_v07.py` 的演示 DB 中声明，`REPORT.json` 可复核）：
   - `worker-a`：`session_control.start = supported`（ACC 拉起真实子进程，子进程实际调用 `attempt progress/artifact` 写文件后阻塞，随后被 harness 终止）。
   - `worker-b`：`session_control.start`、`handoff.receive`、`handoff.continue = supported`（子进程真实读取 `.acc/resume.md` 与交接包，ack 后只读核对已有 slugify，仅追加 `word_count`，登记产物并 complete）。

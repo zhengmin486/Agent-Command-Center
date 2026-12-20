@@ -1,0 +1,339 @@
+diff --git a/README.md b/README.md
+index 9a9cf45..cbcd22d 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ A small, dependency-free NDJSON log filtering and summary CLI.
+ 
+-## Feature specification (target state)
++## Feature specification
+ 
+ Each input line is a JSON object:
+ 
+@@ -27,9 +27,59 @@ Behavior:
+ 4. Without `--summary`, write one canonical JSON line per matching record (`ensure_ascii=False`, compact separators `(",", ":")`, original key insertion order).
+ 5. With `--summary`, write exactly one JSON object to standard output: `{"by_level": {...}, "total": N}`. `by_level` always contains all four keys `DEBUG`, `INFO`, `WARN`, `ERROR` (zero when absent) and `total` is the total number of matched records.
+ 6. Exit status 0 on success, 2 on invalid arguments or invalid input. Errors go to standard error only.
+-7. Provide unit tests under `tests/` covering filtering, summary, validation errors, timezone handling, and CLI exit codes. Run them with `python -m unittest discover -s tests -v`.
+-8. Update this README with concrete usage examples once implemented.
++
++## Usage examples
++
++Given an input file `app.log`:
++
++```console
++$ cat app.log
++{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"server started","host":"web-1"}
++{"ts":"2026-12-21T18:00:00+08:00","level":"warn","message":"disk almost full","host":"web-1"}
++{"ts":"2026-12-21T10:00:01Z","level":"error","message":"server crashed","host":"web-2"}
++{"ts":"2026-12-21T09:59:59","level":"DEBUG","message":"cache warm"}
++```
++
++Filter by level (case-insensitive; original spelling is preserved in the output):
++
++```console
++$ python -m logslice --level error < app.log
++{"ts":"2026-12-21T10:00:01Z","level":"error","message":"server crashed","host":"web-2"}
++```
++
++Filter by an inclusive UTC time window and a case-sensitive substring. Note that
++`18:00:00+08:00` is the same instant as `10:00:00Z`, so it falls inside the
++window as well:
++
++```console
++$ python -m logslice --since 2026-12-21T09:59:59 --until 2026-12-21T10:00:00 --contains server < app.log
++{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"server started","host":"web-1"}
++```
++
++Summarize the matched records:
++
++```console
++$ python -m logslice --summary < app.log
++{"by_level":{"DEBUG":1,"INFO":1,"WARN":1,"ERROR":1},"total":4}
++```
++
++A bad record fails fast with a line number, and stdout stays empty:
++
++```console
++$ printf '%s\n' '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}' 'not-json' | python -m logslice
++logslice: line 2: invalid JSON: Expecting value: line 1 column 1 (char 0)
++$ echo $?
++2
++```
+ 
+ ## Implementation status
+ 
+-Skeleton only; the feature above is not implemented yet.
+\ No newline at end of file
++Implemented: parsing, validation, filtering, summary, CLI, and unit tests under
++`tests/` covering filtering, summary, validation errors, timezone handling, and
++CLI exit codes.
++
++Run the test suite with:
++
++```console
++python -m unittest discover -s tests -v
++```
+diff --git a/logslice/cli.py b/logslice/cli.py
+index 438bf68..040f633 100644
+--- a/logslice/cli.py
++++ b/logslice/cli.py
+@@ -1,23 +1,96 @@
+-"""Command-line entry point for logslice (skeleton)."""
++"""Command-line entry point for logslice."""
+ 
+ from __future__ import annotations
+ 
+ import argparse
++import sys
++from typing import Any, Sequence
+ 
+ from . import __version__
++from .core import (
++    InputError,
++    canonical_json,
++    filter_records,
++    parse_level,
++    parse_line,
++    parse_timestamp,
++    summarize,
++)
++
++
++class UsageError(Exception):
++    """Raised when command-line arguments are invalid."""
++
++
++class _ArgumentParser(argparse.ArgumentParser):
++    def error(self, message: str) -> None:
++        raise UsageError(message)
++
++
++def _level_arg(value: str) -> str:
++    try:
++        return parse_level(value)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(str(exc)) from exc
++
++
++def _timestamp_arg(value: str) -> str:
++    try:
++        parse_timestamp(value)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(str(exc)) from exc
++    return value
+ 
+ 
+ def build_parser() -> argparse.ArgumentParser:
+-    parser = argparse.ArgumentParser(prog="logslice")
++    parser = _ArgumentParser(prog="logslice")
+     parser.add_argument("--version", action="version", version=__version__)
+-    parser.add_argument("--level")
+-    parser.add_argument("--since")
+-    parser.add_argument("--until")
++    parser.add_argument("--level", type=_level_arg)
++    parser.add_argument("--since", type=_timestamp_arg)
++    parser.add_argument("--until", type=_timestamp_arg)
+     parser.add_argument("--contains")
+     parser.add_argument("--summary", action="store_true")
+     return parser
+ 
+ 
+-def main(argv: list[str] | None = None) -> int:
+-    build_parser().parse_args(argv)
+-    raise NotImplementedError("logslice CLI is not implemented yet")
+\ No newline at end of file
++def main(argv: Sequence[str] | None = None) -> int:
++    """Run the CLI and return the process exit status.
++
++    Input is fully parsed before anything is written to stdout, so a bad
++    line anywhere in the stream leaves stdout empty.
++    """
++    parser = build_parser()
++    try:
++        args = parser.parse_args(argv)
++    except UsageError as exc:
++        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
++        return 2
++
++    records: list[dict[str, Any]] = []
++    for line_no, raw in enumerate(sys.stdin, 1):
++        if not raw.strip():
++            continue
++        try:
++            records.append(parse_line(raw, line_no))
++        except InputError as exc:
++            print(f"{parser.prog}: {exc}", file=sys.stderr)
++            return 2
++
++    matched = list(
++        filter_records(
++            records,
++            level=args.level,
++            since=args.since,
++            until=args.until,
++            contains=args.contains,
++        )
++    )
++
++    if args.summary:
++        lines = [canonical_json(summarize(matched))]
++    else:
++        lines = [canonical_json(record) for record in matched]
++
++    if lines:
++        sys.stdout.write("\n".join(lines) + "\n")
++    return 0
+diff --git a/logslice/core.py b/logslice/core.py
+index 471951b..a445d2d 100644
+--- a/logslice/core.py
++++ b/logslice/core.py
+@@ -1,32 +1,135 @@
+-"""Core filtering and summary logic for logslice.
+-
+-Skeleton only: implementation is intentionally left to the assigned agent.
+-"""
++"""Core parsing, filtering and summary logic for logslice."""
+ 
+ from __future__ import annotations
+ 
++import json
++from datetime import datetime, timezone
+ from typing import Any, Iterable
+ 
+ LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
+ 
+ 
+-def parse_timestamp(value: str):
+-    """Parse an ISO-8601 timestamp to a timezone-aware datetime in UTC."""
+-    raise NotImplementedError
++class InputError(ValueError):
++    """An input line is not a valid log record."""
++
++    def __init__(self, line: int, detail: str) -> None:
++        super().__init__(f"line {line}: {detail}")
++        self.line = line
++        self.detail = detail
++
++
++def parse_timestamp(value: str) -> datetime:
++    """Parse an ISO-8601 timestamp and return it as a UTC datetime.
++
++    Naive timestamps are interpreted as UTC.  ``Z`` is normalised to
++    ``+00:00`` so that older Python versions accept it as well.
++    """
++    if not isinstance(value, str):
++        raise ValueError("ts must be a string")
++    text = value.strip()
++    if not text:
++        raise ValueError("ts must not be empty")
++    if text[-1] in "Zz":
++        text = f"{text[:-1]}+00:00"
++    try:
++        parsed = datetime.fromisoformat(text)
++    except ValueError as exc:
++        raise ValueError(f"invalid ISO-8601 timestamp: {value!r}") from exc
++    if parsed.tzinfo is None:
++        parsed = parsed.replace(tzinfo=timezone.utc)
++    return parsed.astimezone(timezone.utc)
++
++
++def parse_level(value: Any) -> str:
++    """Validate a level and return its upper-case form."""
++    if not isinstance(value, str):
++        raise ValueError("level must be a string")
++    normalized = value.upper()
++    if normalized not in LEVELS:
++        raise ValueError(f"unknown level: {value!r}")
++    return normalized
++
++
++def _reject_constant(value: str) -> None:
++    # json.loads accepts NaN / Infinity by default, which is not valid JSON.
++    raise ValueError(f"invalid JSON constant: {value}")
++
++
++def parse_line(raw: str, line_no: int) -> dict[str, Any]:
++    """Parse and validate one NDJSON line, returning the original object.
++
++    The returned dict keeps the key insertion order from the input so that
++    canonical output does not reorder fields.
++    """
++    try:
++        record = json.loads(raw, parse_constant=_reject_constant)
++    except ValueError as exc:
++        raise InputError(line_no, f"invalid JSON: {exc}") from exc
++    if not isinstance(record, dict):
++        raise InputError(line_no, "record must be a JSON object")
++    for field in ("ts", "level", "message"):
++        if field not in record:
++            raise InputError(line_no, f"missing required field: {field!r}")
++    try:
++        parse_timestamp(record["ts"])
++    except ValueError as exc:
++        raise InputError(line_no, f"invalid ts: {exc}") from exc
++    try:
++        parse_level(record["level"])
++    except ValueError as exc:
++        raise InputError(line_no, f"invalid level: {exc}") from exc
++    if not isinstance(record["message"], str):
++        raise InputError(line_no, "invalid message: must be a string")
++    return record
++
++
++def _as_utc(value: str | datetime | None) -> datetime | None:
++    if value is None:
++        return None
++    if isinstance(value, datetime):
++        if value.tzinfo is None:
++            return value.replace(tzinfo=timezone.utc)
++        return value.astimezone(timezone.utc)
++    return parse_timestamp(value)
+ 
+ 
+ def filter_records(
+     records: Iterable[dict[str, Any]],
+     *,
+     level: str | None = None,
+-    since: str | None = None,
+-    until: str | None = None,
++    since: str | datetime | None = None,
++    until: str | datetime | None = None,
+     contains: str | None = None,
+ ) -> Iterable[dict[str, Any]]:
+     """Yield records matching all supplied filters."""
+-    raise NotImplementedError
++    wanted_level = parse_level(level) if level is not None else None
++    lower = _as_utc(since)
++    upper = _as_utc(until)
++
++    for record in records:
++        if wanted_level is not None and parse_level(record["level"]) != wanted_level:
++            continue
++        if lower is not None or upper is not None:
++            ts = parse_timestamp(record["ts"])
++            if lower is not None and ts < lower:
++                continue
++            if upper is not None and ts > upper:
++                continue
++        if contains is not None and contains not in record["message"]:
++            continue
++        yield record
+ 
+ 
+ def summarize(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+     """Return {"by_level": {...}, "total": N} for already-filtered records."""
+-    raise NotImplementedError
+\ No newline at end of file
++    by_level = {name: 0 for name in LEVELS}
++    total = 0
++    for record in records:
++        by_level[parse_level(record["level"])] += 1
++        total += 1
++    return {"by_level": by_level, "total": total}
++
++
++def canonical_json(value: Any) -> str:
++    """Serialize with compact separators and unescaped non-ASCII characters."""
++    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))

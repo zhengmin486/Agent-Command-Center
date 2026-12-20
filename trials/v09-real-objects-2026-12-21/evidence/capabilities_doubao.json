@@ -1,0 +1,83 @@
+{
+  "object": "豆包",
+  "product": "豆包 Windows 桌面应用（Doubao.ChatApp）",
+  "verified_at": "2026-12-21T06:11:27+08:00",
+  "verification_method": "真实桌面应用 UI 操作与 Chromium accessibility tree 读取（GCU/omni_device_use）；非受控模拟",
+  "interfaces": {
+    "control_and_read": "桌面 UI accessibility tree；当前会话文档 URL 为 chrome://doubao-chat/chat/<conversationId>；侧栏会话链接 Identifier=conversation_<id> 可枚举并点击切换",
+    "native_local_api": "未发现可用本地会话 API/CLI/会话数据库；所有会话能力通过桌面 UI 验证",
+    "usage": "AX/UI 未暴露 Token 用量；仅能读取回复文本与界面状态"
+  },
+  "capabilities": {
+    "discover": {
+      "state": "supported",
+      "evidence": "通过运行中应用 Doubao.ChatApp 桌面窗口识别；AX 侧栏链接 Identifier=conversation_<id> 可列出真实会话 ID"
+    },
+    "session.list": {
+      "state": "supported",
+      "evidence": "AX 侧栏实测列出主对话 redacted-conversation-1、GitHub仓库本地落地 redacted-conversation-2、测试会话 ACC接口验证001 redacted-conversation-3 等真实会话；可通过链接切换"
+    },
+    "session.read": {
+      "state": "supported",
+      "evidence": "切换到会话 redacted-conversation-3 后 AX 文本可读取用户消息与助手回复 OK/RESUMED；切换其他会话再切回历史仍在"
+    },
+    "session.send": {
+      "state": "supported",
+      "evidence": "Ctrl+Shift+K 新建对话并发送 ACC 接口验证 001；创建真实会话 redacted-conversation-3（标题「ACC接口验证001」），用户文本与助手回复 OK 可在 AX 读取"
+    },
+    "session.resume": {
+      "state": "supported",
+      "evidence": "从会话 redacted-conversation-3 点击离开到 GitHub 会话再点回，读取到旧消息；发送 ACC 接口验证 002，助手回复 RESUMED；URL/会话 ID 仍为 redacted-conversation-3"
+    },
+    "session.cancel": {
+      "state": "supported",
+      "evidence": "在同一会话发送 ACC 接口验证 003（3000 字、20 段长文）于 epoch_ms=1797804472200；生成到第 5 段时于 epoch_ms=1797804492699 点击右下角蓝色停止按钮（归一化坐标 [773,962]，AX 无按钮名）；2 秒后及约 3 分钟后 AX 文本均停留在标题《慢慢来，光阴不催》+ 一至五共 5 段，停止图标消失，输出未继续增长（5/20 段）"
+    },
+    "result.read": {
+      "state": "supported",
+      "evidence": "AX 可读取完整回复文本与分段；取消测试可读到已生成的 5 段部分输出"
+    },
+    "handoff.receive": {
+      "state": "unknown",
+      "evidence": "本轮真实交接试验由 WorkBuddy AI 承担 Agent B；未对豆包做真实 handoff 接续测试"
+    },
+    "handoff.continue": {
+      "state": "unknown",
+      "evidence": "未验证"
+    },
+    "handoff.verify_handoff": {
+      "state": "unknown",
+      "evidence": "未验证；v0.7 受控演示的声明不属于本轮真实对象验证"
+    }
+  },
+  "trials": {
+    "test_session_id": "redacted-conversation-3",
+    "test_session_title": "ACC接口验证001",
+    "send_probe_prompt": "ACC 接口验证 001（发送测试）：请只回复 OK，不要调用工具。",
+    "send_reply": "OK",
+    "resume_probe_prompt": "ACC 接口验证 002（恢复会话）：请只回复 RESUMED，不要调用任何工具。",
+    "resume_reply": "RESUMED",
+    "cancel_probe": {
+      "prompt": "ACC 接口验证 003（取消测试）：请写一篇至少 3000 字的中文散文，分 20 段，每段慢慢展开，不要调用工具。",
+      "sent_epoch_ms": 1797804472200,
+      "stopped_epoch_ms": 1797804492699,
+      "observed_title": "《慢慢来，光阴不催》",
+      "observed_sections": [
+        "一",
+        "二",
+        "三",
+        "四",
+        "五"
+      ],
+      "requested_sections": 20,
+      "stable_after_2s_and_about_3min": true,
+      "stop_icon_disappeared": true
+    }
+  },
+  "limitations": [
+    "仅通过桌面 UI/AX 接入，依赖窗口可见与 UI 结构；不同版本可能改变 AX 名称或布局",
+    "停止按钮 AX 无语义名称，需按截图归一化坐标点击",
+    "未提供 Token/用量读取；无法从 AX 得到生成长度等精确指标",
+    "未验证真实 handoff 接续与独立验收"
+  ]
+}

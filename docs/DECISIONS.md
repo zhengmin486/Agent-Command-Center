@@ -239,6 +239,19 @@
 - 验证：`prototype/test_acc.py` 新增 `TestAgentLayers` 8 个用例，用标准库 `ThreadingHTTPServer` 起本机假 OpenAI 兼容服务，覆盖两层状态/密钥不打印、tool-call 循环与 token/audit、metrics 动态计数、白名单拒绝高权限工具、仅创建 pending 审批、Attempt 归属拒绝、缺配置零模型调用、HTTP 401 脱敏失败、`max_steps`。Sora 全量 **33 tests OK / 1 skip（170.7s，skip 为需系统 openssl 的 v0.6 用例）**；云主机 vm 解压本次提交归档后全量 **33 tests OK / 1 skip（94.4s，skip 为仅 Windows 的桌面截图用例）**；实测记录见 `trials/v08-agent-layers-2026-12-21/REPORT.md`。
 - 边界：仅在本机假 OpenAI 兼容服务上完成端到端验证，未使用真实外部 API 凭据联调，未验证各家厂商兼容差异（工具调用格式、流式、计费口径）；独立层不自动拆分/调度工作项，不代替宿主规划，不自动批准；API Key 轮换、配额/预算上限与多模型路由仍属后续。
 
+### DEC-030：v0.9 以真实对象验证能力矩阵与跨会话交接（豆包 + WorkBuddy AI）
+- 状态：Accepted（2026-12-21）
+- 背景：v0.7/v0.8 的四层能力矩阵中，豆包和 WorkBuddy AI 仍为 unknown，既有 handoff 闭环仅由受控测试执行器证明；用户要求选豆包和 WorkBuddy AI 作为第一批真实对象，验证 Session 发现/读取/发送/恢复/取消，并用真实开发任务验证 A 中断 → ACC 保存 → B 接续 → 独立验收，与人工交接对照。
+- 决定：
+  1. **按真实可用路径逐项声明，不虚构原生 API**：WorkBuddy AI 5.12.5 的会话元数据/内容只读走本地 SQLite `workbuddy.db.sessions` 与 `projects/**/<sessionId>.jsonl`（含 `providerData.rawUsage`）；发送/取消/恢复通过桌面 UI 自动化实测。豆包没有发现可用本地会话 CLI/数据库，全部通过桌面 UI/AX 实测。`agent_integration` 七项与 `session_control` 五项只有经实测才标 supported，并在证据里写明“桌面 UI 自动化桥接/本地只读”边界；未验证的 handoff 能力（豆包全部、WorkBuddy AI `verify_handoff`）保持 unknown。
+  2. **WorkBuddy AI CLI 不绕过认证**：`codebuddy` CLI 独立进程返回 `Authentication required`，本机 18489/39141/61538 端口探测不是会话 API，因此没有将其包装成可编程接口。
+  3. **真实交接试验固定为 `logslice`**：真实 Agent A（WorkBuddy AI 桌面会话）完成部分实现后被用户点击停止中断；ACC 保存 A 的产物/快照/失败尝试，生成 H-1 与 `.acc/resume.md`；真实 Agent B（WorkBuddy AI 新会话独立 profile `workbuddy-ai-b`，因为 ACC 拒绝 same-agent handoff）只读 resume 并继续，最终 35 tests OK、独立验收 23/23；人工对照分支 B2 由人工整理 428 字符交接 prompt，最终 30 tests OK、独立验收 23/23。
+  4. **指标与对照口径**：记录人工搬运次数/字符数、首次有效修改耗时、是否重复实现 A 已完成单元、请求数/工具调用数/Token；Token 用 JSONL `providerData.rawUsage` 累加，首次有效修改用目标测试文件 mtime。结果：ACC 分支人工状态内容搬运 0 次（仅 164 字符路径指令），人工分支 1 次（428 字符、3 个状态片段）；首次有效修改 49.875s vs 77.394s（快 27.519s，约 -35.6%）；重复实现均为 0；但 ACC 分支总时长 135.3s vs 107.9s、total token 1,265,184 vs 612,439（约 2.07 倍）、requests 25 vs 12、tool calls 39 vs 18，主因是 Agent B 额外建立任务清单/检查 ACC 项目与同级 `repo-manual`，且 `.acc/resume.md` 末尾出现 ACC 命令引起探索。
+  5. **版本与证据归档**：版本信息同步 v0.9（CLI/matrix/metrics/continuity/Core/Node）；试验 DB 与证据归档到 `trials/v09-real-objects-2026-12-21/`，报告见同目录 `REPORT.md`，能力矩阵快照见 `docs/ADAPTER_MATRIX.md`。
+- 原因：先证明“真实对象上哪些路径确实可用”，再决定是否值得做稳定 Native Adapter；把 UI 自动化桥接和本地只读接口按事实分层记录，避免把 supported 误读为官方 API 支持；真实交接试验同时暴露 ACC 还存在的 Token/注意力开销。
+- 验证：`prototype/test_acc.py` 全量 33 tests OK / 1 skip（123.5s，skip 为需 openssl 的 v0.6 用例）；独立验收脚本 `trials/v09-real-objects-2026-12-21/acceptance_check.py` 对两分支均 23/23、exit 0；WorkBuddy AI/豆包能力证据 JSON 与 `matrix_v09.json` 已归档。
+- 边界：UI 自动化依赖桌面窗口可见和 AX/布局稳定，不等于稳定原生 API；豆包 UI/AX 不暴露 Token 用量；豆包未做真实 handoff 接续，`verify_handoff` 未由 WorkBuddy AI 自身声明；试验留下的应用会话（豆包 `ACC接口验证001`、WorkBuddy 验证会话及 A/B/B2 会话）与 `repo-manual` 副本未删除，需用户决定保留/清理；ACC `continuity report` 的 `manual_interventions_after_failure=0` 只按已记录的非审批 user 事件统计，不代表操作过程没有人工步骤（启动 B、发送指令等在本试验中由操作代理执行并记录为操作方动作）。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

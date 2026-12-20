@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.8 端到端回归测试（标准库 unittest，不依赖第三方包）。"""
+"""ACC v0.9 端到端回归测试（标准库 unittest，不依赖第三方包）。"""
 from __future__ import annotations
 
 import json
@@ -1002,7 +1002,7 @@ class TestContinuity(AccTestCase):
     def test_adapter_capability_matrix_defaults_and_required_evidence(self):
         self.seed_agents()
         m = json.loads(self.run_acc("adapter", "matrix", "--format", "json"))
-        self.assertEqual(m["version"], "0.8")
+        self.assertEqual(m["version"], "0.9")
         self.assertIn("node_remote", m)
         self.assertIn("acc_kernel_handoff", m)
         for aid in ("doubao", "workbuddy-1"):
@@ -1306,7 +1306,7 @@ class TestAgentLayers(AccTestCase):
         p = self._run("agent", "layers", "--format", "json")
         self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["version"], "0.8")
+        self.assertEqual(data["version"], "0.9")
         h = data["layers"]["hosted"]
         s = data["layers"]["standalone_api"]
         self.assertTrue(h["default"])
@@ -1355,7 +1355,7 @@ class TestAgentLayers(AccTestCase):
         self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
         self.assertNotIn(secret, p.stdout + p.stderr)
         out = json.loads(p.stdout)
-        self.assertEqual(out["version"], "0.8")
+        self.assertEqual(out["version"], "0.9")
         self.assertEqual(out["layer"], "standalone_api")
         self.assertEqual(out["status"], "completed")
         self.assertEqual(out["steps"], 2)
@@ -1409,12 +1409,12 @@ class TestAgentLayers(AccTestCase):
         dump = self.run_acc("status", "--work", "W-1")
         self.assertNotIn(secret, dump)
         rep = json.loads(self.run_acc("metrics", "report", "--format", "json"))
-        self.assertEqual(rep["version"], "0.8")
+        self.assertEqual(rep["version"], "0.9")
         self.assertEqual(rep["model_calls_total"], 2)
         self.assertEqual(rep["token_usage_total"], 33)
         self.assertEqual(rep["standalone_runs"][0]["status"], "completed")
         matrix = json.loads(self._run("adapter", "matrix", "--format", "json", env=env).stdout)
-        self.assertEqual(matrix["version"], "0.8")
+        self.assertEqual(matrix["version"], "0.9")
         self.assertEqual(matrix["agent_layers"]["layers"]["hosted"]["status"], "available")
         self.assertEqual(matrix["agent_layers"]["layers"]["standalone_api"]["status"], "configured")
 

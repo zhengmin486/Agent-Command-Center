@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""ACC v0.8 —— Agent 两层能力版：v0.7 连续性与能力边界之上，把 Agent 能力拆成
-宿主驱动层（默认，豆包等宿主通过 Skill / MCP / CLI 驱动 ACC）与可选独立 API 层
-（显式 `acc agent run` 时由 ACC 调用用户配置的 OpenAI 兼容 API，独立作为 Agent 运行，不需要其他宿主）。
+"""ACC v0.9 —— 真实对象验证版：在 v0.8 Agent 两层能力之上，用豆包与 WorkBuddy AI
+完成 Session 发现/读取/发送/恢复/取消和真实跨会话交接试验，并按证据声明能力矩阵；
+不把桌面 UI 自动化桥接包装成原生会话 API。
 
 设计要点（对应 docs/DECISIONS.md）：
 - 确定性内核 + 默认零 LLM：宿主驱动层不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017 / DEC-029）。
@@ -26,6 +26,9 @@
 - v0.8 Agent 两层（DEC-029）：`acc agent layers` 展示宿主驱动层（默认，零模型调用）与独立 API 层
   （显式 `acc agent run`，OpenAI 兼容 Chat Completions，窄工具白名单，同内核审批/fence/审计）。
   API Key 只从环境变量读取、不入库不打印；调用/token 记入 model_calls；不能批准审批/验收/核验产物/桌面执行。
+- v0.9 真实对象验证（DEC-030）：豆包与 WorkBuddy AI 的 Session 能力按实际接口声明（WorkBuddy AI：本地
+  SQLite/JSONL 读取 + 桌面 UI 自动化操作；豆包：桌面 UI/AX 读取与操作）；真实 logslice 交接试验完成
+  A 中断 → ACC 保存/拼装交接包 → B 接手 → 独立验收，并记录人工搬运与 Token/时间对照。
 """
 from __future__ import annotations
 
@@ -3373,7 +3376,7 @@ def cmd_agent_run(args):
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.8 — Agent 两层能力版（宿主驱动层默认零 LLM + 可选独立 API Agent 层；叠加 v0.7 四层能力矩阵 / 失效看护 / 交接证据门 / 成本度量）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.9 — 真实对象验证版（豆包/WorkBuddy AI 会话能力实测 + 真实 logslice 交接试验；叠加 v0.8 Agent 两层能力、宿主驱动层默认零 LLM + 可选独立 API Agent 层、v0.7 四层能力矩阵 / 失效看护 / 交接证据门 / 成本度量）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
