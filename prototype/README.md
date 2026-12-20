@@ -1,8 +1,8 @@
-# ACC v0.9 原型——真实对象验证：豆包 + WorkBuddy AI Session 实测与真实 logslice 交接（叠加 v0.8 Agent 两层能力、v0.7 能力边界矩阵/失效接续/成本度量）
+# ACC v0.9 原型——真实对象验证：豆包 + WorkBuddy AI Session 实测与真实 logslice 交接（叠加 v0.10 本地 OAuth MCP、v0.8 Agent 两层能力、v0.7 能力边界矩阵/失效接续/成本度量）
 
 这是 ACC 的纵向薄片：**默认确定性、宿主驱动层零 LLM、零 API Key、本地 SQLite、事件日志为真相源**；v0.8 起另有一个**显式启用**的独立 API Agent 层（`acc agent run`，使用用户配置的 OpenAI 兼容 API，不需要其他宿主）。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。v0.7 按议题 #2 增加 **能力边界矩阵（四层分开、默认 unknown、supported 需证据）**、**Agent 失效检测与接续闭环**（`attempt watch/heartbeat/monitor/diagnose`、`incident`、约束/决策/快照交接、verify 证据门、`continuity report`）与 **资源/流量/模型调用成本度量**（`metrics sample/report`、Core `traffic_counters`/`poll_interval_s`）；新增受控测试执行器 `acc_worker.py` 与 `demo_v07.py` 真实跑通闭环，并明确其不是原生商业 Agent；Sora 本机 Claude Code `--live` 探测未登录（no_credential），原生 Session 控制仍 unknown。v0.8 把 Agent 能力分成两层：**宿主驱动层（默认）**由豆包等宿主经 Skill/MCP/CLI 驱动归一内核（零模型调用、不需要 API Key）；**独立 API Agent 层（显式启用）**由 `acc agent run --prompt ...` 用用户配置的 OpenAI 兼容 API 直接运行最小 Agent loop，默认 `acc-standalone`，只能调用 10 个窄工具白名单（只读查询、工作项登记、发起 pending 审批、归属自己的 Attempt 进度/产物登记），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；`agent_runs`/`model_calls` 审计、`metrics report` 动态统计 token，API Key 只从环境变量读取、不落库不打印；详见 `docs/AGENT_LAYERS.md` 与 `trials/v08-agent-layers-2026-12-21/REPORT.md`（端到端用本机假 OpenAI 兼容服务，未用真实外部 API 凭据联调）。v0.9 做真实对象验证：豆包与 WorkBuddy AI 5.12.5 逐项实测 Session 发现/读取/发送/恢复/取消并写入能力矩阵；真实 `logslice` 任务由 Agent A 中断 → ACC 保存产物/交接包 → Agent B 读取 `.acc/resume.md` 续接 → 独立验收，与人工交接对照。详见 `docs/ADAPTER_MATRIX.md` 与 `trials/v09-real-objects-2026-12-21/REPORT.md`（诚实边界：操作接口为桌面 UI 自动化桥接，不是稳定原生 API）。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。v0.7 按议题 #2 增加 **能力边界矩阵（四层分开、默认 unknown、supported 需证据）**、**Agent 失效检测与接续闭环**（`attempt watch/heartbeat/monitor/diagnose`、`incident`、约束/决策/快照交接、verify 证据门、`continuity report`）与 **资源/流量/模型调用成本度量**（`metrics sample/report`、Core `traffic_counters`/`poll_interval_s`）；新增受控测试执行器 `acc_worker.py` 与 `demo_v07.py` 真实跑通闭环，并明确其不是原生商业 Agent；Sora 本机 Claude Code `--live` 探测未登录（no_credential），原生 Session 控制仍 unknown。v0.8 把 Agent 能力分成两层：**宿主驱动层（默认）**由豆包等宿主经 Skill/MCP/CLI 驱动归一内核（零模型调用、不需要 API Key）；**独立 API Agent 层（显式启用）**由 `acc agent run --prompt ...` 用用户配置的 OpenAI 兼容 API 直接运行最小 Agent loop，默认 `acc-standalone`，只能调用 10 个窄工具白名单（只读查询、工作项登记、发起 pending 审批、归属自己的 Attempt 进度/产物登记），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；`agent_runs`/`model_calls` 审计、`metrics report` 动态统计 token，API Key 只从环境变量读取、不落库不打印；详见 `docs/AGENT_LAYERS.md` 与 `trials/v08-agent-layers-2026-12-21/REPORT.md`（端到端用本机假 OpenAI 兼容服务，未用真实外部 API 凭据联调）。v0.9 做真实对象验证：豆包与 WorkBuddy AI 5.12.5 逐项实测 Session 发现/读取/发送/恢复/取消并写入能力矩阵；真实 `logslice` 任务由 Agent A 中断 → ACC 保存产物/交接包 → Agent B 读取 `.acc/resume.md` 续接 → 独立验收，与人工交接对照。详见 `docs/ADAPTER_MATRIX.md` 与 `trials/v09-real-objects-2026-12-21/REPORT.md`（诚实边界：操作接口为桌面 UI 自动化桥接，不是稳定原生 API）。v0.10 本地 Phase 1 增加 **OAuth 2.1 + 受保护 Streamable HTTP MCP**：`acc oauth serve` 在 `127.0.0.1` 同时做 Authorization Server 与 Resource Server；CIMD 优先 + DCR 兜底，注册客户端初始 pending；授权页只展示一次性配对码，由用户在当前聊天明确回复「批准/拒绝」后经 `acc oauth reply --code ... --reply ... --work W-1` 记账并绑定固定 `chatgpt`（`coordinator`）Agent；`/mcp` 只暴露 12 个只读工具，按 OAuth scope 与 `allowed_work_ids` 鉴权。详见 `docs/MCP_OAUTH.md`，当前未接公网隧道、未联调真实 ChatGPT。
 
 > v0.3 的 MCP 远程入口只在本机回环 `127.0.0.1` + 官方 MCP Client 替身上验证过；v0.4 的移动审批桥在本机 HTTP + 浏览器/脚本客户端上验证；v0.6 的 Core↔Node 已通过 **Pinggy raw TCP 临时隧道**（60 分钟租约）完成云主机↔Sora 的 mTLS 配对、心跳、远程白名单截图、撤销与自动重连实测。尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口，也没有移动端 UI/真实宿主 App；Pinggy 免费隧道地址会变，不能当作生产入口。
 
@@ -20,6 +20,11 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
 | `acc_mcp.py` | v0.3 MCP 壳（stdio，官方 MCP Python SDK）；把 10 个窄工具转成 `acc.py` 子命令 |
+| `acc_mcp_http.py` | v0.10 本地 HTTP MCP：官方 SDK `MCPServer` + OAuth 2.1 AS/RS，`/mcp` 暴露 12 个只读协调工具，按 scope 与 Work allowlist 鉴权；`serve` 仅绑定 loopback |
+| `acc_oauth.py` | v0.10 OAuth 2.1 provider：CIMD（优先）/DCR（兜底）、一次性配对码与聊天批准、授权码 + PKCE、不透明 token 哈希存储与 refresh 轮换/重放撤销、审计、consent HTML/状态接口 |
+| `acc_coordinator.py` | v0.10 只读协调查询层：Work/Session/Attempt/Artifact/Handoff/能力矩阵摘要，所有按 Work 取数校验 `allowed_work_ids` |
+| `test_acc_oauth.py` | v0.10 OAuth/HTTP MCP 端到端测试（4 个用例，临时 SQLite + 本地 fixture） |
+| `acc_tunnel.py` | ChatGPT Secure MCP Tunnel 本机助手：`setup`/`doctor`/`run`/`show-profile`，从本机文件或环境变量读取 tunnel ID 与 runtime key（`file:`/`env:` 引用，不打印凭据） |
 | `acc_host.py` | v0.3 远程宿主客户端（官方 MCP Client，Streamable HTTP + Bearer token） |
 | `requirements.txt` | v0.3 可选外壳依赖（核心 `acc.py` 仍零第三方依赖） |
 | `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
@@ -54,7 +59,35 @@ python3 prototype/acc.py approval link --id AP-1 --base-url http://<电脑LAN-IP
 python3 prototype/acc.py bridge serve --host 0.0.0.0 --port 8766
 python3 prototype/acc.py agent discover                     # 只读盘点本机 Agent 应用
 python3 prototype/acc.py agent discover --register --node sora   # 幂等登记（不覆盖已有能力/角色/wake）
+python3 prototype/test_acc_oauth.py -v       # v0.10 本地 OAuth 2.1 + HTTP MCP 端到端测试（4 个用例）
+python3 prototype/acc.py oauth serve --host 127.0.0.1 --port 8765  # 本地 OAuth AS + 受保护 /mcp（仅 loopback）
+python3 prototype/acc.py oauth pending --code <配对码>              # 查看授权请求摘要
+python3 prototype/acc.py oauth reply --code <配对码> --reply "批准" --work W-1  # 用户明确回复后记账
+python3 prototype/acc.py oauth grants                              # 查看 grant
+python3 prototype/acc.py oauth revoke --grant G-1                  # 撤销 grant（token 立即失效）
+python3 prototype/acc_tunnel.py setup && python3 prototype/acc_tunnel.py doctor  # ChatGPT Secure MCP Tunnel 本地预检
+python3 prototype/acc_tunnel.py run                               # 预检通过后启动隧道守护进程（需本机 tunnel ID + runtime key）
 ```
+
+## v0.10 新增：本地 OAuth 2.1 + 受保护 HTTP MCP（Phase 1，DEC-033）
+
+目标：让外部协调型 Agent（以 ChatGPT 为代表）按标准 OAuth 2.1 接入 ACC，而不是共享管理员身份或使用固定 Bearer Token。当前只做 Sora 本地闭环，**不接公网隧道，未联调真实 ChatGPT 连接器**；完整端点、安全边界与流程见 `docs/MCP_OAUTH.md`。
+
+```bash
+python prototype/acc.py oauth serve --host 127.0.0.1 --port 8765
+# 另一个终端：
+python prototype/acc.py oauth pending --code <授权页一次性配对码>
+python prototype/acc.py oauth reply --code <码> --reply "批准" --work W-1
+python prototype/acc.py oauth grants
+python prototype/acc.py oauth revoke --grant G-1 --reason "不再授权"
+```
+
+- 服务同时做内置 OAuth 2.1 AS 与 MCP Resource Server；`serve` 拒绝非 loopback 绑定。标准端点为 `/authorize`、`/token`、`/register`、`/revoke`、`/.well-known/oauth-authorization-server`、`/.well-known/oauth-protected-resource/mcp`（另有别名 `/.well-known/oauth-protected-resource`、`/oauth/consent/{id}`、`/oauth/consent/{id}/status`、`/healthz`）。
+- **CIMD 优先**（HTTPS `client_id` 元数据文档，校验 `client_id`/`redirect_uris`/PKCE；防 SSRF、禁重定向、大小/超时限制；元数据变化撤销旧授权）；**DCR 兜底**（`/register` 初始 `pending`，不自动授权）。
+- **配对码 + 当前聊天批准**：授权页只展示请求摘要与一次性配对码（无页面批准按钮）；用户在豆包聊天明确回复「批准/拒绝」后，Agent 用 `oauth reply` 记录 `decided_by=user`、`via=chat`。批准时创建/绑定固定 `chatgpt`（`role=coordinator`）Agent 与 grant；未 `--work` 时无可读 Work。刷新授权页会轮换配对码。
+- **令牌**：不透明 access/refresh token 仅存 sha256；access 默认 15 分钟、refresh 30 天并轮换；旧 refresh 重放撤销整个 grant 家族；`oauth revoke` 或 `/revoke` 立即失效；每次请求从 grant 读取最新 `allowed_work_ids`。
+- **12 个只读工具**：`acc_status`、`acc_agent_list`、`acc_adapter_matrix`、`acc_session_list`、`acc_work_list/show`、`acc_attempt_list/show`、`acc_artifact_list/show`、`acc_handoff_list/show`；按 `core:read/agent:read/session:read/work:read/artifact:read/handoff:read` 校验，越权返回 `insufficient_scope` / `work_not_allowed` 并写 `remote_audit`（不记明文 token）。不提供审批决定、唤醒、Node/桌面执行、验收、产物核验、`session.message` 等写能力。
+- **验证**：`python prototype/test_acc_oauth.py -v` 4 个端到端测试通过（24.697s），覆盖 metadata/401、CIMD 全流程、DCR pending→批准、配对码一次性/拒绝、scope 与 Work allowlist、12 工具、refresh 轮换/重放、grant/`/revoke` 撤销、审计与 SSRF 校验。
 
 ## 本机 Agent 盘点（v0.5.1，2026-12-21）
 

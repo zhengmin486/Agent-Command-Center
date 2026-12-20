@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS agents (
   plan TEXT DEFAULT 'free',
   managed_by TEXT DEFAULT 'host',        -- host=宿主 Agent 拉起的; user=用户自开的 External 会话
   formats TEXT DEFAULT 'skill',           -- skill / mcp / manual
-  role TEXT DEFAULT 'executor',           -- executor / reviewer / both
+  role TEXT DEFAULT 'executor',           -- executor / reviewer / both / coordinator
   capabilities TEXT DEFAULT 'unknown',      -- 默认未知；经真实 Adapter 验证后再声明 observe/steer/resume/replace
   quota_state TEXT DEFAULT 'unknown',       -- unknown / available / exhausted / wait_for_reset / disabled
   quota_reset_at TEXT,
@@ -350,6 +350,119 @@ CREATE TABLE IF NOT EXISTS model_calls (
   total_tokens INTEGER DEFAULT 0,
   latency_ms INTEGER,
   error TEXT                                -- 已脱敏；永不存 API Key
+);
+
+-- 远程 MCP 的 OAuth 2.1 授权（v0.10）：不透明 token 只存 sha256 哈希；
+-- ChatGPT 固定映射到预置的 coordinator Agent，不因客户端注册自动获得权限。
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY,
+  client_type TEXT NOT NULL,                -- cimd / dcr
+  client_name TEXT,
+  metadata TEXT,                            -- 客户端元数据 JSON 快照（不含 access/refresh token）
+  redirect_uris TEXT NOT NULL,              -- JSON 数组
+  client_secret TEXT,                       -- 仅 DCR 机密客户端可能非空
+  token_endpoint_auth_method TEXT DEFAULT 'none',
+  grant_types TEXT,
+  scopes TEXT,
+  agent_id TEXT,                            -- 配对批准后固定为 chatgpt
+  status TEXT DEFAULT 'pending',            -- pending / approved / revoked
+  approved_at TEXT,
+  revoked_at TEXT,
+  metadata_fetched_at TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS agent_grants (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  client_id TEXT,
+  scopes TEXT NOT NULL,                     -- 空格分隔
+  allowed_work_ids TEXT,                    -- JSON 数组；空数组表示不允许任何工作项
+  status TEXT DEFAULT 'active',             -- active / revoked / expired
+  expires_at TEXT,
+  created_at TEXT,
+  revoked_at TEXT,
+  revoked_reason TEXT,
+  approved_by TEXT,
+  approved_via TEXT
+);
+CREATE TABLE IF NOT EXISTS oauth_auth_requests (
+  id TEXT PRIMARY KEY,                      -- 高熵随机值，同时是 /oauth/consent/<id> 的路径秘密
+  pairing_code_hash TEXT,                   -- 一次性配对码的 sha256；页面每次加载轮换
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  redirect_uri_explicit INTEGER DEFAULT 1,
+  code_challenge TEXT NOT NULL,
+  state TEXT,
+  scopes TEXT,                              -- 空格分隔
+  resource TEXT,
+  issuer TEXT,
+  status TEXT DEFAULT 'pending',            -- pending / approved / rejected / expired
+  expires_at TEXT NOT NULL,
+  created_at TEXT,
+  decided_at TEXT,
+  decided_by TEXT,
+  decision_reply TEXT,
+  grant_id TEXT,
+  redirect_url TEXT,                        -- 仅在批准后短时保存；含一次性授权码
+  consumed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash TEXT PRIMARY KEY,
+  request_id TEXT,                          -- 对应的授权请求（仅内部关联，不写入日志）
+  client_id TEXT NOT NULL,
+  grant_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  redirect_uri_explicit INTEGER DEFAULT 1,
+  resource TEXT,
+  subject TEXT,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  token_hash TEXT PRIMARY KEY,               -- 不透明 access/refresh token 的 sha256
+  token_type TEXT NOT NULL,                 -- access / refresh
+  client_id TEXT NOT NULL,
+  grant_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  resource TEXT,
+  subject TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT,
+  revoked_at TEXT,
+  replaced_by_hash TEXT
+);
+CREATE TABLE IF NOT EXISTS oauth_consents (
+  id TEXT PRIMARY KEY,
+  request_id TEXT,
+  grant_id TEXT,
+  client_id TEXT,
+  agent_id TEXT,
+  scopes TEXT,
+  allowed_work_ids TEXT,
+  decision TEXT,                            -- approved / rejected
+  decided_by TEXT,
+  via TEXT,
+  reply_text TEXT,
+  summary TEXT,
+  decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS remote_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT,
+  actor TEXT,
+  client_id TEXT,
+  grant_id TEXT,
+  tool TEXT,
+  scope TEXT,
+  work_id TEXT,
+  allowed INTEGER,
+  ok INTEGER,
+  detail TEXT
 );
 """
 
@@ -3553,6 +3666,83 @@ def cmd_agent_run(args):
 # 参数解析
 # --------------------------------------------------------------------------- #
 
+def _oauth_module():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import acc_oauth
+    return acc_oauth
+
+
+def cmd_oauth_pending(args):
+    try:
+        out = _oauth_module().pending_summary(args.code)
+    except ValueError as e:
+        die(str(e))
+    if args.format == "json":
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    print("【ACC OAuth 授权请求】")
+    print(f"客户端：{out['client_name'] or '（未命名）'}")
+    print(f"client_id：{out['client_id']}")
+    print(f"回调地址：{out['redirect_uri']}")
+    print(f"申请 scope：{' '.join(out['scopes'])}")
+    print(f"资源：{out['resource']}")
+    print(f"有效期至：{out['expires_at']}")
+    print("请在当前聊天中由用户明确回复「批准」或「拒绝」，再执行：")
+    print(f"  acc oauth reply --code {args.code} --reply \"用户原话\" [--work W-1 ...]")
+    print("未提供 --work 时，该授权不允许读取任何工作项（默认最小权限）。")
+
+
+def cmd_oauth_reply(args):
+    try:
+        out = _oauth_module().record_chat_reply(args.code, args.reply, allowed_work_ids=args.work or [])
+    except ValueError as e:
+        die(str(e))
+    if args.format == "json":
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    label = "已批准" if out["status"] == "approved" else "已拒绝"
+    print(f"OAuth 请求{label}（by={out['decided_by']}，via={out['via']}，client_id={out['client_id']}）。")
+    if out["status"] == "approved":
+        print(f"Grant：{out['grant_id']}  Agent：{out['agent_id']}")
+        print(f"Scopes：{' '.join(out['scopes'])}")
+        print(f"允许的工作项：{', '.join(out['allowed_work_ids']) if out['allowed_work_ids'] else '（无）'}")
+        print(f"用户文字回复：{out['reply_text'][:400]}")
+        print("请回到浏览器授权页，页面会自动跳回客户端；若未跳转，可刷新该页。")
+
+
+def cmd_oauth_grants(args):
+    rows = _oauth_module().list_grants()
+    if args.format == "json":
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        print("（暂无 OAuth 授权）")
+        return
+    print_table(
+        [[r["id"], r["status"], r["agent_id"], r["client_id"], r["scopes"],
+          ",".join(r["allowed_work_ids"]) or "-", r["expires_at"] or "-", r["created_at"]] for r in rows],
+        ["id", "status", "agent", "client", "scopes", "allowed_works", "expires_at", "created_at"],
+    )
+
+
+def cmd_oauth_revoke(args):
+    try:
+        out = _oauth_module().revoke_grant(args.grant, args.reason)
+    except ValueError as e:
+        die(str(e))
+    print(f"已撤销 Grant {out['grant_id']}（{out['revoked_tokens']} 个 token 立即失效），原因：{out['reason'] or '（未填写）'}")
+
+
+def cmd_oauth_serve(args):
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import acc_mcp_http
+    acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="acc", description="ACC v0.9 — 真实对象验证版（豆包/WorkBuddy AI 会话能力实测 + 真实 logslice 交接试验；叠加 v0.8 Agent 两层能力、宿主驱动层默认零 LLM + 可选独立 API Agent 层、v0.7 四层能力矩阵 / 失效看护 / 交接证据门 / 成本度量）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -3564,7 +3754,7 @@ def build_parser() -> argparse.ArgumentParser:
     x = pa.add_parser("add"); x.add_argument("--id", required=True); x.add_argument("--name", required=True)
     x.add_argument("--product", default=""); x.add_argument("--plan", default="free")
     x.add_argument("--managed-by", default="host", choices=["host", "user", "acc"])
-    x.add_argument("--formats", default="skill"); x.add_argument("--role", default="executor", choices=["executor", "reviewer", "both"])
+    x.add_argument("--formats", default="skill"); x.add_argument("--role", default="executor", choices=["executor", "reviewer", "both", "coordinator"])
     x.add_argument("--capabilities", default="unknown", help="默认 unknown；验证后再声明，如 observe,resume,wake")
     x.add_argument("--node", default=None, help="绑定执行节点（先 acc node register）")
     x.add_argument("--wake-command", default=None, help="唤醒时运行的无头命令（仅用户配置）")
@@ -3900,6 +4090,29 @@ def build_parser() -> argparse.ArgumentParser:
     x.set_defaults(func=cmd_intent_record)
     x = pi.add_parser("settle"); x.add_argument("--id", required=True); x.add_argument("--outcome", required=True, choices=["succeeded", "failed", "unknown"])
     x.add_argument("--detail", default=None); x.set_defaults(func=cmd_intent_settle)
+
+    # oauth：远程 MCP 的 OAuth 2.1 授权（本地配对码 + 当前聊天文字批准）
+    po = sub.add_parser("oauth", help="远程 MCP 的 OAuth 2.1 授权管理（本地配对码 + 聊天批准）").add_subparsers(dest="sub", required=True)
+    x = po.add_parser("pending", help="按配对码查看待批准的 OAuth 请求摘要")
+    x.add_argument("--code", required=True); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_oauth_pending)
+    x = po.add_parser("reply", help="根据用户明确文字回复批准/拒绝 OAuth 请求（仅本机 CLI）")
+    x.add_argument("--code", required=True); x.add_argument("--reply", required=True)
+    x.add_argument("--work", action="append", default=None, help="允许访问的 Work id（可多次；缺省不允许任何工作项）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_oauth_reply)
+    x = po.add_parser("grants", help="查看 OAuth 授权及允许的 Work")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_oauth_grants)
+    x = po.add_parser("revoke", help="撤销一个 OAuth 授权并立即使其 token 失效")
+    x.add_argument("--grant", required=True); x.add_argument("--reason", default="")
+    x.set_defaults(func=cmd_oauth_revoke)
+    x = po.add_parser("serve", help="启动本地 OAuth 2.1 授权服务 + Streamable HTTP MCP（默认仅 127.0.0.1）")
+    x.add_argument("--host", default="127.0.0.1")
+    x.add_argument("--port", type=int, default=8765)
+    x.add_argument("--public-url", default=None, help="对外/浏览器访问基地址（本地默认 http://127.0.0.1:<port>）")
+    x.add_argument("--disable-dcr", action="store_true", help="关闭 Dynamic Client Registration（仅保留 CIMD）")
+    x.set_defaults(func=cmd_oauth_serve)
 
     x = sub.add_parser("status", help="总览或单个工作项详情"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_status)
     return p

@@ -274,6 +274,30 @@
 - 验证：`prototype/test_acc.py` 全量 **33 tests OK / 1 skip（180.978s；skip 为需系统 openssl 的 v0.6 用例）**，日志见 `trials/v09-lean-minread-2026-12-21/evidence/regression_v09_minread.txt`。真实 WorkBuddy AI 5.12.5 Agent B 在同一 `logslice` 基线上一次跑完：**8 requests / 358,633 tokens**（prompt 343,793 / completion 14,840 / reasoning 11,883 / cached 291,008），**0 follow-up**，独立验收首轮 **23/23**、**27 tests OK**；较 v0.9 B（25 / 1,265,184）**-68.0% 请求 / -71.65% Token**，较人工对照 B2（12 / 612,439）**-33.33% / -41.44%**，较 DEC-031 lean 初跑（16 / 655,388）**-50.0% / -45.28%**（较含 follow-up 总计 18 / 757,810 为 **-55.56% / -52.68%**）。9 次工具调用（Read 4 = resume + 最小读取集 3 文件；Bash 2 = 验收命令修改前后；Edit 2；Write 1），**0 次 TaskCreate/TaskUpdate**，无 Glob/包入口/smoke 读取；`logslice/core.py` 与 `logslice/cli.py` sha256 与接手前一致且 mtime 未变；B 仅改 `tests/test_core.py`、`README.md`、新增 `tests/test_cli.py`。首次有效修改 61.139s（因先跑基线测试，比 v0.9 B 49.875s 慢、比 B2 77.394s 快），总时长 92.167s（低于 v0.9 B 135.3s 与 B2 107.9s）。证据：`trials/v09-lean-minread-2026-12-21/REPORT.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_minread.json`、`evidence/retest_acceptance.json`、`evidence/b_final_diff.patch`。
 - 边界：单次真实样本，仍有宿主/模型波动；聚焦 WorkBuddy AI，豆包等其他宿主与更长任务未复测；B 本轮 27 个单测少于 v0.9 B 35 个 / 人工 30 个 / lean 初跑 29 个，但同一独立验收脚本 23/23；`full` profile 新字段仅单测覆盖，未做真实端到端复测；初始 prompt 路径改用正斜杠（169 字符，比上一轮多 1 字符），影响可忽略；精确验收标题与最小读取集两项改动同时生效，单次样本无法拆分各自贡献；操作仍经桌面 UI 自动化发送，不是原生会话 API。
 
+### DEC-033：外部协调型宿主 Agent 接入——ACC 内置 OAuth 2.1 + 本地 Streamable HTTP MCP（v0.10 Phase 1）
+- 状态：Accepted（2026-12-21；本地实现完成，未接公网隧道/未联调真实 ChatGPT）
+- 背景：外部云端 Agent（以 ChatGPT 为代表）希望作为 ACC 的 External Coordinator / Hosted Agent 只读参与协调，但不能使用 ACC 管理员身份或固定 Bearer Token。OpenAI 托管远程 MCP 预期 OAuth 2.1；用户确认：AS 采用 ACC 内置（方案 A）、授权用一次性配对码 + 当前豆包聊天文字批准、CIMD 优先且 DCR 兜底、先只做 Sora 本地、ACC 当前为个人工具。
+- 决定：
+  1. 新增 `prototype/acc_oauth.py`、`prototype/acc_mcp_http.py`、`prototype/acc_coordinator.py`：复用官方 MCP Python SDK（`mcp>=2.4,<3`）的 `MCPServer`、`AuthSettings`、`OAuthAuthorizationServerProvider`、`ProviderTokenVerifier` 与 Starlette Streamable HTTP，实现内置 OAuth 2.1 AS + RS；不手写授权码/PKCE 协议。
+  2. `acc.py` 增加 `oauth_clients`、`agent_grants`、`oauth_auth_requests`、`oauth_codes`、`oauth_tokens`、`oauth_consents`、`remote_audit` 表与 `coordinator` Agent 角色；新增 CLI：`oauth pending/reply/grants/revoke/serve`。
+  3. 客户端身份：CIMD 优先（HTTPS `client_id` 元数据文档，校验 `client_id`/`redirect_uris`/PKCE `none`/`grant_types`，防 SSRF/重定向/超时/大小上限，元数据变化自动撤销旧授权）；DCR 兜底（`/register` 客户端初始 `pending`，不自动授权）。两者都必须经用户批准后才映射到固定 `chatgpt` Agent（`role=coordinator`、`formats=mcp`）。
+  4. 授权交互：`/authorize` 经 SDK 校验后进入 `/oauth/consent/<request_id>`；页面只展示请求摘要与一次性配对码，不提供页面批准按钮。用户在当前聊天明确回复「批准/拒绝」后由本机 `acc oauth reply --code ... --reply ... [--work W-1]` 记账（`decided_by=user`、`via=chat`）；批准后创建 grant、授权码（5 分钟）与短时 `redirect_url`；未指定 `--work` 时 `allowed_work_ids` 为空。拒绝跳回 `error=access_denied`。
+  5. 令牌与撤销：不透明 access/refresh token 仅存 sha256；access 默认 15 分钟、refresh 30 天并轮换，旧 refresh 重放会撤销整个 grant 家族；CLI `oauth revoke` 与 `/revoke` 立即失效；每次 `load_access_token` 从 grant 读取最新 `allowed_work_ids`。
+  6. `/mcp` 仅暴露 12 个只读工具（`acc_status`、`acc_agent_list`、`acc_adapter_matrix`、`acc_session_list`、`acc_work_list/show`、`acc_attempt_list/show`、`acc_artifact_list/show`、`acc_handoff_list/show`），按 `TOOL_SCOPES` 做 `core:read/agent:read/session:read/work:read/handoff:read/artifact:read` 校验；不暴露审批决定、唤醒、Node/桌面执行、验收、产物核验、发消息等写能力；工具调用与授权/撤销写 `remote_audit`，不记录明文 token/授权码。
+  7. 本地边界：`acc oauth serve` 仅允许绑定 loopback（默认 `127.0.0.1:8765`），本地 issuer 仅 `http://127.0.0.1` 或 HTTPS；DCR 客户端 secret 明文存本地 SQLite 作为已知信任边界；未实现限流；CIMD 对端 IP 检查为尽力防护。
+- 验证：`python prototype/test_acc_oauth.py -v` 4 个端到端测试通过（metadata/401、CIMD 全流程 + scope + Work allowlist + 12 工具、refresh 轮换/重放撤销/grant 撤销/审计、拒绝与配对码一次性、DCR pending→批准映射、CIMD SSRF/非法元数据）。测试使用临时 SQLite 与本地 CIMD/ACC fixture，无持久数据。
+- 边界：真实 ChatGPT 连接器尚未接入（需要后续公网 HTTPS 入口）；Phase 1 只读；协调写接口与 `session.message` 属 Phase 2；公网化前需补 TLS/隧道、域名与 Host 校验调整、限流、以及针对公网部署的安全复核。
+
+### DEC-034：ChatGPT 接入采用 OpenAI Secure MCP Tunnel 作为本机传输层，保留 ACC 本地 OAuth（试点）
+- 状态：Accepted（2026-12-21）；已完成 tunnel-client 安装与本地兼容性预检，真实 ChatGPT 连接器待用户提供 Sora 本机 tunnel ID + runtime key 并完成联调
+- 背景：盘点 GitHub 成熟项目后确认：`cloudflare/workers-oauth-provider` 成熟但绑定 Cloudflare Workers/TS；`PrefectHQ/fastmcp` 的 Full OAuth Server 仍需自建存储与同意流程；`sigbit/mcp-auth-proxy` 需要公网入口且不支持配对码 + 聊天批准；`openai/tunnel-client` 是 OpenAI 官方、可直接作为本机守护进程把 localhost MCP 暴露给 ChatGPT 的传输层，不要求公网入站端口。用户选择“保留本地 OAuth，先试 tunnel-client 接 ChatGPT”。
+- 决定：
+  1. 架构为 `ChatGPT Connector (Tunnel) → OpenAI Secure MCP Tunnel → Sora 本机 tunnel-client → http://127.0.0.1:8765/mcp`；ACC 不改为固定 Bearer，不扩大 ChatGPT 的管理员权限，OAuth 2.1、配对码 + 聊天批准、Work allowlist 与只读 12 工具全部保留。
+  2. 新增 `prototype/acc_tunnel.py` 作为本机助手：定位 `tunnel-client`，从 `--tunnel-id`/`CONTROL_PLANE_TUNNEL_ID`/`~/.acc/tunnel-client/tunnel-id.txt` 与 `CONTROL_PLANE_API_KEY`/`~/.acc/tunnel-client/runtime.key` 读取凭据并生成 `acc-local.yaml`；runtime key 用 `file:` 或 `env:` 引用，不写入 profile 明文、不打印；提供 `setup`/`doctor`/`run`/`show-profile` 子命令。
+  3. 官方 `tunnel-client v0.0.23` Windows amd64 包已下载并校验 SHA256，存于 `%USERPROFILE%\.acc\tools\tunnel-client\v0.0.23\`（不进仓库）。
+- 已完成的验证：`tunnel-client doctor --explain` 对本地 ACC 的关键检查全部 PASS（`mcp_server_reachable` 401、`oauth_metadata` 200）；`tunnel-client dev proxy` 本地控制面探测显示 ACC 的 `POST /mcp 401`、PRM `200`、AS metadata `200`；`acc_tunnel.py setup/doctor` 用临时 dummy 凭据通过。未验证真实 OpenAI 控制面与 ChatGPT Connector。
+- 安全边界与后续：授权服务器不被隧道自动代理，当前仅支持在 Sora 本机桌面浏览器完成 `/authorize` 的 OAuth 授权页；手机 ChatGPT 需要 Phase 2 公网 HTTPS 授权入口。runtime key 权限应为 Tunnels Read + Use，Admin key 不交给守护进程。待用户在 Sora 本机提供 tunnel ID 与非聊天暴露的 runtime key 后，继续执行真实 `doctor`、`run`、ChatGPT Connector 创建与端到端验收。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
