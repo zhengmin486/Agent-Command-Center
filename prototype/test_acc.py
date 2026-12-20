@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -344,6 +349,122 @@ class TestRemoteControl(AccTestCase):
         self.run_acc("node", "heartbeat", "--id", "sora", "--status", "online")
         self.run_acc("agent", "quota", "--id", "workbuddy-2", "--state", "exhausted")
         self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1", expect=1)
+
+
+class TestMobileApprovalBridge(AccTestCase):
+    def _free_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def _start_bridge(self):
+        port = self._free_port()
+        proc = subprocess.Popen(
+            [sys.executable, ACC, "bridge", "serve", "--host", "127.0.0.1", "--port", str(port)],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8",
+        )
+        for _ in range(80):
+            if proc.poll() is not None:
+                out = proc.stdout.read() if proc.stdout else ""
+                self.fail(f"bridge 提前退出：{out}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.3) as r:
+                    if r.status == 200:
+                        return proc, port
+            except Exception:
+                time.sleep(0.1)
+        proc.terminate()
+        self.fail("bridge 启动超时")
+
+    def _http(self, url, form=None):
+        data = urllib.parse.urlencode(form).encode("utf-8") if form is not None else None
+        req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8")
+
+    def _new_approval(self, action="gui:workbuddy:checkin", scope="sora:WorkBuddy", risk="medium"):
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
+                     "--requested-by", "doubao", "--action", action, "--scope", scope,
+                     "--risk", risk, "--expires-at", "2099-01-01T00:00:00+08:00", "--note", "手机审批测试")
+
+    def _link(self, apid, port, expect=0):
+        out = self.run_acc("approval", "link", "--id", apid, "--ttl", "10",
+                           "--base-url", f"http://127.0.0.1:{port}", "--format", "json", expect=expect)
+        return json.loads(out) if expect == 0 else out
+
+    def test_mobile_link_end_to_end_and_security(self):
+        self.seed_agents()
+        self.make_work()
+        self._new_approval()
+        proc, port = self._start_bridge()
+        try:
+            data = self._link("AP-1", port)
+            url = data["url"]
+            status, body = self._http(url)
+            self.assertEqual(status, 200)
+            self.assertIn("gui:workbuddy:checkin", body)
+            self.assertIn("批准本次动作", body)
+            self.assertIn(data["fingerprint"], body)
+
+            status, body = self._http(url, {
+                "decision": "approve", "fingerprint": data["fingerprint"], "note": "手机确认",
+            })
+            self.assertEqual(status, 200, body)
+            self.assertIn("已批准", body)
+            show = self.run_acc("approval", "show", "--id", "AP-1")
+            self.assertIn("approved", show)
+            self.assertIn("decided_by：user", show)
+
+            # 单次链接：同一链接再次提交必须失败，状态不回退
+            status, body = self._http(url, {"decision": "approve", "fingerprint": data["fingerprint"]})
+            self.assertEqual(status, 400, body)
+            self.assertIn("使用", body)
+            self.assertIn("approved", self.run_acc("approval", "show", "--id", "AP-1"))
+
+            # 已决定的审批不能再签发链接
+            self._link("AP-1", port, expect=1)
+
+            # 篡改签名/载荷失败
+            token = url.rsplit("/", 1)[-1]
+            tampered = token[:-1] + ("0" if token[-1] != "0" else "1")
+            status, body = self._http(f"http://127.0.0.1:{port}/approve/{tampered}")
+            self.assertEqual(status, 400, body)
+            self.assertIn("签名无效", body)
+
+            # 指纹不匹配：不能把链接批准套到另一个动作
+            self._new_approval(action="gui:workbuddy:logout", scope="sora:WorkBuddy", risk="low")
+            data2 = self._link("AP-2", port)
+            status, body = self._http(data2["url"], {"decision": "approve", "fingerprint": "deadbeef"})
+            self.assertEqual(status, 400, body)
+            self.assertIn("指纹不匹配", body)
+            self.assertIn("pending", self.run_acc("approval", "show", "--id", "AP-2"))
+
+            # 过期链接失败
+            self._new_approval(action="gui:workbuddy:other", scope="sora:WorkBuddy", risk="low")
+            data3 = self._link("AP-3", port)
+            conn = sqlite3.connect(self.db)
+            conn.execute("UPDATE approval_tokens SET expires_at='2000-01-01T00:00:00Z' WHERE approval_id='AP-3'")
+            conn.commit()
+            conn.close()
+            status, body = self._http(data3["url"])
+            self.assertEqual(status, 400, body)
+            self.assertIn("过期", body)
+            self.assertIn("pending", self.run_acc("approval", "show", "--id", "AP-3"))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
 
 
 class TestMigration(AccTestCase):

@@ -90,3 +90,31 @@
 | 传输与部署拓扑 | DEC-021 | 先跑通本机 `127.0.0.1:8765` 回环；Tailscale/Headscale、frp/cloudflared、Node 出站连接、设备配对与 E2E 仍后置 |
 
 **未在 v0.3 实现**：真实跨网络验证、Sora Node 主动出站与 relay、设备配对/按角色 token/TLS/mTLS/E2E、手机宿主实际装载（豆包移动版或其他 App 切控制设备）、ACP 审批桥接、云主机 Agent 值班 Host。
+
+## 7. 增补（2026-12-21）：移动审批与签名单次链接
+
+### 7.1 可复用候选
+
+| 项目 | 许可证 | 价值 | v0.4 是否采用 |
+|---|---|---|---|
+| [irisworks/relaykit](https://github.com/irisworks/relaykit) | Apache-2.0 | 审批请求、签名单次响应链接、Web inbox、Slack/Telegram/Email、detached webhook 唤醒 | 借鉴签名单次链接与 detached 语义；不引入 Node/TS sidecar |
+| [loonshoot/agent_vault](https://github.com/loonshoot/agent_vault) | MIT | Express 手机审批页、ngrok 链接、单次 URL、TTL、ntfy、SQLite 审计 | 借鉴手机 H5 页面与单次 token 流程；不照搬其“审批端点无认证”的安全模型 |
+| [tuzlu07x/foreman](https://github.com/tuzlu07x/foreman) | MIT | 策略→风险→审批→审计；HMAC 按钮、chat_id/user 白名单、超时拒绝、fail-closed | 借鉴 HMAC 防伪与审批边界 |
+| [agentkitai/agentgate](https://github.com/agentkitai/agentgate) | MIT | 自动批准/拒绝/转人工策略、API key scope、MCP 工具、HMAC webhook、React 审批台 | 借鉴权限 scope 与审批模型；栈重，不引入 |
+| [openleash/openleash](https://github.com/openleash/openleash) | Apache-2.0 | 单次/动作绑定/短时审批 token、action_hash、PASETO/Ed25519、审计、owner portal | 借鉴 action_hash 绑定与单次消费；v0.4 用标准库 HMAC 实现最小版 |
+| [maarkN/remote-harness](https://github.com/maarkN/remote-harness) | MIT | 原生 App + daemon + relay、Noise E2E、QR 配对、Allow/Deny/always allow | 作为后续设备配对/E2E 参考，不搬 Expo 栈 |
+| [slopus/happy](https://happy.engineering/mobile-app/) | MIT | 手机远控 + CLI + relay + 推送 + E2E + QR 配对 | 后续真实手机入口参考，不先做原生 App |
+| [sriram-2601/cloudpilot-ai](https://github.com/sriram-2601/cloudpilot-ai) | 未声明 LICENSE | PWA 移动审批、Web Push、4 选项审批、QR 配对、Windows 出站 companion | 仅参考产品形态，不复制代码 |
+| [YazDevUnit/RemoteAgentApprovalBridge](https://github.com/YazDevUnit/RemoteAgentApprovalBridge) | 未声明 LICENSE | MCP + ASP.NET Core + SignalR + .NET MAUI，Approval/Choice/Free-text/Notification | 仅参考请求类型与移动端交互，不复制代码 |
+
+### 7.2 落到 v0.4 的取舍（已实现）
+
+| 借鉴点 | 来源 | v0.4 落法 |
+|---|---|---|
+| 不先做原生 App | 参考组合结论 | Python 标准库 `ThreadingHTTPServer` 提供手机 H5 审批页 `acc bridge serve` |
+| 签名、单次、短时、动作绑定 | RelayKit / OpenLeash / Foreman | `approval_tokens` 表 + HMAC-SHA256 链接载荷 `approval_id/token_id/nonce/fingerprint/expires_at` |
+| GET 只展示、POST 才决定 | Agent Vault / RelayKit 防扫描器思路 | GET 页面不消费 token；POST 才校验并调用 `decide_approval()` |
+| 发起方不能自批 | Foreman / AgentGate 权限边界 | `approval link` 仅本机 CLI，不加入 MCP 工具；链接只发给本人 |
+| 复用同一审批内核 | ACC v0.2 约束 | 移动审批和 CLI 共用 `decide_approval()`；批准仍一次性消费，执行仍需 `wake --execute` |
+
+**未在 v0.4 实现**：设备配对/二维码/设备 token、TLS/mTLS、E2E、公网 relay、自动推送（ntfy/Telegram/微信/飞书）、真实手机宿主装载验证；也不替代豆包宿主自己的设备授权弹窗。

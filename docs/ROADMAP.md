@@ -74,6 +74,7 @@
 - [x] v0.2 远程薄片（本地）：`node` 登记/心跳/绑定；`approval` 请求/决定（动作指纹、角色/风险/过期约束、一次性消费）；`wake` 计划与用户配置命令的本地执行；`resume`/`status` 展示待审批。
 - [ ] Sora Node 主动出站连接与 ACC Core / 自建 relay（无入站端口；TLS/mTLS 与设备配对）。
 - [x] v0.3 手机宿主远程入口原型：Supergateway（MIT）把 MCP stdio 转成 Streamable HTTP + API Key + 工具白名单，`acc_host.py`（官方 MCP Client）作为手机宿主/云主机 Agent 替身；已在本机 `127.0.0.1:8765` 验证 `tools/status`，待真实私有网络与真实宿主装载验证。
+- [x] v0.4 移动审批桥原型：`acc bridge serve` 本机 HTTP H5 审批页 + `acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>` 链接；GET 只展示、POST 由本人决定，复用 CLI 同一审批内核；已在本机 HTTP 客户端验证签名/单次/指纹/过期；尚未做设备配对、TLS、公网 relay 与真实手机宿主装载。
 - [ ] 云主机 Agent 作为值守控制方：定时巡检、日志汇总；受同一套审批/fence/actor 审计约束，不能自批高风险审批或自验。
 - [ ] 真实审批/适配桥接：优先接 ACP `session/request_permission`（Codex CLI 等）与 OpenCode permission reply；再评估 MCP elicitation/审批扩展。
 

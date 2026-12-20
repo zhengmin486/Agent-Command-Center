@@ -137,6 +137,18 @@
 - 仍待后续决定/验证：first relay 落在 Sora 本机还是云主机；Sora Node 主动出站连接与 relay 的协议/部署；豆包移动版能否作为宿主装载 ACC Skill/MCP 或切到 Sora 控制设备；设备配对、按角色 token、TLS/mTLS 与 E2E 的具体方案；ACP 审批桥接的真实适配。
 - 参考：`docs/RESEARCH_OPEN_SOURCE.md` §6。
 
+### DEC-022：v0.4 移动审批桥——本人手机侧的签名单次审批
+- 状态：Accepted（2026-12-21）
+- 背景：用户手机侧无法在豆包宿主内完成某些桌面授权；ACC 不能绕过宿主设备权限，但可以把“待授权的具体动作”纳入 ACC Approval，由本人在手机网页上确认，再由 Sora/PC 侧执行器消费审批。开源参考收敛出的最小组合是：RelayKit 的签名单次链接 + detached webhook 思路、Agent Vault 的手机 H5 审批页、Foreman 的 HMAC 防伪/白名单/超时拒绝、OpenLeash 的 action_hash 单次审批 token。
+- 决定：
+  1. **不先做原生 ACC App**：v0.4 用本机 Python 标准库 HTTP 服务提供移动 H5 审批页（`acc bridge serve`），手机浏览器即可打开；后续需要时再接现有手机宿主或 PWA。
+  2. **链接即能力，但必须受限**：`acc approval link` 为 `pending` 审批签发 `approval_id + token_id + nonce + fingerprint + expires_at` 的 HMAC-SHA256 签名链接，写入 `approval_tokens`；链接单次使用、短时过期、绑定动作指纹；GET 只展示，POST 才决定，避免浏览器/邮件扫描器误批准。
+  3. **发起方不能拿到审批能力**：`approval link` 只在本地 CLI 暴露，不加入 MCP 工具列表；链接只发给本人，不返回给请求方 Agent，避免同机 Agent 自批。
+  4. **复用同一决定内核**：移动审批 POST 调用与 CLI `approval decide` 相同的 `decide_approval()`（`decided_by=user`、`via=mobile`、记录 `token_id`），仍受风险/角色/指纹/过期/一次性约束；只有 `approved` 且未消费的审批才能用于 `wake --execute`。
+  5. **网络与身份边界**：默认只监听 `127.0.0.1`；局域网需显式 `--host 0.0.0.0`，仅用于可信 Wi-Fi/私有网络，不得直接暴露公网；本版没有设备配对、TLS/mTLS、E2E、公网 relay 与自动推送。HMAC 密钥优先 `ACC_BRIDGE_SECRET`，否则保存在本地数据库 `settings` 表。
+- 原因：以最小协调成本补齐“手机能审批 Sora/PC 具体动作”的闭环；复用已验证的审批状态机，不引入 Node/React/数据库等重型依赖，也不把审批入口做成发起 Agent 可自批的工具。桌面宿主自己的权限弹窗仍由宿主控制，ACC 不模拟、不绕过。
+- 参考：`docs/RESEARCH_OPEN_SOURCE.md` §6、`prototype/README.md` v0.4 节。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

@@ -1,10 +1,10 @@
-# ACC v0.3 原型——MCP 壳与远程宿主入口
+# ACC v0.4 原型——移动审批桥
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行。
 
-> v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；尚未安装 Tailscale/Headscale/frp，也未用真实手机宿主或第二台机器验证。不要把本机回环测试说成已经能从手机控制 Sora。
+> v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；v0.4 的移动审批桥已在 **本机 HTTP + 浏览器/脚本客户端**上验证，并可用 `--host 0.0.0.0` 让同一局域网手机访问。尚未安装 Tailscale/Headscale/frp/cloudflared，也未验证跨公网、设备配对、TLS/mTLS/E2E；不要把局域网访问说成已经能从公网远程控制 Sora。
 
 ## 文件
 
@@ -16,16 +16,16 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `requirements.txt` | v0.3 可选外壳依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2 端到端回归测试（标准库 unittest，13 个用例） |
+| `test_acc.py` | v0.2–v0.4 端到端回归测试（标准库 unittest，14 个用例；含移动审批链接签名/一次性/指纹/过期） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
-| `.demo/`、`.demo-v03/` | 演示/试运行数据库与生成文件（已 gitignore） |
+| `.demo/`、`.demo-v03/`、`.demo-v04/` | 演示/试运行数据库与生成文件（已 gitignore） |
 
 ## 快速开始
 
 ```bash
-python3 prototype/test_acc.py                # 跑 v0.2 回归测试（零第三方依赖）
+python3 prototype/test_acc.py                # 跑 v0.2–v0.4 回归测试（零第三方依赖）
 python3 -m pip install -r prototype/requirements.txt  # 仅 v0.3 MCP 壳需要
 python3 prototype/test_acc_mcp.py            # 跑 v0.3 MCP stdio 测试
 bash prototype/demo.sh                       # 跑完整演示（含 v0.2 片段）
@@ -34,8 +34,37 @@ python3 prototype/acc.py status --work W-1
 python3 prototype/acc.py resume --work W-1   # 接手方精简入口（约 1–2 KB）
 python3 prototype/acc.py status --work W-2   # v0.2 远程值守/审批/唤醒示例
 python3 prototype/acc.py approval list --work W-2
-python3 prototype/acc.py wake --list --work W-2
+python3 prototype/acc.py approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766
+python3 prototype/acc.py bridge serve --host 0.0.0.0 --port 8766  # 手机打开链接审批
 ```
+
+## v0.4 新增：移动审批桥
+
+目标：让手机侧（豆包移动版或其他宿主）**不必回到 PC 点授权**，也能对 Sora/PC 上的具体动作做本人审批；不先做原生 App。
+
+### 新增命令
+
+```bash
+acc bridge serve [--host 127.0.0.1] [--port 8766]
+acc approval link --id AP-1 [--ttl 60] [--base-url http://<电脑LAN-IP>:8766] [--format text|json]
+```
+
+`acc approval link` 只对 `pending` 审批签发链接；链接包含 `approval_id + token_id + nonce + fingerprint + expires_at`，用本机 HMAC-SHA256 签名，并写入 `approval_tokens` 表。它只在本机 CLI 使用，**不加入 MCP 工具列表**，避免把审批能力回传给发起请求的 Agent。
+
+### 手机页面与状态机
+
+- `GET /approve/<token>`：只展示审批详情（动作/作用域/指纹/风险/过期/说明），不消费 token；手机浏览器/邮件扫描器预览不会误批准。
+- `POST /approve/<token>`：本人点击“批准本次动作 / 拒绝”，服务端校验 HMAC、过期、一次性、审批状态与动作指纹，再调用与 CLI 相同的 `decide_approval()`；`decided_by=user`、事件记录 `via=mobile` 与 `token_id`。
+- 同一链接再次提交、篡改签名、换指纹、过期 token 均失败；已批准/已拒绝/已过期审批不能签发新链接。
+- `acc wake --execute` 的约束不变：审批必须是 `approved`、未过期、未消费，且目标 Agent/work/能力/命令/Node/配额都满足。
+
+### 安全边界（v0.4 仍然很薄）
+
+- 默认只监听 `127.0.0.1`；局域网手机访问需显式 `--host 0.0.0.0`，并且只应在可信 Wi-Fi/私有网络使用，**不要直接暴露公网**。需要跨网络时先走 Tailscale/Headscale 或隧道，并补 TLS。
+- 当前身份是“持有签名链接的本人”，还没有设备配对/设备证书/二次确认；链接被转发等于审批权被转发。v0.4 只把链接发给本人，不写入普通日志。
+- HMAC 密钥优先取 `ACC_BRIDGE_SECRET`；未设置时持久化在本地 ACC 数据库的 `settings` 表中。本机同用户进程可以读取数据库，因此这不是隔离恶意本机 Agent 的强边界。
+- 审批页不执行任何命令；执行仍由 `acc wake --execute` 或 Sora Node Executor 完成。真正的桌面授权（例如豆包宿主的“前往电脑版操作”弹窗）不受 ACC 控制，ACC 只能把具体动作纳入审批流。
+- 尚未做：设备配对/二维码、按设备 token、TLS/mTLS、E2E、公网 relay、自动推送（ntfy/微信/飞书）、真实手机宿主装载验证。
 
 ## v0.3 新增：MCP 壳与远程宿主入口
 
@@ -153,7 +182,7 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 - 不做完整事件溯源重放、不做全量 transcript 搬运。
 - 不要求每个小步都调用 ACC；只保留与正常工程习惯重叠的里程碑记录。
 - 不引入 Temporal/Restate 等运行时、不引入重型多角色框架；只借语义（见 `docs/RESEARCH_OPEN_SOURCE.md`）。
-- v0.2 不做远程传输、设备配对、中继、E2E、MCP 壳；v0.3 只用 MCP SDK + Supergateway 补了 MCP 壳与本机回环远程入口，真实跨网络传输/设备配对/中继仍后置。
+- v0.2 不做远程传输、设备配对、中继、E2E、MCP 壳；v0.3 只用 MCP SDK + Supergateway 补了 MCP 壳与本机回环远程入口；v0.4 补了本机 HTTP 移动审批桥（签名单次链接），真实跨公网传输/设备配对/中继/TLS/E2E 仍后置。
 
 ## 演示场景（demo.sh）
 
@@ -171,9 +200,9 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 ## 哪些是真实的，哪些是模拟的
 
-- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用。
-- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；Node 心跳是手工命令，不是真实出站连接；演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App。
-- 因此 v0.2/v0.3 证明的是：**状态机、安全约束与 MCP 传输封装可以按预期工作**；还不证明“已经能从手机跨网络远程控制 Sora”。
+- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）。
+- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；Node 心跳是手工命令，不是真实出站连接；演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成。
+- 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；跨公网与真实手机宿主装载仍需单独验证。
 
 ## 对应哪些决策
 
@@ -189,6 +218,7 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 | DEC-019 知情的接手方 + 盲额度的失效方 | 接手方主动 `resume` 拉取；失效方不负责临终交接；交接包由协调方从登记产物/快照拼装 |
 | DEC-020 v0.2 Node / Approval / Wake | `nodes`、`approvals`、`wakes` 表与命令；动作指纹、角色/风险/过期约束、一次性审批、受控唤醒 |
 | DEC-021 v0.3 远程传输与部署拓扑 | 已落地部分：官方 MCP SDK + Supergateway 的 remote MCP 入口（本机回环验证）、`acc_host.py` 宿主替身；出站 Node/relay、设备配对与 E2E 仍待后续 |
+| DEC-022 v0.4 移动审批桥 | `acc bridge serve` 本地 HTTP H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>`；只在本机 CLI 签发，不加入 MCP 工具；审批后仍需 `wake --execute` 消费；设备配对/TLS/公网 relay 后置 |
 
 ## 设计细节：为什么用 `--fence` 而不是“最后写入获胜”
 
@@ -197,7 +227,8 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 ## 局限与下一步
 
 - **远程传输只验证到本机回环**：MCP over Streamable HTTP + Bearer token 在本机 `127.0.0.1:8765` 跑通；还没有 Sora Node 主动出站连接、自建 relay、Tailscale/Headscale 或 frp/cloudflared 的真实跨网络验证。
-- **没有设备配对与 E2E**：当前是单一共享网关 token；没有按设备/角色的身份、设备证书、TLS/mTLS、E2E 与 HARP 式签名。
+- **没有设备配对与 E2E**：当前是共享网关 token + 持有签名审批链接的本人身份；没有按设备/角色的身份、设备证书、TLS/mTLS、E2E 与 HARP 式签名。
+- **移动审批桥尚未公网化**：默认 127.0.0.1，局域网需显式 `--host 0.0.0.0` 且依赖可信 Wi-Fi；没有 TLS、自动推送、设备配对与撤销列表。
 - **没有真实 Agent Adapter**：`wake_command` 是通用无头命令，尚未对接 Codex CLI / ACP / 豆包 CLI；`wake` 能力需要真实验证后才声明。
 - **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。
 - **还没有自动失效信号**：免费套餐下 WorkBuddy 是 External，失效信号靠用户粘贴或宿主 Agent 按 `SKILL.md` 主动调用。

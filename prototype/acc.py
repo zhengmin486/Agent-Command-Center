@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""ACC v0.2 —— 最小可用的 Agent 协调内核（含远程宿主/审批/唤醒的本地薄片）。
+"""ACC v0.4 —— 最小可用的 Agent 协调内核（Node / Approval / Wake + 移动审批桥）。
 
 设计要点（对应 docs/DECISIONS.md）：
 - 确定性内核 + 零 LLM：不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017）。
-- 单内核、双入口：本 CLI 即内核；SKILL.md 教宿主 Agent 调用它，MCP 壳将复用同一组命令（DEC-017）。
+- 单内核、多入口：本 CLI 即内核；SKILL.md / MCP 壳复用同一组命令（DEC-017）。
 - 事件日志是唯一真相源（events 表只追加）；其余表是投影。
 - Attempt 带 fence（= 该工作项内的第几次尝试）；旧 fence 的写入被拒绝（DEC-014）。
 - 交接包区分：已验证事实 / 上一执行者自述 / ACC 推断 / 未知（DEC-014）。
 - 额度耗尽（quota_exhausted）是一等失效原因；路由含 wait_for_reset（DEC-016）。
+- v0.4 移动审批桥：HMAC 签名、单次、短时、绑定动作指纹的审批链接；GET 只展示，POST 才由本人决定。
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import hmac
+import html
 import json
 import os
+import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
 
@@ -170,6 +178,22 @@ CREATE TABLE IF NOT EXISTS wakes (
   started_at TEXT,
   ended_at TEXT
 );
+CREATE TABLE IF NOT EXISTS approval_tokens (
+  id TEXT PRIMARY KEY,                     -- 单次审批链接 ID（不暴露给请求方 Agent）
+  approval_id TEXT NOT NULL,
+  nonce TEXT NOT NULL UNIQUE,
+  fingerprint TEXT NOT NULL,
+  issued_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  used_by TEXT,
+  channel TEXT DEFAULT 'mobile',
+  note TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 """
 
 
@@ -283,6 +307,139 @@ def expire_approvals(conn) -> int:
                 agent_id=r["agent_id"], payload={"approval": r["id"], "expires_at": r["expires_at"]})
             n += 1
     return n
+
+
+# --------------------------------------------------------------------------- #
+# v0.4 移动审批桥：单次签名链接 + 本人审批
+# --------------------------------------------------------------------------- #
+
+def get_bridge_secret(conn) -> str:
+    """取得本机 HMAC 密钥：优先环境变量；否则持久化在本地 ACC 库中。"""
+    env = os.environ.get("ACC_BRIDGE_SECRET")
+    if env:
+        return env
+    row = conn.execute("SELECT value FROM settings WHERE key='bridge_secret'").fetchone()
+    if row and row["value"]:
+        return row["value"]
+    secret = secrets.token_hex(32)
+    conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('bridge_secret',?)", (secret,))
+    conn.commit()
+    row = conn.execute("SELECT value FROM settings WHERE key='bridge_secret'").fetchone()
+    return row["value"]
+
+
+def _b64url_nopad(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def issue_approval_token(conn, ap, ttl_minutes: int = 60, note: str = ""):
+    """为 pending 审批签发单次链接 token；token 不过期不消费，不可复用。"""
+    if int(ttl_minutes) <= 0:
+        raise ValueError("--ttl 必须是正整数（分钟）。")
+    now_dt = datetime.now(timezone.utc)
+    exp_dt = now_dt + timedelta(minutes=int(ttl_minutes))
+    tid = "T-" + secrets.token_hex(6)
+    nonce = secrets.token_urlsafe(18)
+    payload = {
+        "v": 1,
+        "a": ap["id"],
+        "t": tid,
+        "n": nonce,
+        "f": ap["fingerprint"],
+        "e": int(exp_dt.timestamp()),
+    }
+    body = _b64url_nopad(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(get_bridge_secret(conn).encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    token = f"{body}.{sig}"
+    expires_at = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn.execute(
+        "INSERT INTO approval_tokens(id, approval_id, nonce, fingerprint, issued_at, expires_at, channel, note)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (tid, ap["id"], nonce, ap["fingerprint"], now(), expires_at, "mobile", note),
+    )
+    log(conn, "approval.link_issued", "user", work_id=ap["work_id"], attempt_id=ap["attempt_id"],
+        agent_id=ap["agent_id"], payload={"approval": ap["id"], "token_id": tid, "expires_at": expires_at,
+                                          "channel": "mobile"})
+    return tid, token, expires_at
+
+
+def verify_approval_token(conn, token: str):
+    """校验签名、一次性、过期、审批状态与动作指纹；失败抛 ValueError。"""
+    if not token or token.count(".") != 1:
+        raise ValueError("审批链接格式无效。")
+    body, sig = token.rsplit(".", 1)
+    expected = hmac.new(get_bridge_secret(conn).encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise ValueError("审批链接签名无效。")
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except Exception:
+        raise ValueError("审批链接内容无效。")
+    if not isinstance(payload, dict) or payload.get("v") != 1:
+        raise ValueError("审批链接版本无效。")
+    tid = str(payload.get("t") or "")
+    row = conn.execute("SELECT * FROM approval_tokens WHERE id=?", (tid,)).fetchone()
+    if row is None:
+        raise ValueError("审批链接不存在。")
+    if row["approval_id"] != str(payload.get("a") or "") or row["nonce"] != str(payload.get("n") or ""):
+        raise ValueError("审批链接与签发记录不一致。")
+    if row["fingerprint"] != str(payload.get("f") or ""):
+        raise ValueError("审批链接绑定的动作指纹不一致。")
+    if row["used_at"]:
+        raise ValueError(f"审批链接已在 {row['used_at']} 使用；批准是一次性的，请重新申请。")
+    if parse_iso_dt(row["expires_at"]) <= datetime.now(timezone.utc):
+        raise ValueError("审批链接已过期，请重新生成。")
+    expire_approvals(conn)
+    conn.commit()
+    ap = conn.execute("SELECT * FROM approvals WHERE id=?", (row["approval_id"],)).fetchone()
+    if ap is None:
+        raise ValueError("审批不存在。")
+    if ap["status"] != "pending":
+        raise ValueError(f"审批 {ap['id']} 当前状态为 {ap['status']}，不能再通过链接决定。")
+    if ap["fingerprint"] != row["fingerprint"]:
+        raise ValueError("审批链接绑定的动作指纹与当前审批不一致（防止批准被套到另一个动作）。")
+    return row, ap
+
+
+def decide_approval(conn, ap_id: str, decision: str, by: str = "user", note: str = "",
+                    fingerprint: str = None, via: str = "cli", token_id: str = None):
+    """统一审批决定逻辑（CLI 与移动审批桥共用）；失败抛 ValueError。"""
+    if decision not in ("approve", "reject"):
+        raise ValueError("decision 只能是 approve 或 reject。")
+    expire_approvals(conn)
+    conn.commit()
+    ap = conn.execute("SELECT * FROM approvals WHERE id=?", (ap_id,)).fetchone()
+    if ap is None:
+        raise ValueError(f"Approval 不存在：{ap_id}")
+    if ap["status"] != "pending":
+        raise ValueError(f"审批 {ap['id']} 当前状态为 {ap['status']}，只有 pending 才能决定。")
+    if fingerprint and fingerprint != ap["fingerprint"]:
+        raise ValueError(f"指纹不匹配：审批 {ap['id']} 绑定 {ap['fingerprint']}，收到 {fingerprint}；拒绝把这个决定套到另一个动作上。")
+    by = by or "user"
+    if by != "user":
+        ag = conn.execute("SELECT * FROM agents WHERE id=?", (by,)).fetchone()
+        if ag is None:
+            raise ValueError(f"Agent 不存在：{by}")
+        if by == ap["agent_id"] or by == ap["requested_by"]:
+            raise ValueError(f"请求者/目标 Agent {by} 不能自己批准/拒绝自己的审批。")
+        if ag["role"] not in ("reviewer", "both"):
+            raise ValueError(f"审批人 {by} 的角色为 {ag['role']}，不是 reviewer/both。")
+        if ap["risk"] == "high":
+            raise ValueError("高风险审批只能由 user（手机/本人）决定，Agent 不能代批。")
+    status = "approved" if decision == "approve" else "rejected"
+    conn.execute(
+        "UPDATE approvals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
+        (status, by, now(), note, ap["id"]),
+    )
+    log(conn, f"approval.{status}", by, work_id=ap["work_id"], attempt_id=ap["attempt_id"], agent_id=ap["agent_id"],
+        payload={"approval": ap["id"], "decision": decision, "note": note, "fingerprint": ap["fingerprint"],
+                 "via": via, **({"token_id": token_id} if token_id else {})})
+    return conn.execute("SELECT * FROM approvals WHERE id=?", (ap["id"],)).fetchone()
 
 
 def get_row(conn, table: str, key: str, what: str) -> sqlite3.Row:
@@ -632,38 +789,247 @@ def cmd_approval_show(args):
         print(f"  decided_by：{ap['decided_by']}；decided_at：{ap['decided_at']}；decision_note：{ap['decision_note'] or ''}")
     if ap["consumed_at"]:
         print(f"  consumed_at：{ap['consumed_at']}；consumed_by：{ap['consumed_by'] or '-'}（一次性批准已使用）")
+    if ap["status"] == "pending":
+        active_links = conn.execute(
+            "SELECT COUNT(*) FROM approval_tokens WHERE approval_id=? AND used_at IS NULL AND expires_at > ?",
+            (ap["id"], now()),
+        ).fetchone()[0]
+        print(f"  有效移动审批链接：{active_links} 条（用 acc approval link --id {ap['id']} 签发）")
 
 
 def cmd_approval_decide(args):
+    conn = connect()
+    try:
+        ap = decide_approval(conn, args.id, args.decision, args.by or "user", args.note or "", args.fingerprint)
+    except ValueError as e:
+        die(str(e))
+    conn.commit()
+    label = "已批准" if ap["status"] == "approved" else "已拒绝"
+    print(f"审批 {ap['id']} → {ap['status']}（by {ap['decided_by']}）{label}：{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
+    if ap["status"] == "approved":
+        print("仅对本次动作有效；唤醒时使用：acc wake --agent <A> --work <W> --approval " + ap["id"] + " --execute")
+
+
+def _bridge_base_url(args_or_base=None, port: int = 8766) -> str:
+    if isinstance(args_or_base, str) and args_or_base:
+        return args_or_base.rstrip("/")
+    base = os.environ.get("ACC_BRIDGE_BASE_URL")
+    if base:
+        return base.rstrip("/")
+    return f"http://127.0.0.1:{port}"
+
+
+def cmd_approval_link(args):
     conn = connect()
     expire_approvals(conn)
     conn.commit()
     ap = get_row(conn, "approvals", args.id, "Approval")
     if ap["status"] != "pending":
-        die(f"审批 {ap['id']} 当前状态为 {ap['status']}，只有 pending 才能决定。")
-    if args.fingerprint and args.fingerprint != ap["fingerprint"]:
-        die(f"指纹不匹配：审批 {ap['id']} 绑定 {ap['fingerprint']}，收到 {args.fingerprint}；拒绝把这个决定套到另一个动作上。")
-    by = args.by or "user"
-    if by != "user":
-        ag = get_row(conn, "agents", by, "审批 Agent")
-        if by == ap["agent_id"] or by == ap["requested_by"]:
-            die(f"请求者/目标 Agent {by} 不能自己批准/拒绝自己的审批。")
-        if ag["role"] not in ("reviewer", "both"):
-            die(f"审批人 {by} 的角色为 {ag['role']}，不是 reviewer/both。")
-        if ap["risk"] == "high":
-            die("高风险审批只能由 user（手机/本人）决定，Agent 不能代批。")
-    status = "approved" if args.decision == "approve" else "rejected"
-    conn.execute(
-        "UPDATE approvals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
-        (status, by, now(), args.note, ap["id"]),
-    )
-    log(conn, f"approval.{status}", by, work_id=ap["work_id"], attempt_id=ap["attempt_id"], agent_id=ap["agent_id"],
-        payload={"approval": ap["id"], "decision": args.decision, "note": args.note, "fingerprint": ap["fingerprint"]})
+        die(f"审批 {ap['id']} 当前状态为 {ap['status']}，只有 pending 才能签发移动审批链接。")
+    try:
+        tid, token, expires_at = issue_approval_token(conn, ap, args.ttl, args.note or "")
+    except ValueError as e:
+        die(str(e))
     conn.commit()
-    label = "已批准" if status == "approved" else "已拒绝"
-    print(f"审批 {ap['id']} → {status}（by {by}）{label}：{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
-    if status == "approved":
-        print("仅对本次动作有效；唤醒时使用：acc wake --agent <A> --work <W> --approval " + ap["id"] + " --execute")
+    base = _bridge_base_url(args.base_url, args.port)
+    url = f"{base}/approve/{token}"
+    if args.format == "json":
+        print(json.dumps({"approval_id": ap["id"], "token_id": tid, "expires_at": expires_at,
+                          "fingerprint": ap["fingerprint"], "url": url}, ensure_ascii=False))
+    else:
+        print(f"已为审批 {ap['id']} 签发移动审批链接（{args.ttl} 分钟内有效，单次使用）：")
+        print(f"  {url}")
+        print(f"  fingerprint={ap['fingerprint']}；审批状态仍为 pending，必须由本人在手机页面点击批准/拒绝。")
+        print("  提示：链接只发给本人；不要回传给发起请求的 Agent。手机需能访问该地址（本机回环仅本机；局域网用电脑 LAN IP）。")
+
+
+def _bridge_page(title: str, body: str) -> bytes:
+    page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>{html.escape(title)} · ACC</title>
+<style>
+:root {{ color-scheme: light dark; }}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; padding: 20px; font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #f5f5f7; color: #1d1d1f; }}
+main {{ max-width: 560px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 20px;
+  box-shadow: 0 2px 16px rgba(0,0,0,.08); }}
+h1 {{ font-size: 20px; margin: 0 0 14px; }}
+h2 {{ font-size: 16px; margin: 18px 0 8px; }}
+p {{ margin: 8px 0; }}
+.meta {{ background: #f7f7f9; border-radius: 10px; padding: 12px 14px; }}
+.meta div {{ display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #ececf0; }}
+.meta div:last-child {{ border-bottom: 0; }}
+.meta b {{ min-width: 86px; color: #6e6e73; font-weight: 600; }}
+.meta code {{ word-break: break-all; font: 14px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }}
+.warn {{ margin: 14px 0; padding: 10px 12px; border-radius: 10px; background: #fff4e5; color: #7a4b00; font-size: 14px; }}
+textarea {{ width: 100%; min-height: 68px; margin-top: 12px; padding: 10px; border-radius: 10px;
+  border: 1px solid #c7c7cc; font: inherit; }}
+button {{ width: 100%; padding: 14px; margin-top: 12px; border: 0; border-radius: 12px; font: 600 16px/1.2 inherit;
+  color: #fff; cursor: pointer; }}
+.approve {{ background: #1677ff; }}
+.reject {{ background: #fff; color: #c62828; border: 1px solid #e0a0a0; }}
+.status {{ padding: 10px 12px; border-radius: 10px; margin: 10px 0; background: #e8f5e9; color: #1b5e20; }}
+.status.err {{ background: #ffebee; color: #b71c1c; }}
+@media (prefers-color-scheme: dark) {{
+  body {{ background: #111; color: #f2f2f7; }}
+  main {{ background: #1c1c1e; box-shadow: none; }}
+  .meta {{ background: #2c2c2e; }}
+  .meta div {{ border-color: #3a3a3c; }}
+  .meta b {{ color: #98989d; }}
+  textarea {{ background: #2c2c2e; color: #f2f2f7; border-color: #48484a; }}
+  .reject {{ background: #1c1c1e; border-color: #7f3a3a; color: #ff8a80; }}
+}}
+</style>
+</head>
+<body><main>{body}</main></body>
+</html>"""
+    return page.encode("utf-8")
+
+
+def _render_approval_get(token: str):
+    conn = connect()
+    try:
+        row, ap = verify_approval_token(conn, token)
+    except ValueError as e:
+        body = f"<h1>审批链接不可用</h1><div class=\"status err\">{html.escape(str(e))}</div>"
+        return 400, _bridge_page("审批链接不可用", body)
+    meta = f"""<div><b>审批</b><code>{html.escape(ap['id'])}</code></div>
+<div><b>请求宿主</b><code>{html.escape(str(ap['requested_by'] or '-'))}</code></div>
+<div><b>被授权 Agent</b><code>{html.escape(str(ap['agent_id']))}</code></div>
+<div><b>工作项</b><code>{html.escape(str(ap['work_id'] or '（无）'))}</code></div>
+<div><b>动作</b><code>{html.escape(str(ap['action']))}</code></div>
+<div><b>作用域</b><code>{html.escape(str(ap['scope']))}</code></div>
+<div><b>风险</b><code>{html.escape(str(ap['risk']))}</code></div>
+<div><b>动作指纹</b><code>{html.escape(str(ap['fingerprint']))}</code></div>
+<div><b>审批链接过期</b><code>{html.escape(row['expires_at'])}</code></div>
+<div><b>审批过期</b><code>{html.escape(str(ap['expires_at'] or '（不过期）'))}</code></div>
+<div><b>说明</b><code>{html.escape(str(ap['note'] or '（无）'))}</code></div>"""
+    body = f"""<h1>ACC 移动审批</h1>
+<p>你正在以<strong>本人（user）</strong>身份决定以下动作。批准只对本次动作有效，且只能使用一次。</p>
+<div class="meta">{meta}</div>
+<div class="warn">请核对动作、作用域和指纹。批准后，ACC 才允许执行器运行该动作；拒绝/过期则保持不可执行。此链接不要转发。</div>
+<form method="post" action="">
+  <input type="hidden" name="fingerprint" value="{html.escape(str(ap['fingerprint']))}">
+  <textarea name="note" maxlength="500" placeholder="可选备注：为什么批准 / 拒绝"></textarea>
+  <button class="approve" type="submit" name="decision" value="approve">批准本次动作</button>
+  <button class="reject" type="submit" name="decision" value="reject">拒绝</button>
+</form>"""
+    return 200, _bridge_page("ACC 移动审批", body)
+
+
+def _render_approval_post(token: str, form: dict):
+    decision = (form.get("decision") or [""])[0].strip()
+    if decision not in ("approve", "reject"):
+        body = "<h1>审批失败</h1><div class=\"status err\">缺少有效的 decision（approve / reject）。</div>"
+        return 400, _bridge_page("审批失败", body)
+    note = (form.get("note") or [""])[0].strip()[:500]
+    fingerprint = (form.get("fingerprint") or [""])[0].strip() or None
+    conn = connect()
+    try:
+        row, ap = verify_approval_token(conn, token)
+        ap2 = decide_approval(conn, ap["id"], decision, "user", note or "approved via mobile link",
+                              fingerprint, via="mobile", token_id=row["id"])
+        cur = conn.execute(
+            "UPDATE approval_tokens SET used_at=?, used_by=? WHERE id=? AND used_at IS NULL",
+            (now(), "user", row["id"]),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            raise ValueError("审批链接已被使用；批准是一次性的，请重新申请。")
+        conn.commit()
+    except ValueError as e:
+        conn.rollback()
+        body = f"<h1>审批未完成</h1><div class=\"status err\">{html.escape(str(e))}</div>"
+        return 400, _bridge_page("审批未完成", body)
+    finally:
+        conn.close()
+    label = "已批准" if ap2["status"] == "approved" else "已拒绝"
+    body = f"""<h1>{label}</h1>
+<div class="status">审批 <code>{html.escape(ap2['id'])}</code> 已由本人通过移动审批链接决定为 <strong>{html.escape(ap2['status'])}</strong>。</div>
+<p>动作：<code>{html.escape(str(ap2['action']))}</code></p>
+<p>指纹：<code>{html.escape(str(ap2['fingerprint']))}</code></p>
+<p>可以回到电脑/调度器执行受控动作；此链接已失效。</p>"""
+    return 200, _bridge_page(label, body)
+
+
+class ApprovalBridgeHandler(BaseHTTPRequestHandler):
+    server_version = "ACC-MobileBridge/0.4"
+
+    def _send(self, status: int, body: bytes, content_type: str = "text/html; charset=utf-8"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/health":
+            payload = json.dumps({"ok": True, "service": "acc-mobile-approval-bridge", "version": "0.4"}).encode("utf-8")
+            self._send(200, payload, "application/json; charset=utf-8")
+            return
+        if path.startswith("/approve/"):
+            status, body = _render_approval_get(path[len("/approve/"):])
+            self._send(status, body)
+            return
+        if path == "/":
+            self._send(200, _bridge_page("ACC 移动审批桥",
+                                         "<h1>ACC 移动审批桥</h1><p>请打开审批链接 <code>/approve/&lt;token&gt;</code>。</p>"))
+            return
+        self._send(404, _bridge_page("未找到", "<h1>未找到</h1><div class=\"status err\">页面不存在。</div>"))
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if not path.startswith("/approve/"):
+            self._send(404, _bridge_page("未找到", "<h1>未找到</h1><div class=\"status err\">页面不存在。</div>"))
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 8192:
+            self._send(400, _bridge_page("请求无效", "<h1>请求无效</h1><div class=\"status err\">请求体为空或过大。</div>"))
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        form = parse_qs(raw, keep_blank_values=True)
+        status, body = _render_approval_post(path[len("/approve/"):], form)
+        self._send(status, body)
+
+    def log_message(self, fmt, *args):
+        print(f"[bridge] {self.address_string()} - {fmt % args}", flush=True)
+
+
+def cmd_bridge_serve(args):
+    if not (0 <= int(args.port) <= 65535):
+        die("--port 必须在 0–65535 之间。")
+    server = ThreadingHTTPServer((args.host, int(args.port)), ApprovalBridgeHandler)
+    actual_port = server.server_address[1]
+    print(f"ACC 移动审批桥已启动：http://{args.host}:{actual_port}（Ctrl+C 停止）", flush=True)
+    if args.host in ("0.0.0.0", "::"):
+        print("  注意：正在监听所有网卡；仅用于可信局域网/私有网络，不要直接暴露公网。", flush=True)
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if not ip.startswith("127."):
+                    print(f"  局域网地址：http://{ip}:{actual_port}/", flush=True)
+        except OSError:
+            pass
+    print("  手机端：打开 acc approval link 生成的 /approve/<token> 链接即可审批。", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nACC 移动审批桥已停止。", flush=True)
+    finally:
+        server.server_close()
 
 
 def _caps_set(ag) -> set:
@@ -1595,7 +1961,7 @@ def cmd_status(args):
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.2 — 最小 Agent 协调内核（Node / 审批 / 唤醒薄片；确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.4 — 最小 Agent 协调内核（Node / 审批 / 唤醒 / 移动审批桥；确定性 / 零 LLM / 本地 SQLite）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
@@ -1658,6 +2024,21 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--by", default="user"); x.add_argument("--note", default="")
     x.add_argument("--fingerprint", default=None)
     x.set_defaults(func=cmd_approval_decide)
+    x = pap.add_parser("link", help="为 pending 审批签发移动审批链接（单次/短时/绑定动作指纹；仅本机 CLI）")
+    x.add_argument("--id", required=True)
+    x.add_argument("--ttl", type=int, default=60, help="链接有效期（分钟），默认 60")
+    x.add_argument("--base-url", default=None, help="手机可访问的基地址，例如 http://192.168.1.20:8766")
+    x.add_argument("--port", type=int, default=8766, help="未提供 --base-url 时使用的本地端口")
+    x.add_argument("--note", default="")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_approval_link)
+
+    # bridge：移动审批桥（H5 审批页）
+    pb = sub.add_parser("bridge", help="移动审批桥（H5 审批页 + 单次签名链接）").add_subparsers(dest="sub", required=True)
+    x = pb.add_parser("serve", help="启动手机审批页 HTTP 服务（默认仅 127.0.0.1；局域网用 --host 0.0.0.0）")
+    x.add_argument("--host", default="127.0.0.1")
+    x.add_argument("--port", type=int, default=8766)
+    x.set_defaults(func=cmd_bridge_serve)
 
     # wake
     x = sub.add_parser("wake", help="唤醒计划/执行（默认只计划；--execute 需已批准审批）")
