@@ -184,6 +184,22 @@
 - 原因：把用户的审批粒度对齐“任务”这一自然单位，保留最小委托、白名单、上限、有效期与可提前关闭边界，同时避免把一次任务授权变成永久放行。
 - 影响：DEC-023/DEC-024 中“逐动作审批、一次性消费”的执行方式由本决定取代；`wake` 等其他审批类型的一次性语义不变。
 
+### DEC-026：本机 Agent 应用盘点——显式目录 + 只读探测 + 幂等登记（v0.5.1）
+- 状态：Accepted（2026-12-21）
+- 背景：Sora 本机已安装多个编码/桌面 Agent 应用（豆包、WorkBuddy/WorkBuddy AI、TRAE CN、Cursor、Qoder/Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot），但 ACC 的 `agents` 表此前只有 `doubao` 与 `workbuddy` 两条手工登记记录，无法看到本机 Agent 生态全貌。用户要求先参考开源项目，把所有本地 Agent 应用加入 ACC。
+- 参考（只复用数据结构与探测思路，不复制代码）：
+  - **CC Switch**（MIT，Rust/Tauri）：`workbuddy_config.rs` / `zcode_config.rs` / `dsh_config.rs` 体现按注册表、进程名、用户配置目录区分国内版/国际版与多入口的做法；
+  - **OpenAgents registry**（Apache-2.0）：`registry/*.json` 用声明式元数据描述各 agent 的二进制、安装/校验与 adapter 边界；
+  - **ACP Registry**（agentclientprotocol/registry）：稳定的 agent ID（如 `codex-acp`）与启动命令约定，为后续接 ACP adapter 保留命名对齐。
+- 决定：
+  1. **显式目录先行**：在 `prototype/acc.py` 内置 `LOCAL_AGENT_CATALOG`（14 个常见本机 Agent 应用），每条描述 id、名称、产品、类别、默认 role/formats、注册表 DisplayName 正则、可执行文件名/安装路径、CLI 名、配置目录与是否需要探测 CLI 版本。目录是代码内静态白名单，不从网络拉取、不扫描任意路径。
+  2. **只读发现 `acc agent discover`**：Windows 下读取卸载注册表（HKLM/HKCU + 32/64 位）的 DisplayName/DisplayVersion/DisplayIcon/InstallLocation、当前进程路径、PATH 上的 CLI、少量已知安装路径与用户配置目录；据目录聚合证据并选择版本（运行中 `versions/x.y.z` > 注册表版本 > CLI `--version` 探测）。支持 `--json` 与 `--snapshot`（离线快照，供测试/复核）；非 Windows 只做 PATH/已知路径探测，不伪造注册表结果。
+  3. **幂等登记 `--register --node sora`**：只登记有可执行文件/CLI/注册表证据的应用；仅有配置目录的标 `config-only` 并跳过。新 Agent 以 `role=executor`、`formats=manual`、`capabilities=unknown`、`wake_command=NULL`、`managed_by=user` 写入；已存在 Agent 仅补全空的 `product`/`node_id` 与「【本地发现】」备注，不覆盖 `role/capabilities/formats/plan/wake_command`。重复执行不新增记录、不追加 `agent.registered` 事件。新增落 `agent.registered`，更新落 `agent.discovered`，均由本机用户显式命令触发。
+  4. **不夸大接入程度**：发现仅代表“本机存在该应用”；能力保持 `unknown`，不自动配置 `wake_command`，不声称已接 ACP/MCP/无头唤醒或已完成登录/配额验证；后续各应用需用真实 Adapter 逐项验证后再 `acc agent capabilities` 声明。
+  5. **本机试运行**：在 Sora 的 `prototype/.demo-v05/trial.db` 登记后 `node sora` 关联 14 个 Agent（新增 12，更新 `doubao` 与 `workbuddy` 2）；`WorkBuddy` 与 `WorkBuddy AI` 分开登记（`~/.workbuddy` vs `~/.workbuddy-ai`）；仅发现 `.codebuddy` 残留配置目录、无程序，不登记。
+- 原因：先把“有哪些本地 Agent、装在哪、能否识别”变成可审计的数据底座，避免一开始为每个厂商写定制适配；目录 + 证据 + 幂等 upsert 成本低，失败可重复跑，也不破坏已有手工登记的能力声明。
+- 影响：`agents` 表与既有审批/唤醒/路由语义不变；新登记 Agent 在未验证前不能因为“已登记”被误认为具备 `wake`/`observe` 能力。后续 ACP/CLI adapter 可按同一 id 接入（如 `codex`、`claude-code`、`deepseek-harness`、`cursor`）。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

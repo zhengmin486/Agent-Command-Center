@@ -689,6 +689,115 @@ class TestDesktopExecutor(AccTestCase):
         self.assertEqual(len(list(outdir.glob("*.png"))), 2)
 
 
+class TestLocalAgentDiscovery(AccTestCase):
+    def make_snapshot(self):
+        snapshot = {
+            "platform": "windows",
+            "registry": [
+                {"name": "豆包", "version": "2.40.20", "install_location": "", "icon": r"C:\Users\test\AppData\Local\Doubao\Application\app\Doubao.exe"},
+                {"name": "WorkBuddy 5.12.1", "version": "5.12.1", "install_location": r"D:\WorkBuddy", "icon": r"D:\WorkBuddy\WorkBuddy.exe"},
+                {"name": "WorkBuddy AI 5.12.5", "version": "5.12.5", "install_location": r"E:\Program Files\WorkBuddy", "icon": r"E:\Program Files\WorkBuddy\WorkBuddyAI.exe"},
+                {"name": "TRAE CN (User)", "version": "3.4.37", "install_location": r"E:\Program Files\TRAE", "icon": r"E:\Program Files\TRAE\Trae CN.exe"},
+                {"name": "Cursor (User)", "version": "3.35.11", "install_location": r"E:\Program Files\Cursor", "icon": r"E:\Program Files\Cursor\Cursor.exe"},
+                {"name": "Qoder 0.5.13", "version": "0.5.13", "install_location": "", "icon": r"E:\Qoder\Qoder.exe"},
+                {"name": "Qoder CN 0.6.2", "version": "0.6.2", "install_location": "", "icon": r"C:\Users\test\AppData\Local\Programs\Qoder CN\uninstallerIcon.ico"},
+                {"name": "ZCode 4.2.0", "version": "4.2.0", "install_location": r"E:\zcode", "icon": r"E:\zcode\ZCode.exe"},
+                {"name": "DeepSeek Harness 0.2.1-rc.2", "version": "0.2.1-rc.2", "install_location": r"D:\DeepSeek Harness", "icon": r"D:\DeepSeek Harness\DeepSeek Harness.exe"},
+                {"name": "HireMe AI 0.3.44", "version": "0.3.44", "install_location": "", "icon": r"D:\apps\Electron\Electron.exe"},
+                {"name": "Copilot", "version": "159.0.4402.72", "install_location": r"C:\Program Files (x86)\Microsoft\Copilot\Application", "icon": r"C:\Program Files (x86)\Microsoft\Copilot\Application\159.0.4402.72\copilotapp.exe"},
+            ],
+            "processes": [
+                r"C:\Users\test\AppData\Local\Doubao\Application\app\Doubao.exe",
+                r"D:\WorkBuddy\versions\5.13.1\WorkBuddy-app.exe",
+                r"E:\Program Files\WorkBuddy\versions\5.12.5\WorkBuddyAI-app.exe",
+                r"E:\Program Files\Cursor\Cursor.exe",
+            ],
+            "cli": {
+                "claude": r"E:\Program Files\ClaudeCode\claude.exe",
+                "cursor": r"E:\Program Files\Cursor\resources\app\bin\cursor.cmd",
+                "dsh": r"C:\Users\test\AppData\Roaming\npm\dsh.cmd",
+            },
+            "extra_paths": [r"C:\Users\test\.codex\plugins\.plugin-appserver\codex.exe"],
+            "existing_dirs": [],
+            "versions": {
+                "claude-code": "2.1.349", "codex": "0.163.0-alpha.10.2",
+                "cursor": "3.35.4", "deepseek-harness": "0.2.0-rc.2",
+            },
+        }
+        path = Path(self.tmp.name) / "snapshot.json"
+        path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_discover_snapshot_and_idempotent_register(self):
+        snapshot = self.make_snapshot()
+        out = self.run_acc("agent", "discover", "--snapshot", str(snapshot), "--json")
+        data = json.loads(out)
+        by_id = {a["id"]: a for a in data["agents"]}
+        expected = {
+            "doubao", "workbuddy", "workbuddy-ai", "trae-cn", "cursor", "qoder", "qoder-cn",
+            "zcode", "deepseek-harness", "hireme", "microsoft-copilot", "claude-code", "codex",
+        }
+        self.assertTrue(expected.issubset(set(by_id)), msg=f"missing: {expected - set(by_id)}")
+        self.assertNotIn("qianwen", by_id)  # 快照里没有千问
+        self.assertEqual(by_id["workbuddy"]["version"], "5.13.1")       # 运行中版本优先于陈旧注册表
+        self.assertEqual(by_id["workbuddy-ai"]["version"], "5.12.5")
+        self.assertEqual(by_id["qoder"]["version"], "0.5.13")
+        self.assertEqual(by_id["qoder-cn"]["version"], "0.6.2")
+        self.assertEqual(by_id["cursor"]["version"], "3.35.11")        # 应用版本优先于捆绑 CLI
+        self.assertEqual(by_id["deepseek-harness"]["version"], "0.2.1-rc.2")
+        self.assertEqual(by_id["claude-code"]["version"], "2.1.349")
+        self.assertEqual(by_id["codex"]["version"], "0.163.0-alpha.10.2")
+        self.assertTrue(by_id["hireme"]["executable"].endswith("Electron.exe"))
+        self.assertTrue(by_id["claude-code"]["cli"].endswith("claude.exe"))
+        self.assertTrue(by_id["codex"]["executable"].endswith("codex.exe"))
+        self.assertTrue(all(a["runtime"] for a in data["agents"]))
+
+        self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
+        self.run_acc("agent", "add", "--id", "doubao", "--name", "豆包", "--role", "reviewer",
+                     "--formats", "skill", "--capabilities", "observe,verify")
+        self.run_acc("agent", "add", "--id", "workbuddy", "--name", "WorkBuddy", "--role", "executor",
+                     "--formats", "skill", "--capabilities", "observe,wake", "--node", "sora")
+
+        out = self.run_acc("agent", "discover", "--snapshot", str(snapshot), "--register", "--node", "sora")
+        self.assertIn("新增 11", out)
+        self.assertIn("已更新 2", out)
+        self.assertIn("能力保持 unknown", out)
+
+        conn = sqlite3.connect(self.db)
+        conn.row_factory = sqlite3.Row
+        rows = {r["id"]: r for r in conn.execute("SELECT * FROM agents")}
+        self.assertEqual(len(rows), 13)
+        # 已存在 Agent：保留核心字段，仅补全空 product/node 与发现备注
+        self.assertEqual(rows["doubao"]["capabilities"], "observe,verify")
+        self.assertEqual(rows["doubao"]["role"], "reviewer")
+        self.assertEqual(rows["doubao"]["product"], "Doubao")
+        self.assertEqual(rows["doubao"]["node_id"], "sora")
+        self.assertIn("【本地发现】", rows["doubao"]["note"])
+        self.assertEqual(rows["workbuddy"]["capabilities"], "observe,wake")
+        self.assertEqual(rows["workbuddy"]["formats"], "skill")
+        self.assertEqual(rows["workbuddy"]["node_id"], "sora")
+        self.assertIn("5.13.1", rows["workbuddy"]["note"])
+        # 新 Agent：能力默认 unknown、wake 空、绑定节点
+        for aid in ("claude-code", "codex", "cursor", "qoder", "qoder-cn", "workbuddy-ai",
+                    "trae-cn", "zcode", "deepseek-harness", "hireme", "microsoft-copilot"):
+            self.assertEqual(rows[aid]["capabilities"], "unknown", aid)
+            self.assertIsNone(rows[aid]["wake_command"], aid)
+            self.assertEqual(rows[aid]["node_id"], "sora", aid)
+            self.assertEqual(rows[aid]["formats"], "manual", aid)
+            self.assertEqual(rows[aid]["role"], "executor", aid)
+        reg_before = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.registered'").fetchone()[0]
+        conn.close()
+
+        # 幂等：再登记一次不新增 Agent、不追加事件
+        out2 = self.run_acc("agent", "discover", "--snapshot", str(snapshot), "--register", "--node", "sora")
+        self.assertIn("已存在 13", out2)
+        conn = sqlite3.connect(self.db)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0], 13)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.registered'").fetchone()[0], reg_before)
+        conn.close()
+
+
 class TestMigration(AccTestCase):
     def test_old_v0_database_is_migrated(self):
         conn = sqlite3.connect(self.db)

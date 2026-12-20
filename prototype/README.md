@@ -18,7 +18,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2–v0.5 端到端回归测试（标准库 unittest，17 个用例；含会话审批、移动审批与本地执行器；真实截图用例仅 Windows 执行） |
+| `test_acc.py` | v0.2–v0.5 端到端回归测试（标准库 unittest，18 个用例；含会话审批、移动审批、本地执行器与本机 Agent 盘点/登记；真实截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
@@ -40,7 +40,24 @@ python3 prototype/acc.py approval ask --id AP-6      # 默认：生成会话授�
 python3 prototype/acc.py approval reply --id AP-6 --reply "批准" --fingerprint <fp>
 python3 prototype/acc.py approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766  # 备选：手机链接
 python3 prototype/acc.py bridge serve --host 0.0.0.0 --port 8766
+python3 prototype/acc.py agent discover                     # 只读盘点本机 Agent 应用
+python3 prototype/acc.py agent discover --register --node sora   # 幂等登记（不覆盖已有能力/角色/wake）
 ```
+
+## 本机 Agent 盘点（v0.5.1，2026-12-21）
+
+目标：把 Sora 等 PC 上已安装的 Agent 应用纳入 ACC 的 Agent/Node 体系，先做**可复核的盘点与登记**，不急着接 ACP/wake。参考了 CC Switch 的注册表/进程/配置目录探测方式、OpenAgents `registry/*.json` 的安装与校验描述、ACP Registry 的 agent 标识；只复用数据结构与探测思路，不复制其代码（许可证与运行栈不同）。
+
+```bash
+acc agent discover [--json] [--snapshot scan.json]        # 只读探测：Windows 注册表 + 运行进程 + PATH + 已知安装路径 + 配置目录
+acc agent discover --register --node sora                  # 写入当前 ACC 数据库（幂等）
+```
+
+- 目录内置 14 个常见本机 Agent 应用：豆包、WorkBuddy、WorkBuddy AI、TRAE CN、Cursor、Qoder、Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot。
+- 登记规则：新 Agent 默认 `role=executor`、`formats=manual`、`capabilities=unknown`、`wake_command=NULL`，绑定 `--node`（需已存在）；已存在 Agent 只补全空的 `product`/`node_id` 与「【本地发现】」备注，**不覆盖**已有 `role/capabilities/formats/plan/wake_command`。重复运行幂等，不重复追加事件。
+- 版本选择：运行中版本目录（如 WorkBuddy `versions/5.13.1`）> 注册表版本 > CLI 探测版本；只有配置目录、找不到可执行文件/CLI 的应用标为 `config-only`，`--register` 时跳过。
+- Sora 首次登记结果（`prototype/.demo-v05/trial.db`）：发现 14 个可运行应用；新增 12 个，补全已有 `doubao`（产品/节点/备注，保留 `reviewer + observe,verify`）与 `workbuddy`（版本更新为 5.13.1，保留 `executor + observe,wake`）。`WorkBuddy` 与 `WorkBuddy AI` 是两个独立 Agent（国内版 `~/.workbuddy` / 国际版 `~/.workbuddy-ai`）。
+- 边界：发现只是元数据登记，不代表这些应用已支持 ACP/无头唤醒或已登录可用；未安装应用不登记（例如本机只发现 `.codebuddy` 残留配置目录、无可执行文件，因此未入册）。
 
 ## 会话审批（默认授权流程，2026-12-21）
 

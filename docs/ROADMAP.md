@@ -77,6 +77,7 @@
 - [x] v0.4 移动审批桥原型：`acc bridge serve` 本机 HTTP H5 审批页 + `acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>` 链接；GET 只展示、POST 由本人决定，复用 CLI 同一审批内核；已在本机 HTTP 客户端验证签名/单次/指纹/过期；尚未做设备配对、TLS、公网 relay 与真实手机宿主装载。
 - [x] v0.5 会话审批（默认授权流程）：`acc approval ask --id AP-6` 生成给用户看的【ACC 授权请求】，用户在会话中文字回复「批准」或「拒绝」，Agent 用 `acc approval reply --reply <原话> --fingerprint <fp>` 记账（`decided_by=user`、`via=chat`、用户原话写入 decision_note）；只接受明确批准/拒绝，含糊回复保持 pending；不再依赖手机点链接或公网隧道。
 - [x] v0.5 PC 本地桌面执行器原型：`acc executor enroll --confirm-pc`（PC 一次授权）+ `acc approval request --action desktop.task --payload`（任务策略绑定指纹）+ `acc executor act`（任务内白名单动作排队）+ `acc executor serve`（自动执行白名单 `desktop.screenshot/click/type_text/press_key`）；任务授权需 user 批准、默认 30 分钟过期、可 `approval close` 提前关闭、达到 `max_actions` 自动关闭；在 SORA 本机验证截图/点击/中文输入/操作后截图；不绕过豆包宿主权限弹窗，改为 ACC 自己的受控执行通道。
+- [x] v0.5.1 本机 Agent 应用盘点：`acc agent discover` 参考 CC Switch / OpenAgents registry / ACP Registry，只读探测 Windows 注册表、进程、PATH 与配置目录，并在 Sora `trial.db` 幂等登记 14 个本地 Agent 应用（豆包、WorkBuddy、WorkBuddy AI、TRAE CN、Cursor、Qoder、Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot）；能力保持 unknown，不自动配置 wake，后续逐项接真实 Adapter。
 - [ ] 云主机 Agent 作为值守控制方：定时巡检、日志汇总；受同一套审批/fence/actor 审计约束，不能自批高风险审批或自验。
 - [ ] 真实审批/适配桥接：优先接 ACP `session/request_permission`（Codex CLI 等）与 OpenCode permission reply；再评估 MCP elicitation/审批扩展。
 

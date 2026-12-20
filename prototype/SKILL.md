@@ -55,6 +55,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 | 登记 Agent（能力默认 unknown） | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both [--node sora]` |
 | 验证后声明能力 | `acc agent capabilities --id <id> --capabilities observe,resume,wake --note "经…验证"` |
 | 更新配额状态 | `acc agent quota --id <id> --state available\|exhausted\|wait_for_reset\|disabled --reset-at "2026-12-21T00:00:00+08:00"` |
+| 盘点/登记本机 Agent 应用 | `acc agent discover [--json]`（只读）；`acc agent discover --register --node sora`（幂等登记；新应用能力保持 unknown、不自动配置 wake；不覆盖已有能力/角色） |
 | 配置/清除唤醒命令（仅用户） | `acc agent wake-config --id <id> --command "codex exec ..."` / `--clear` |
 | 登记执行节点（Sora / 云主机） | `acc node register --id sora --name "Sora" --platform windows [--endpoint ...]` |
 | 节点心跳 / 绑定 Agent | `acc node heartbeat --id sora [--status online\|offline\|disabled]`；`acc node bind --node sora --agent <id>` |

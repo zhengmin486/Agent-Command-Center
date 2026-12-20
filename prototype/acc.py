@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -777,6 +778,496 @@ def cmd_agent_wake_config(args):
         print(f"Agent {ag['id']} 唤醒命令已配置（仅由用户配置；wake 请求方不能内联传入命令）。")
     else:
         print(f"Agent {ag['id']} 唤醒命令已清除。")
+
+
+# --------------------------------------------------------------------------- #
+# v0.5.1：本机 Agent 应用盘点（agent discover）
+# 参考开源注册表（CC Switch 的注册表/进程/配置目录探测、OpenAgents registry 的
+# 安装与校验描述、ACP registry 的 agent 标识）做本地只读发现与幂等登记：
+# - 只登记发现的已安装应用；仅剩配置目录的记为 config-only，不写入。
+# - 新 Agent 的能力保持 unknown、wake_command 保持空；不声称已接 ACP/MCP Adapter。
+# - 已存在的 Agent 只补全空 product/node 与发现备注，不覆盖 role/capabilities/wake/formats。
+# --------------------------------------------------------------------------- #
+
+LOCAL_AGENT_CATALOG = (
+    {
+        "id": "doubao", "name": "豆包", "product": "Doubao", "category": "desktop-assistant",
+        "role": "reviewer", "formats": "skill",
+        "registry": r"^豆包(?:\s|$)", "exe": r"(?:^|[\\/])Doubao\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%LOCALAPPDATA%\\Doubao", "%APPDATA%\\Doubao"),
+    },
+    {
+        "id": "workbuddy", "name": "WorkBuddy", "product": "WorkBuddy", "category": "desktop-agent",
+        "role": "executor", "formats": "manual",
+        "registry": r"^WorkBuddy(?!\s*AI)(?:\s|$)", "exe": r"(?:^|[\\/])WorkBuddy(?:-app)?\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.workbuddy", "%LOCALAPPDATA%\\WorkBuddy", "%APPDATA%\\WorkBuddy"),
+    },
+    {
+        "id": "workbuddy-ai", "name": "WorkBuddy AI", "product": "WorkBuddy AI", "category": "desktop-agent",
+        "role": "executor", "formats": "manual",
+        "registry": r"^WorkBuddy\s+AI(?:\s|$)", "exe": r"(?:^|[\\/])WorkBuddyAI(?:-app)?\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.workbuddy-ai", "%APPDATA%\\WorkBuddy AI"),
+    },
+    {
+        "id": "trae-cn", "name": "TRAE CN", "product": "TRAE CN", "category": "ai-ide",
+        "role": "executor", "formats": "manual",
+        "registry": r"^TRAE CN(?:\s|\()", "exe": r"(?:^|[\\/])Trae CN\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.trae-cn", "%APPDATA%\\Trae CN"),
+    },
+    {
+        "id": "cursor", "name": "Cursor", "product": "Cursor", "category": "ai-ide",
+        "role": "executor", "formats": "manual",
+        "registry": r"^Cursor(?:\s+\(User\))?(?:\s|$)", "exe": r"(?:^|[\\/])Cursor\.exe$",
+        "cli": ("cursor",), "known_paths": (), "probe_version": True,
+        "config_dirs": ("%USERPROFILE%\\.cursor", "%LOCALAPPDATA%\\Cursor", "%APPDATA%\\Cursor"),
+    },
+    {
+        "id": "qoder", "name": "Qoder", "product": "Qoder", "category": "ai-ide",
+        "role": "executor", "formats": "manual",
+        "registry": r"^Qoder(?!\s*CN)(?:\s|$)", "exe": r"(?:^|[\\/])Qoder\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.qoder", "%LOCALAPPDATA%\\Qoder", "%APPDATA%\\Qoder", "%APPDATA%\\com.qoder.app.stable"),
+    },
+    {
+        "id": "qoder-cn", "name": "Qoder CN", "product": "Qoder CN", "category": "ai-ide",
+        "role": "executor", "formats": "manual",
+        "registry": r"^Qoder\s+CN(?:\s|$)", "exe": r"(?:^|[\\/])Qoder CN\.exe$",
+        "install_exe": ("Qoder CN.exe",),
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.qoder-cn", "%LOCALAPPDATA%\\Qoder CN", "%APPDATA%\\com.qodercn.app.stable"),
+    },
+    {
+        "id": "zcode", "name": "ZCode", "product": "ZCode", "category": "ai-ide",
+        "role": "executor", "formats": "manual",
+        "registry": r"^ZCode(?:\s|$)", "exe": r"(?:^|[\\/])ZCode\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.zcode", "%APPDATA%\\ZCode"),
+    },
+    {
+        "id": "qianwen", "name": "千问", "product": "Qianwen", "category": "desktop-assistant",
+        "role": "executor", "formats": "manual",
+        "registry": r"^千问(?:\s|$)", "exe": r"(?:^|[\\/])qianwen\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.qwen-agent", "%LOCALAPPDATA%\\Qianwen"),
+    },
+    {
+        "id": "deepseek-harness", "name": "DeepSeek Harness", "product": "DeepSeek Harness", "category": "coding-agent",
+        "role": "executor", "formats": "manual",
+        "registry": r"^DeepSeek Harness(?:\s|$)", "exe": r"(?:^|[\\/])DeepSeek Harness\.exe$",
+        "cli": ("dsh",), "known_paths": (), "probe_version": True,
+        "config_dirs": ("%USERPROFILE%\\.dsh", "%APPDATA%\\@deepseek-ai"),
+    },
+    {
+        "id": "hireme", "name": "HireMe AI", "product": "HireMe AI", "category": "job-assistant",
+        "role": "executor", "formats": "manual",
+        "registry": r"^HireMe AI(?:\s|$)", "exe": r"(?:^|[\\/])HireMe AI\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%LOCALAPPDATA%\\@hiremedesktop-updater", "%APPDATA%\\@hireme"),
+    },
+    {
+        "id": "claude-code", "name": "Claude Code", "product": "Claude Code", "category": "coding-agent",
+        "role": "executor", "formats": "manual",
+        "registry": r"^Claude Code(?:\s|$)", "exe": r"(?:^|[\\/])claude\.exe$",
+        "cli": ("claude",), "known_paths": (
+            "%LOCALAPPDATA%\\Programs\\ClaudeCode\\claude.exe",
+            "%ProgramFiles%\\ClaudeCode\\claude.exe",
+        ), "probe_version": True,
+        "config_dirs": ("%USERPROFILE%\\.claude",),
+    },
+    {
+        "id": "codex", "name": "Codex", "product": "Codex CLI", "category": "coding-agent",
+        "role": "executor", "formats": "manual",
+        "registry": r"^Codex(?:\s|$)", "exe": r"(?:^|[\\/])codex\.exe$",
+        "cli": ("codex",), "known_paths": (
+            "%USERPROFILE%\\.codex\\plugins\\.plugin-appserver\\codex.exe",
+        ), "probe_version": True,
+        "config_dirs": ("%USERPROFILE%\\.codex",),
+    },
+    {
+        "id": "microsoft-copilot", "name": "Microsoft Copilot", "product": "Microsoft Copilot", "category": "desktop-assistant",
+        "role": "executor", "formats": "manual",
+        "registry": r"^Copilot(?:\s|$)", "exe": r"(?:^|[\\/])copilotapp\.exe$",
+        "cli": (), "known_paths": (), "probe_version": False,
+        "config_dirs": ("%USERPROFILE%\\.copilot", "%LOCALAPPDATA%\\copilot"),
+    },
+)
+
+
+def _local_path(value):
+    return os.path.normpath(os.path.expanduser(os.path.expandvars(str(value))))
+
+
+def _norm_local_path(value):
+    return os.path.normcase(_local_path(value))
+
+
+def _extract_icon_exe(value):
+    text = (value or "").strip().strip('"')
+    if not text:
+        return ""
+    text = re.sub(r",\s*-?\d+\s*$", "", text).strip().strip('"')
+    return text if text.lower().endswith((".exe", ".cmd", ".bat")) else ""
+
+
+def _collect_windows_registry():
+    if os.name != "nt":
+        return []
+    import winreg
+    entries = []
+    roots = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    for hive, base in roots:
+        try:
+            base_key = winreg.OpenKey(hive, base)
+        except OSError:
+            continue
+        with base_key:
+            index = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(base_key, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(base_key, sub_name) as sub:
+                        def val(name):
+                            try:
+                                return winreg.QueryValueEx(sub, name)[0]
+                            except OSError:
+                                return ""
+                        display = val("DisplayName")
+                        if display:
+                            entries.append({
+                                "name": display,
+                                "version": val("DisplayVersion"),
+                                "install_location": val("InstallLocation"),
+                                "icon": val("DisplayIcon"),
+                            })
+                except OSError:
+                    continue
+    return entries
+
+
+def _collect_windows_process_paths():
+    if os.name != "nt":
+        return []
+    script = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+              "Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | "
+              "Where-Object { $_ } | Sort-Object -Unique")
+    try:
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in (p.stdout or "").splitlines() if line.strip()]
+
+
+def _probe_cli_version(path):
+    if not path or not os.path.isfile(path):
+        return ""
+    suffix = os.path.splitext(path)[1].lower()
+    cmd = ["cmd", "/c", path, "--version"] if suffix in (".cmd", ".bat") else [path, "--version"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=6)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    text = (p.stdout or "") + "\n" + (p.stderr or "")
+    m = re.search(r"\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?", text)
+    return m.group(0) if m else ""
+
+
+def _collect_local_agent_snapshot():
+    cli = {}
+    extra_paths = []
+    existing_dirs = []
+    entry_targets = {}
+    for entry in LOCAL_AGENT_CATALOG:
+        target = None
+        for name in entry["cli"]:
+            if name not in cli:
+                resolved = shutil.which(name)
+                if resolved:
+                    cli[name] = os.path.normpath(resolved)
+            if cli.get(name) and target is None:
+                target = cli[name]
+        for pattern in entry["known_paths"]:
+            expanded = _local_path(pattern)
+            if os.path.isfile(expanded):
+                if expanded not in extra_paths:
+                    extra_paths.append(expanded)
+                if target is None:
+                    target = expanded
+        for pattern in entry["config_dirs"]:
+            expanded = _local_path(pattern)
+            if os.path.isdir(expanded) and expanded not in existing_dirs:
+                existing_dirs.append(expanded)
+        if entry.get("probe_version") and target:
+            entry_targets[entry["id"]] = target
+    versions = {}
+    for entry_id, target in entry_targets.items():
+        version = _probe_cli_version(target)
+        if version:
+            versions[entry_id] = version
+    return {
+        "platform": "windows" if os.name == "nt" else sys.platform,
+        "registry": _collect_windows_registry(),
+        "processes": _collect_windows_process_paths(),
+        "cli": cli,
+        "extra_paths": extra_paths,
+        "existing_dirs": existing_dirs,
+        "versions": versions,
+    }
+
+
+def _match_local_agents(entry, snapshot):
+    evidence = []
+    registry_exes = []
+    process_exes = []
+    extra_exes = []
+    cli_paths = []
+    registry_versions = []
+    config_hits = []
+
+    for reg in snapshot.get("registry", []) or []:
+        name = str(reg.get("name") or "")
+        pattern = entry.get("registry")
+        if pattern and re.search(pattern, name, re.I):
+            version = str(reg.get("version") or "")
+            label = name if version and version in name else (name + (f" {version}" if version else ""))
+            evidence.append("registry:" + label)
+            if version:
+                registry_versions.append(version)
+            exe = _extract_icon_exe(reg.get("icon") or reg.get("display_icon") or "")
+            if not exe:
+                icon_path = str(reg.get("icon") or reg.get("display_icon") or "").strip().strip('"')
+                icon_dir = os.path.dirname(re.sub(r",\s*-?\d+\s*$", "", icon_path)) if icon_path else ""
+                bases = [str(reg.get("install_location") or "").strip().strip('"'), icon_dir]
+                for base in bases:
+                    if not base:
+                        continue
+                    for exe_name in entry.get("install_exe", ()):
+                        candidate = os.path.join(base, exe_name)
+                        if os.path.isfile(candidate):
+                            exe = os.path.normpath(candidate)
+                            break
+                    if exe:
+                        break
+            if exe:
+                registry_exes.append(exe)
+
+    exe_pattern = entry.get("exe")
+    for path in snapshot.get("processes", []) or []:
+        if exe_pattern and re.search(exe_pattern, str(path), re.I):
+            evidence.append("process:" + str(path))
+            process_exes.append(str(path))
+    for path in snapshot.get("extra_paths", []) or []:
+        if exe_pattern and re.search(exe_pattern, str(path), re.I):
+            evidence.append("path:" + str(path))
+            extra_exes.append(str(path))
+    for name in entry.get("cli", ()):
+        path = (snapshot.get("cli") or {}).get(name)
+        if path:
+            evidence.append(f"cli:{name} -> {path}")
+            cli_paths.append(str(path))
+
+    existing = {_norm_local_path(p) for p in snapshot.get("existing_dirs", []) or []}
+    for pattern in entry.get("config_dirs", ()):
+        expanded = _local_path(pattern)
+        if _norm_local_path(expanded) in existing and expanded not in config_hits:
+            config_hits.append(expanded)
+            evidence.append("config:" + expanded)
+
+    runtime = bool(registry_exes or process_exes or extra_exes or cli_paths
+                   or any(e.startswith("registry:") for e in evidence))
+    if not runtime and not config_hits:
+        return None
+
+    def pick_exe(candidates):
+        for p in candidates:
+            if re.search(r"[\\/]versions[\\/][^\\/]+[\\/]", str(p), re.I):
+                return str(p)
+        return str(candidates[0]) if candidates else ""
+
+    ordered_exes = process_exes + registry_exes + extra_exes
+    executable = pick_exe(ordered_exes)
+    primary_cli = cli_paths[0] if cli_paths else ""
+
+    path_version = ""
+    for p in ordered_exes:
+        m = re.search(r"[\\/]versions[\\/]([^\\/]+)[\\/]", str(p), re.I)
+        if m:
+            path_version = m.group(1)
+            break
+    versions = snapshot.get("versions") or {}
+    version = path_version or (registry_versions[0] if registry_versions else "") or versions.get(entry["id"], "")
+    if not version:
+        for p in ordered_exes:
+            if os.path.isfile(p) and os.name == "nt":
+                # 只作为展示兜底；不改变任何校验/能力声明
+                try:
+                    import subprocess as _sp
+                    out = _sp.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                         f"(Get-Item -LiteralPath '{p.replace(chr(39), chr(39)*2)}').VersionInfo.ProductVersion"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6,
+                    ).stdout.strip()
+                    m = re.search(r"\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?", out)
+                    if m:
+                        version = m.group(0)
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+    return {
+        "id": entry["id"],
+        "name": entry["name"],
+        "product": entry["product"],
+        "category": entry["category"],
+        "role": entry["role"],
+        "formats": entry["formats"],
+        "version": version or "",
+        "runtime": runtime,
+        "executable": executable,
+        "cli": primary_cli,
+        "config_dirs": config_hits,
+        "evidence": evidence,
+    }
+
+
+def discover_local_agents(snapshot):
+    found = []
+    for entry in LOCAL_AGENT_CATALOG:
+        matched = _match_local_agents(entry, snapshot)
+        if matched:
+            found.append(matched)
+    found.sort(key=lambda x: x["id"])
+    return found
+
+
+def _merge_discovery_note(existing_note, discovery_note):
+    marker = "【本地发现】"
+    existing_note = existing_note or ""
+    if marker in existing_note:
+        prefix = existing_note.split(marker, 1)[0]
+    elif existing_note.strip():
+        prefix = existing_note.rstrip("；; ") + "；"
+    else:
+        prefix = ""
+    return prefix + marker + discovery_note
+
+
+def _discovery_note(item):
+    brief = []
+    if item["executable"]:
+        brief.append("程序=" + item["executable"])
+    if item["cli"]:
+        brief.append("CLI=" + item["cli"])
+    if item["config_dirs"]:
+        brief.append("配置=" + "、".join(item["config_dirs"]))
+    brief.append("版本=" + (item["version"] or "未知"))
+    return "；".join(brief)
+
+
+def cmd_agent_discover(args):
+    if args.snapshot:
+        try:
+            snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            die(f"读取快照失败：{exc}")
+    else:
+        snapshot = _collect_local_agent_snapshot()
+    results = discover_local_agents(snapshot)
+
+    if not args.register:
+        for item in results:
+            item["registration"] = "dry_run"
+    else:
+        conn = connect()
+        if args.node:
+            get_row(conn, "nodes", args.node, "Node")
+        existing_rows = {r["id"]: r for r in conn.execute("SELECT * FROM agents").fetchall()}
+        for item in results:
+            if not item["runtime"]:
+                item["registration"] = "skipped_config_only"
+                continue
+            row = existing_rows.get(item["id"])
+            note = _merge_discovery_note(row["note"] if row else None, _discovery_note(item))
+            if row:
+                updates = {}
+                if not (row["product"] or "").strip() and item["product"]:
+                    updates["product"] = item["product"]
+                if args.node and not row["node_id"]:
+                    updates["node_id"] = args.node
+                if note != (row["note"] or ""):
+                    updates["note"] = note
+                if updates:
+                    sets = ", ".join(f"{k}=?" for k in updates)
+                    conn.execute(f"UPDATE agents SET {sets} WHERE id=?", (*updates.values(), item["id"]))
+                    log(conn, "agent.discovered", "user", agent_id=item["id"],
+                        payload={"updated_fields": sorted(updates), "version": item["version"],
+                                 "executable": item["executable"], "evidence": item["evidence"]})
+                    item["registration"] = "updated"
+                else:
+                    item["registration"] = "unchanged"
+            else:
+                conn.execute(
+                    "INSERT INTO agents(id, name, product, plan, managed_by, formats, role, capabilities, note, node_id, wake_command, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (item["id"], item["name"], item["product"], "free", "user", item["formats"],
+                     item["role"], "unknown", note, args.node, None, now()),
+                )
+                log(conn, "agent.registered", "user", agent_id=item["id"],
+                    payload={"name": item["name"], "product": item["product"], "plan": "free",
+                             "formats": item["formats"], "role": item["role"], "capabilities": "unknown",
+                             "capabilities_source": "local_discovery_default", "node_id": args.node,
+                             "wake_configured": False, "version": item["version"],
+                             "executable": item["executable"], "evidence": item["evidence"]})
+                item["registration"] = "new"
+        conn.commit()
+        conn.close()
+
+    if args.json:
+        summary = {
+            "discovered": len(results),
+            "runtime": sum(1 for r in results if r["runtime"]),
+            "config_only": sum(1 for r in results if not r["runtime"]),
+        }
+        for key in ("new", "updated", "unchanged", "skipped_config_only"):
+            if any(r.get("registration") == key for r in results):
+                summary[key] = sum(1 for r in results if r.get("registration") == key)
+        print(json.dumps({"platform": snapshot.get("platform", ""), "node": args.node,
+                          "agents": results, "summary": summary}, ensure_ascii=False, indent=2))
+        return
+
+    rows = []
+    labels = {"dry_run": "待登记", "new": "新增", "updated": "已更新", "unchanged": "已存在",
+              "skipped_config_only": "仅配置(跳过)"}
+    for item in results:
+        sources = ",".join(sorted({e.split(":", 1)[0] for e in item["evidence"]}))
+        rows.append([item["id"], item["name"], item["version"] or "—", item["category"],
+                     sources, labels.get(item["registration"], item["registration"])])
+    print_table(rows, ["id", "name", "version", "category", "sources", "status"])
+    runtime_count = sum(1 for r in results if r["runtime"])
+    print(f"共发现 {len(results)} 个本机 Agent 应用（可运行 {runtime_count}，仅配置 {len(results)-runtime_count}）。")
+    if args.register:
+        counts = {}
+        for item in results:
+            counts[item["registration"]] = counts.get(item["registration"], 0) + 1
+        print("登记结果：" + "，".join(f"{labels.get(k, k)} {v}" for k, v in counts.items() if k != "dry_run") + "。")
+        print("提示：新登记 Agent 能力保持 unknown、wake_command 为空；经真实 Adapter 验证后再声明。")
+    else:
+        print("未写入数据库；加 --register --node sora 登记。")
 
 
 # --------------------------------------------------------------------------- #
@@ -2584,6 +3075,12 @@ def build_parser() -> argparse.ArgumentParser:
     x = pa.add_parser("wake-config", help="由用户配置/清除 Agent 的唤醒命令（wake 请求不能内联传入命令）")
     x.add_argument("--id", required=True); x.add_argument("--command", default=None); x.add_argument("--clear", action="store_true")
     x.set_defaults(func=cmd_agent_wake_config)
+    x = pa.add_parser("discover", help="只读盘点本机 Agent 应用，并可幂等登记到 ACC（注册表/进程/PATH/配置目录）")
+    x.add_argument("--register", action="store_true", help="写入当前 ACC 数据库；已存在 Agent 仅补全空字段与发现备注，不覆盖能力/角色/wake")
+    x.add_argument("--node", default=None, help="新登记 Agent 绑定的执行节点（需已存在）")
+    x.add_argument("--json", action="store_true", help="输出 JSON")
+    x.add_argument("--snapshot", default=None, help="从探测快照 JSON 读取（离线测试/复核；不访问本机）")
+    x.set_defaults(func=cmd_agent_discover)
 
     # node
     pn = sub.add_parser("node", help="执行节点（Sora / 云主机，主动出站连接的宿主）").add_subparsers(dest="sub", required=True)
