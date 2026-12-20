@@ -6,7 +6,7 @@
 
 Agent Command Center（ACC）协调多个独立 Agent、模型与执行会话，重点处理单个 Agent 难以独立解决的跨执行者问题，例如执行恢复、模型资源切换、会话接续和上下文交接。
 
-ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目当前处于产品定义与架构设计阶段，尚未确定最终技术栈。
+ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，零 LLM 调用）。
 
 ACC 具有**双重身份**（DEC-010）：
 
@@ -15,6 +15,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
+- [原型 ACC v0：协调「豆包」与两个「WorkBuddy」](prototype/README.md)（`bash prototype/demo.sh` 可直接跑）
 - [调研：ACC 的双面——协调系统与 Agent](docs/RESEARCH_DUAL_ASPECTS.md)
 - [代码复用与移植清单](docs/CODE_REUSE_PLAN.md)
 - [讨论归档：ACC 的职责边界与核心价值](docs/DISCUSSION_LOG.md)

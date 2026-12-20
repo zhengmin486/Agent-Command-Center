@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# ACC v0 演示：协调「豆包」与两个「WorkBuddy」实例。
+# 场景：WorkBuddy-1 接了工作项，做到一半免费额度耗尽 → ACC 生成交接包 → WorkBuddy-2 接手完成 → 豆包验收。
+# 说明：豆包侧的命令是真实执行的；WorkBuddy-1/2 在演示中以「用户代为登记显式信号」的方式模拟（本机未安装 WorkBuddy）。
+set -u
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export ACC_DB="$DIR/.demo/acc.db"
+rm -rf "$DIR/.demo"
+mkdir -p "$DIR/.demo"
+ACC="python3 $DIR/acc.py"
+
+hr() { printf '\n========== %s ==========\n' "$1"; }
+
+hr "0. 初始化"
+$ACC init
+
+hr "1. 登记三个 Agent：豆包（验收人，Skill 接入）+ WorkBuddy-1 + WorkBuddy-2（执行者，External / 人工桥接）"
+$ACC agent add --id doubao --name "豆包" --product "豆包 / Doubao" --plan free --managed-by host --formats skill --role reviewer --capabilities observe,verify --note "Skill 接入：通过 acc CLI 读写状态"
+$ACC agent add --id workbuddy-1 --name "WorkBuddy-1（工作伙伴 A）" --product "豆包工作 WorkBuddy" --plan free --managed-by user --formats manual,skill --role executor --capabilities observe --note "免费套餐，额度按日重置"
+$ACC agent add --id workbuddy-2 --name "WorkBuddy-2（工作伙伴 B）" --product "豆包工作 WorkBuddy" --plan free --managed-by user --formats manual,skill --role executor --capabilities observe --note "免费套餐，WorkBuddy-1 额度耗尽时的接手者"
+$ACC agent list
+
+hr "2. 创建一个小工作项：起草 ACC V0.1 工具 schema 草案"
+$ACC work create \
+  --title "起草 ACC V0.1 工具 schema 草案" \
+  --goal "按 ARCHITECTURE §3.4 列出 V0.1 候选工具，每个工具给出 name、description、input/output schema 与风险级别" \
+  --acceptance "8 个工具齐全；每个都有 name/description/input_schema/output_schema/risk；输出到 prototype/examples/tool-schema-draft.json" \
+  --reviewer doubao
+
+hr "3. WorkBuddy-1 接活（External 会话，用户自开）"
+$ACC session register --agent workbuddy-1 --title "WorkBuddy-1 桌面会话" --ref "workbuddy-desktop:#1" --managed-by user
+$ACC attempt start --work W-1 --session S-1 --note "WorkBuddy-1 开始处理"
+$ACC attempt progress --attempt A-1 --fence 1 --note "已完成 6/8 个工具草案，写到一半；正在补 acc_quota 的字段。"
+$ACC attempt artifact --attempt A-1 --fence 1 --kind file --locator "prototype/examples/tool-schema-v0.5.json" --desc "草稿 v0.5：前 6 个工具，未校验"
+
+hr "4. WorkBuddy-1 免费额度耗尽（用户把 WorkBuddy-1 的提示贴回来 → 登记为显式信号）"
+$ACC attempt fail --attempt A-1 --fence 1 --reason quota_exhausted --detail "用户粘贴 WorkBuddy-1 提示：今日免费额度已用完，明日自动重置"
+
+hr "5. ACC 路由建议"
+$ACC route --work W-1
+
+hr "6. 生成交接包（给 WorkBuddy-2）"
+$ACC handoff prepare --work W-1 --from-attempt A-1 --to-agent workbuddy-2 \
+  --next "在草稿 v0.5 上补齐缺失的 2 个工具（acc_handoff_ack、acc_quota）" \
+  --next "按 acceptance 逐项自检 8 个工具的 5 个字段，输出最终文件 prototype/examples/tool-schema-draft.json" \
+  --unknown "上一执行者自检过哪些字段（未说明）" \
+  --do-not-redo "不要重写已完成的 6 个工具（除非发现字段缺失）" \
+  --do-not-redo "不要重新调研 ARCHITECTURE §3.4（工具清单已给出）"
+$ACC handoff show --id H-1 --format md
+
+hr "7. WorkBuddy-2 接手（新会话 + 新 Attempt，fence=2）"
+$ACC session register --agent workbuddy-2 --title "WorkBuddy-2 桌面会话" --ref "workbuddy-desktop:#2" --managed-by user
+$ACC attempt start --work W-1 --session S-2 --note "WorkBuddy-2 接手"
+$ACC handoff deliver --id H-1 --to-attempt A-2
+$ACC inbox --agent workbuddy-2
+$ACC handoff ack --id H-1 --attempt A-2 --fence 2 --note "我理解：在 v0.5 草稿上补齐剩余 2 个工具并逐项自检 5 个字段，不重写已有 6 个。"
+
+hr "8. WorkBuddy-2 推进并交付"
+$ACC attempt progress --attempt A-2 --fence 2 --note "已补齐 acc_handoff_ack 与 acc_quota，并逐项自检 8 个工具的 5 个字段。"
+$ACC attempt artifact --attempt A-2 --fence 2 --kind file --locator "prototype/examples/tool-schema-draft.json" --desc "最终草案 v1：8 个工具齐全"
+$ACC attempt complete --attempt A-2 --fence 2 --summary "已按验收标准补齐 8 个工具并输出 prototype/examples/tool-schema-draft.json"
+
+hr "9. 栅栏演示：旧执行者的迟到写入被拒绝"
+echo "-- 9a. WorkBuddy-1 拿着旧 Attempt A-1 / fence=1 写入："
+$ACC attempt progress --attempt A-1 --fence 1 --note "迟到的进度（应被拒绝）" 2>&1 || true
+echo "-- 9b. 即使误用当前 Attempt A-2，但持旧 fence=1："
+$ACC attempt progress --attempt A-2 --fence 1 --note "迟到的进度（应被拒绝）" 2>&1 || true
+echo "（以上两条是预期的拒绝信息：旧执行者不能覆盖新接手者的状态）"
+
+hr "10. 豆包验收（真实由本助手执行的 ACC 命令）"
+$ACC handoff verify --id H-1 --agent doubao --note "已核对 prototype/examples/tool-schema-draft.json：8 个工具齐全，字段完整，通过验收。"
+
+hr "11. 最终状态"
+$ACC status --work W-1
+
+hr "12. 事件日志（唯一真相源）"
+$ACC events --work W-1

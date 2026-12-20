@@ -1,0 +1,63 @@
+{
+  "version": "1.0-draft",
+  "status": "complete",
+  "note": "演示产物：WorkBuddy-2 接手后补齐的 8 个工具草案（对应 ARCHITECTURE §3.4）",
+  "tools": [
+    {
+      "name": "acc_status",
+      "description": "查询总览或单个工作项的状态（工作项、尝试、交接、产物）",
+      "input_schema": {"type": "object", "properties": {"work": {"type": "string"}}},
+      "output_schema": {"type": "object"},
+      "risk": "read"
+    },
+    {
+      "name": "acc_list_sessions",
+      "description": "列出已登记的会话及其 Agent、managed_by、状态",
+      "input_schema": {"type": "object"},
+      "output_schema": {"type": "array"},
+      "risk": "read"
+    },
+    {
+      "name": "acc_register_workitem",
+      "description": "登记一个工作项（不做任务拆解）",
+      "input_schema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}, "goal": {"type": "string"}, "acceptance": {"type": "string"}}},
+      "output_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+      "risk": "write"
+    },
+    {
+      "name": "acc_handoff_prepare",
+      "description": "根据失效的 Attempt 生成交接包（结构化 JSON + 可粘贴 Markdown）",
+      "input_schema": {"type": "object", "required": ["work", "from_attempt", "to_agent"]},
+      "output_schema": {"type": "object", "properties": {"handoff_id": {"type": "string"}}},
+      "risk": "write"
+    },
+    {
+      "name": "acc_handoff_ack",
+      "description": "接手者确认收到交接包并复述“我理解要做什么”",
+      "input_schema": {"type": "object", "required": ["handoff_id", "attempt", "note"]},
+      "output_schema": {"type": "object"},
+      "risk": "write"
+    },
+    {
+      "name": "acc_resume",
+      "description": "为指定 Agent 启动新会话并投递交接包（Managed 会话才可由 ACC 拉起）",
+      "input_schema": {"type": "object", "required": ["handoff_id", "agent"]},
+      "output_schema": {"type": "object"},
+      "risk": "approval_required"
+    },
+    {
+      "name": "acc_record_intent",
+      "description": "登记有副作用的动作意图（执行前登记，执行后 settle；outcome 未知不重试）",
+      "input_schema": {"type": "object", "required": ["work", "action", "idem_key"]},
+      "output_schema": {"type": "object"},
+      "risk": "approval_required"
+    },
+    {
+      "name": "acc_quota",
+      "description": "查询/登记某 Agent 的免费额度状态与重置窗口（可得时）",
+      "input_schema": {"type": "object", "properties": {"agent": {"type": "string"}, "kind": {"type": "string"}, "detail": {"type": "string"}}},
+      "output_schema": {"type": "object"},
+      "risk": "read"
+    }
+  ]
+}

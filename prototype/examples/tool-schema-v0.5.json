@@ -1,0 +1,50 @@
+{
+  "version": "0.5-draft",
+  "status": "incomplete",
+  "note": "演示产物：WorkBuddy-1 留下的未完成草稿（6/8 个工具，未校验）",
+  "tools": [
+    {
+      "name": "acc_status",
+      "description": "查询总览或单个工作项的状态（工作项、尝试、交接、产物）",
+      "input_schema": {"type": "object", "properties": {"work": {"type": "string"}}},
+      "output_schema": {"type": "object"},
+      "risk": "read"
+    },
+    {
+      "name": "acc_list_sessions",
+      "description": "列出已登记的会话及其 Agent、managed_by、状态",
+      "input_schema": {"type": "object"},
+      "output_schema": {"type": "array"},
+      "risk": "read"
+    },
+    {
+      "name": "acc_register_workitem",
+      "description": "登记一个工作项（不做任务拆解）",
+      "input_schema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}, "goal": {"type": "string"}, "acceptance": {"type": "string"}}},
+      "output_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+      "risk": "write"
+    },
+    {
+      "name": "acc_handoff_prepare",
+      "description": "根据失效的 Attempt 生成交接包（结构化 JSON + 可粘贴 Markdown）",
+      "input_schema": {"type": "object", "required": ["work", "from_attempt", "to_agent"]},
+      "output_schema": {"type": "object", "properties": {"handoff_id": {"type": "string"}}},
+      "risk": "write"
+    },
+    {
+      "name": "acc_resume",
+      "description": "为指定 Agent 启动新会话并投递交接包（Managed 会话才可由 ACC 拉起）",
+      "input_schema": {"type": "object", "required": ["handoff_id", "agent"]},
+      "output_schema": {"type": "object"},
+      "risk": "approval_required"
+    },
+    {
+      "name": "acc_record_intent",
+      "description": "登记有副作用的动作意图（执行前登记，执行后 settle；未知不重试）",
+      "input_schema": {"type": "object", "required": ["work", "action", "idem_key"]},
+      "output_schema": {"type": "object"},
+      "risk": "approval_required"
+    }
+  ],
+  "missing": ["acc_handoff_ack", "acc_quota"]
+}
