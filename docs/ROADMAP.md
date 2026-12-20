@@ -24,7 +24,9 @@
 
 目标：在**所有 Agent 都是免费套餐**的前提下，一到两个真实场景里证明“交接包让接手者少干活、且 ACC 全流程净开销更低”。不做任务拆解，不追求全自动控制所有外部 Agent。
 
-> v0.2 原型已覆盖（2026-12-21，`prototype/`，13 个端到端测试）：Node 登记/心跳/绑定（本地记录）、Approval 动作指纹审批（风险/角色/过期/一次性消费）、Wake 计划与用户配置命令的本地唤醒、resume/status 集成待审批；真实网络传输/中继/手机配对/ACP 适配仍待 v0.3。
+> v0.3 原型已覆盖（2026-12-21，`prototype/`，新增 1 个 MCP 回归测试）：官方 MCP Python SDK 的 stdio MCP 壳（10 个窄工具）、Supergateway（MIT）在本机回环暴露 Streamable HTTP + API Key + 工具白名单、官方 MCP Client 的宿主替身 `acc_host.py`；`tools/status` 与审批/唤醒链路已本地验证。尚未覆盖：真实跨网络（Tailscale/Headscale/frp/cloudflared）、真实手机宿主装载、Sora Node 主动出站连接/relay、设备配对与 TLS/mTLS/E2E、ACP 适配。
+
+> v0.2 原型已覆盖（2026-12-21，`prototype/`，13 个端到端测试）：Node 登记/心跳/绑定（本地记录）、Approval 动作指纹审批（风险/角色/过期/一次性消费）、Wake 计划与用户配置命令的本地唤醒、resume/status 集成待审批。
 
 > v0.1 原型已覆盖的确定性部分（`prototype/`，Python 标准库 + SQLite）：工作项/Agent/Session/Attempt 登记（能力默认 unknown）、fence、Handoff 包（含 entry_commit/next_action/verify_cmd）、`work accept/reject`、`artifact verify`、结构化小步进度、配额感知 route、`acc resume` 与 `.acc/resume.md`、被动 `acc snapshot`、Intent 幂等账本，10 个端到端测试。尚未覆盖：真实宿主 Adapter、MCP 壳、自动失效信号、工作台 UI、完整事件溯源。
 
@@ -47,7 +49,7 @@
 **Agent 面（Embedded，零额外 Token；单内核、双入口）**
 - [ ] 工具 schema 单一来源：一份 JSON schema 生成 `acc` CLI 子命令与 MCP tools（候选见 ARCHITECTURE §3.4）。
 - [x] Agent Skill（SKILL.md + 脚本，默认入口）：教宿主 Agent（豆包 CLI / TRAE / Codex 等）何时想到 ACC、调用哪条 `acc` 命令、如何查询状态、生成交接包、发起续接、在检查点推送状态（v0.1 原型已提供 SKILL 文本；真实宿主装载验证待做）。
-- [ ] MCP Server v0（结构化入口）：暴露同一组工具，可接入豆包工作「自定义连接器」。
+- [x] MCP Server v0（结构化入口）：`prototype/acc_mcp.py` 用官方 MCP Python SDK（stdio）暴露 10 个窄工具，内部调用同一 `acc.py` 内核；已有 stdio 回归测试。
 - [ ] 推送型通道 v0：宿主 Agent 主动写入 checkpoint（v0.1 已有 `attempt progress --done/--next/--blocked` 的结构化原型；自动/宿主集成待做）。
 - [ ] 记忆 v0：目标、约束、决策、交接摘要；区分事实 / 自述 / 推断 / 未知。
 - [ ] 明确不做：自建 LLM 循环 / 接付费 API 模型（DEC-017）。
@@ -71,7 +73,7 @@
 - [ ] Agent 面对等协议：A2A Server（Agent Card）评估与实现（预留）。
 - [x] v0.2 远程薄片（本地）：`node` 登记/心跳/绑定；`approval` 请求/决定（动作指纹、角色/风险/过期约束、一次性消费）；`wake` 计划与用户配置命令的本地执行；`resume`/`status` 展示待审批。
 - [ ] Sora Node 主动出站连接与 ACC Core / 自建 relay（无入站端口；TLS/mTLS 与设备配对）。
-- [ ] 手机宿主远程入口：remote MCP/HTTPS 暴露少量工具（`resume/status/approval/wake`）；优先验证“切 Sora 宿主”路径，不能切时走 ACC 远程入口兜底。
+- [x] v0.3 手机宿主远程入口原型：Supergateway（MIT）把 MCP stdio 转成 Streamable HTTP + API Key + 工具白名单，`acc_host.py`（官方 MCP Client）作为手机宿主/云主机 Agent 替身；已在本机 `127.0.0.1:8765` 验证 `tools/status`，待真实私有网络与真实宿主装载验证。
 - [ ] 云主机 Agent 作为值守控制方：定时巡检、日志汇总；受同一套审批/fence/actor 审计约束，不能自批高风险审批或自验。
 - [ ] 真实审批/适配桥接：优先接 ACP `session/request_permission`（Codex CLI 等）与 OpenCode permission reply；再评估 MCP elicitation/审批扩展。
 

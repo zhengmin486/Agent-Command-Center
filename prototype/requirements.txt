@@ -1,0 +1,7 @@
+# ACC v0.3 的可选外壳依赖（核心 acc.py 仍然只用 Python 标准库）
+# 官方 MCP Python SDK（MIT）——提供 MCPServer / Client，不手写 JSON-RPC 与会话
+mcp>=2.4,<3
+# 远程网关 Supergateway（MIT）通过 npx 使用，不需要 pip 安装：
+#   npx -y supergateway --stdio <run_acc_mcp> --outputTransport streamableHttp --apiKey ...
+# ACP 适配（后续接入 Codex/ACP CLI 时使用；v0.3 暂不强制）：
+# agent-client-protocol>=1.1

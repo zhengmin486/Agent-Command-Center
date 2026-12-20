@@ -79,3 +79,14 @@
 | 许可合规 | — | MIT/Apache-2.0/BSD-3 可学习复用；TaroBird/Termopus 为 AGPL，只看思路 |
 
 **未在 v0.2 实现（v0.3 候选）**：Sora Node 真实出站连接与 relay、设备配对与 TLS/mTLS、端到端加密、remote MCP/HTTPS 入口、手机宿主（豆包移动版）实际装载验证、ACP `session/request_permission` 适配、云主机 Agent 值班 Host。
+
+### 6.4 落到 v0.3 的取舍（已实现的部分）
+
+| 借鉴点 | 来源（许可证） | v0.3 落法 |
+|---|---|---|
+| 不手写 MCP 协议 | 官方 MCP Python SDK（MIT） | `acc_mcp.py` 用 `MCPServer` 暴露 10 个窄工具、只跑 stdio；`acc_host.py` 与测试用官方 `Client` |
+| stdio ↔ Streamable HTTP + 鉴权/白名单 | Supergateway（MIT） | `npx -y supergateway --stdio ... --outputTransport streamableHttp --apiKey ... --tools ...`；不自己写 JSON-RPC/SSE/会话/Bearer 校验 |
+| 远程入口最小暴露面 | 官方 SDK + Supergateway | 只暴露 `status/resume/agent_list/approval_*/wake/wake_list/node_heartbeat/work_create` 10 个工具；不暴露完整 CLI、`events`、`wake-config` 或 shell |
+| 传输与部署拓扑 | DEC-021 | 先跑通本机 `127.0.0.1:8765` 回环；Tailscale/Headscale、frp/cloudflared、Node 出站连接、设备配对与 E2E 仍后置 |
+
+**未在 v0.3 实现**：真实跨网络验证、Sora Node 主动出站与 relay、设备配对/按角色 token/TLS/mTLS/E2E、手机宿主实际装载（豆包移动版或其他 App 切控制设备）、ACP 审批桥接、云主机 Agent 值班 Host。

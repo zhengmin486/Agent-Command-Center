@@ -1,25 +1,33 @@
-# ACC v0.2 原型——协调「豆包」与两个「WorkBuddy」+ Node / 审批 / 唤醒薄片
+# ACC v0.3 原型——MCP 壳与远程宿主入口
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 在此基础上增加 **Node / Approval / Wake** 三个薄对象，先把“远程宿主 → ACC → 本机 Agent”这条链路上的状态与安全约束固定下来；**v0.2 还没有网络传输、手机配对或远程中继**，唤醒执行的是用户预先配置的本地命令。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC。
+
+> v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；尚未安装 Tailscale/Headscale/frp，也未用真实手机宿主或第二台机器验证。不要把本机回环测试说成已经能从手机控制 Sora。
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
 | `acc.py` | 内核 + CLI（单文件，Python 3 标准库，无第三方依赖；自动迁移 v0 / v0.1 旧库） |
+| `acc_mcp.py` | v0.3 MCP 壳（stdio，官方 MCP Python SDK）；把 10 个窄工具转成 `acc.py` 子命令 |
+| `acc_host.py` | v0.3 远程宿主客户端（官方 MCP Client，Streamable HTTP + Bearer token） |
+| `requirements.txt` | v0.3 可选外壳依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | 端到端回归测试（标准库 unittest，13 个用例） |
+| `test_acc.py` | v0.2 端到端回归测试（标准库 unittest，13 个用例） |
+| `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
-| `.demo/` | 演示数据库与生成的 `.acc/resume.md`（已 gitignore） |
+| `.demo/`、`.demo-v03/` | 演示/试运行数据库与生成文件（已 gitignore） |
 
 ## 快速开始
 
 ```bash
-python3 prototype/test_acc.py                # 跑回归测试
+python3 prototype/test_acc.py                # 跑 v0.2 回归测试（零第三方依赖）
+python3 -m pip install -r prototype/requirements.txt  # 仅 v0.3 MCP 壳需要
+python3 prototype/test_acc_mcp.py            # 跑 v0.3 MCP stdio 测试
 bash prototype/demo.sh                       # 跑完整演示（含 v0.2 片段）
 export ACC_DB=prototype/.demo/acc.db         # 之后可以直接接着查
 python3 prototype/acc.py status --work W-1
@@ -28,6 +36,63 @@ python3 prototype/acc.py status --work W-2   # v0.2 远程值守/审批/唤醒�
 python3 prototype/acc.py approval list --work W-2
 python3 prototype/acc.py wake --list --work W-2
 ```
+
+## v0.3 新增：MCP 壳与远程宿主入口
+
+目标：让“有手机端的宿主 Agent / 云主机 Agent（控制方）”通过 MCP 调用 ACC 的少量协调工具，而不把完整 CLI 或任意 shell 暴露出去。
+
+### 复用而非自写
+
+| 组件 | 许可证 | 在 v0.3 中的角色 |
+|---|---|---|
+| 官方 MCP Python SDK（`mcp`） | MIT | `acc_mcp.py` 用 `MCPServer` 暴露工具；`acc_host.py` / 测试用 `Client` 走协议 |
+| Supergateway（`npx -y supergateway`） | MIT | 把 `acc_mcp.py` 的 stdio 包装成 Streamable HTTP，自带 `--apiKey` 与 `--tools` 白名单 |
+| ACC `acc.py` | 本项目 | 仍是唯一内核；MCP 工具只通过子进程调用它，不复制状态机 |
+
+没有手写 MCP JSON-RPC、SSE/Streamable HTTP 会话、Bearer 校验或工具白名单；协议实现全部来自上述上游。
+
+### 暴露的 10 个窄工具
+
+只读/入口：`acc_status`、`acc_resume`、`acc_agent_list`、`acc_approval_list`、`acc_wake_list`。
+写入/受控动作：`acc_work_create`、`acc_approval_request`、`acc_approval_decide`、`acc_node_heartbeat`、`acc_wake`。
+
+不暴露：完整 CLI、`events` 全量日志、任意 shell、`agent wake-config`（唤醒命令只能由用户在本机配置）。审批与唤醒仍受 v0.2 内核的角色、风险、动作指纹、过期和一次性消费约束。
+
+### 本机回环试运行
+
+```powershell
+# 1) 安装官方 MCP SDK
+python -m pip install -r prototype/requirements.txt
+
+# 2) 启动网关（token 自定；只监听 127.0.0.1）
+$env:ACC_MCP_TOKEN = "换成你的随机 token"
+npx -y supergateway --stdio "python prototype/acc_mcp.py" `
+  --outputTransport streamableHttp --host 127.0.0.1 --port 8765 `
+  --apiKey $env:ACC_MCP_TOKEN `
+  --tools acc_status --tools acc_resume --tools acc_agent_list `
+  --tools acc_approval_list --tools acc_wake_list --tools acc_work_create `
+  --tools acc_approval_request --tools acc_approval_decide `
+  --tools acc_node_heartbeat --tools acc_wake
+
+# 3) 用宿主替身客户端调用
+python prototype/acc_host.py --url http://127.0.0.1:8765/mcp --token $env:ACC_MCP_TOKEN tools
+python prototype/acc_host.py --token $env:ACC_MCP_TOKEN status
+python prototype/acc_host.py --token $env:ACC_MCP_TOKEN approvals --status pending
+```
+
+Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆坏引号：写一个无空格的 `.cmd` 包装脚本（内容为 `@echo off` + `python "完整路径\acc_mcp.py" %*`），把该 `.cmd` 路径传给 `--stdio`。
+
+### 安全边界（v0.3 仍然很薄）
+
+- 默认只监听 `127.0.0.1`；**不要把 `--host 0.0.0.0` 暴露到公网**。个人远程先走 Tailscale/Headscale 等私有网络，再评估 frp/cloudflared；设备配对、TLS/mTLS、E2E 尚未实现。
+- `--apiKey` 是单一共享 Bearer token，不是按设备/角色区分的身份；token 泄漏等于拿到这 10 个工具。需要更强身份时先在网关前加私有网络/反向代理鉴权。
+- `acc_approval_decide` 可以 `by=user` 远程批准，但**高风险审批仍只能由本人明确确认**；宿主 Agent 不得替用户“默认点同意”。
+- `acc_wake --execute` 仍然只执行用户在本机预先配置的 `wake_command`，且需要已批准未消费的审批、在线 Node、`wake` 能力和可用配额。
+- v0.3 没有做：Sora Node 主动出站连接/自建 relay、手机 App 配对、ACP `session/request_permission` 桥接、真实手机宿主（豆包移动版）装载验证、云主机 Agent 值守。
+
+### 本机回环试运行记录
+
+2026-12-21 用本机 `127.0.0.1:8765` + Supergateway + `acc_host.py` 走通了“节点心跳 → 创建工作项 → 发起审批 → 用户批准 → 远程读取状态/接手包”的闭环，并以 WorkBuddy 每日签到作为真实桌面任务；WorkBuddy 两个窗口当日均已签到/已领取，因此没有重复领取。详见 [`trials/workbuddy-checkin-2026-12-21/README.md`](../trials/workbuddy-checkin-2026-12-21/README.md)。
 
 ## v0.2 新增：Node / Approval / Wake
 
@@ -88,7 +153,7 @@ python3 prototype/acc.py wake --list --work W-2
 - 不做完整事件溯源重放、不做全量 transcript 搬运。
 - 不要求每个小步都调用 ACC；只保留与正常工程习惯重叠的里程碑记录。
 - 不引入 Temporal/Restate 等运行时、不引入重型多角色框架；只借语义（见 `docs/RESEARCH_OPEN_SOURCE.md`）。
-- v0.2 不做远程传输、设备配对、中继、E2E、MCP 壳；这些是 v0.3 的候选。
+- v0.2 不做远程传输、设备配对、中继、E2E、MCP 壳；v0.3 只用 MCP SDK + Supergateway 补了 MCP 壳与本机回环远程入口，真实跨网络传输/设备配对/中继仍后置。
 
 ## 演示场景（demo.sh）
 
@@ -106,9 +171,9 @@ python3 prototype/acc.py wake --list --work W-2
 
 ## 哪些是真实的，哪些是模拟的
 
-- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行。
-- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；Node 心跳是手工命令，不是真实出站连接；演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机 Linux 执行。
-- 因此 v0.2 证明的是：**状态机与安全约束可以按预期工作**；还不证明“已经能从手机远程控制 Sora”。
+- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用。
+- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；Node 心跳是手工命令，不是真实出站连接；演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App。
+- 因此 v0.2/v0.3 证明的是：**状态机、安全约束与 MCP 传输封装可以按预期工作**；还不证明“已经能从手机跨网络远程控制 Sora”。
 
 ## 对应哪些决策
 
@@ -119,10 +184,11 @@ python3 prototype/acc.py wake --list --work W-2
 | DEC-011 Managed / External | `sessions.managed_by`；External 会话的 route 明确不可同会话换模型 |
 | DEC-014 Attempt / Handoff / Artifact / Effect | `fence` 防迟到写入；Handoff 四态；Artifact 区分 registered/verified；Intent 幂等键，`unknown` 不重试 |
 | DEC-016 免费套餐基线 | 三 Agent 均 `plan=free`；`quota_exhausted` 为一等公民；route 含配额过滤与 `wait_for_reset`；零 API Key |
-| DEC-017 单内核双入口 | `acc.py` 即内核 CLI；`SKILL.md` 是 Skill 入口；MCP 壳留待下一步 |
+| DEC-017 单内核双入口 | `acc.py` 即内核 CLI；`SKILL.md` 是 Skill 入口；v0.3 的 `acc_mcp.py` 是 MCP 入口，内部仍调用同一内核 |
 | DEC-018 协调净收益约束 | `resume` 精简入口、被动 `snapshot`、里程碑级 `--done/--next/--blocked`、不搬运 transcript、不引入重型引擎 |
 | DEC-019 知情的接手方 + 盲额度的失效方 | 接手方主动 `resume` 拉取；失效方不负责临终交接；交接包由协调方从登记产物/快照拼装 |
 | DEC-020 v0.2 Node / Approval / Wake | `nodes`、`approvals`、`wakes` 表与命令；动作指纹、角色/风险/过期约束、一次性审批、受控唤醒 |
+| DEC-021 v0.3 远程传输与部署拓扑 | 已落地部分：官方 MCP SDK + Supergateway 的 remote MCP 入口（本机回环验证）、`acc_host.py` 宿主替身；出站 Node/relay、设备配对与 E2E 仍待后续 |
 
 ## 设计细节：为什么用 `--fence` 而不是“最后写入获胜”
 
@@ -130,10 +196,10 @@ python3 prototype/acc.py wake --list --work W-2
 
 ## 局限与下一步
 
-- **没有远程传输**：`node` 只是本地记录；v0.3 才接入 Sora Node 出站连接 / 中继 / 手机宿主入口（remote MCP/HTTPS）。
-- **没有设备配对与 E2E**：当前依赖本机 SQLite 的访问权限；远程入口必须补 pairing token / 设备证书 / TLS，之后再考虑 E2E 与 HARP 式签名。
+- **远程传输只验证到本机回环**：MCP over Streamable HTTP + Bearer token 在本机 `127.0.0.1:8765` 跑通；还没有 Sora Node 主动出站连接、自建 relay、Tailscale/Headscale 或 frp/cloudflared 的真实跨网络验证。
+- **没有设备配对与 E2E**：当前是单一共享网关 token；没有按设备/角色的身份、设备证书、TLS/mTLS、E2E 与 HARP 式签名。
 - **没有真实 Agent Adapter**：`wake_command` 是通用无头命令，尚未对接 Codex CLI / ACP / 豆包 CLI；`wake` 能力需要真实验证后才声明。
-- **还没有 MCP 壳**：下一步用同一组命令包一个 stdio MCP Server，并评估远程 MCP 暴露（只暴露 `resume/status/approval/wake` 等少量工具）。
+- **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。
 - **还没有自动失效信号**：免费套餐下 WorkBuddy 是 External，失效信号靠用户粘贴或宿主 Agent 按 `SKILL.md` 主动调用。
 - **事件日志仍非完整事件溯源**：是“带事件日志的本地状态管理”，尚无全量重放重建投影。
 - 数据库暂为单文件 SQLite，未做并发/迁移版本表。

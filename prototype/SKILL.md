@@ -1,12 +1,21 @@
 ---
 name: agent-command-center
-description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接，并在需要时通过 ACC 登记执行节点、发起一次性审批、唤醒宿主机上的 Agent。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”“远程唤醒 Sora 上的 Agent / 帮我批准这次操作”时使用本技能，通过本地 `acc` CLI 读写状态。不要凭空编造状态。
+description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接，并在需要时通过 ACC 登记执行节点、发起一次性审批、唤醒宿主机上的 Agent。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”“远程唤醒 Sora 上的 Agent / 帮我批准这次操作”时使用本技能；本机用 `acc` CLI，远程宿主可改用 ACC 的 MCP 工具（acc_status / acc_resume / acc_approval_* / acc_wake 等）。不要凭空编造状态。
 ---
 
-# Agent Command Center（ACC v0.2）
+# Agent Command Center（ACC v0.3）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；不替你做规划、编码或审查。
-你（宿主 Agent）负责理解用户意图、调用下面的命令、把结果用人话讲清楚。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主。它不替你做规划、编码或审查。
+你（宿主 Agent）负责理解用户意图、调用下面的命令/工具、把结果用人话讲清楚。
+
+## 本机入口与远程 MCP 入口（v0.3）
+
+- **本机（完整能力）**：`python3 prototype/acc.py ...`（下文简写 `acc`）；适合会话/尝试/产物/验收等完整流程。
+- **远程宿主（窄工具，经 MCP）**：宿主已连接 ACC 的 remote MCP 时，只能看到以下 10 个工具，语义与 CLI 相同：
+  - 只读：`acc_status`、`acc_resume`、`acc_agent_list`、`acc_approval_list`、`acc_wake_list`
+  - 受控写入：`acc_work_create`、`acc_approval_request`、`acc_approval_decide`、`acc_node_heartbeat`、`acc_wake`
+- 远程连接方式：本机 Supergateway 把 `acc_mcp.py`（stdio）转成 Streamable HTTP，宿主用官方 MCP Client + Bearer token 连接；`acc_host.py` 是宿主替身/排障客户端。
+- 远程入口的安全边界：只监听私有网络/回环，默认 `127.0.0.1`；token 是共享密钥；不得把完整 CLI、任意 shell、`agent wake-config` 或 `events` 全量日志暴露给远程宿主；远程审批同样受角色、风险、指纹、过期和一次性消费约束。CLI 独有的 `session/attempt/artifact/work accept` 等操作仍需回到本机或由本机协调层执行。
 
 ## 位置与数据库
 
@@ -103,7 +112,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 4. 只有已批准且未消费的审批才能执行：`acc wake --agent <A> --work <W> --approval <AP-id> --execute`；否则只运行 `acc wake --agent <A> --work <W>` 生成计划。
 5. 执行后看 `acc wake --list` / `acc status --work <W>`；失败或超时不会自动重试，需重新审批。
 
-> v0.2 的 Node / 心跳 / 唤醒执行都在**本机数据库与本地子进程**上验证，没有网络传输、没有手机 App 配对、没有远程中继；不要向用户宣称已经能远程控制 Sora，除非后续版本接入真实 Node 传输。
+> v0.2 的 Node / 心跳 / 唤醒执行在**本机数据库与本地子进程**上验证；v0.3 增加了经 Supergateway + 官方 MCP SDK 的 remote MCP 入口，但目前只在**本机回环**与 `acc_host.py` 替身上验证，没有 Tailscale/Headscale/frp 跨网络、没有真实手机 App 配对、没有远程中继，也没有 Sora Node 主动出站连接。不要向用户宣称已经能跨网络远程控制 Sora。
 
 ## 免费套餐下的约定（DEC-016）
 
