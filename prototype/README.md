@@ -1,8 +1,8 @@
-# ACC v0.4 原型——移动审批桥
+# ACC v0.5 原型——移动审批桥 + PC 本地桌面执行器
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，手机逐次审批 `desktop.*`（参数写入 `payload` 并绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。
 
 > v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；v0.4 的移动审批桥已在 **本机 HTTP + 浏览器/脚本客户端**上验证，并可用 `--host 0.0.0.0` 让同一局域网手机访问。尚未安装 Tailscale/Headscale/frp/cloudflared，也未验证跨公网、设备配对、TLS/mTLS/E2E；不要把局域网访问说成已经能从公网远程控制 Sora。
 
@@ -11,12 +11,14 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | 文件 | 作用 |
 |---|---|
 | `acc.py` | 内核 + CLI（单文件，Python 3 标准库，无第三方依赖；自动迁移 v0 / v0.1 旧库） |
+| `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
 | `acc_mcp.py` | v0.3 MCP 壳（stdio，官方 MCP Python SDK）；把 10 个窄工具转成 `acc.py` 子命令 |
 | `acc_host.py` | v0.3 远程宿主客户端（官方 MCP Client，Streamable HTTP + Bearer token） |
 | `requirements.txt` | v0.3 可选外壳依赖（核心 `acc.py` 仍零第三方依赖） |
+| `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2–v0.4 端到端回归测试（标准库 unittest，14 个用例；含移动审批链接签名/一次性/指纹/过期） |
+| `test_acc.py` | v0.2–v0.5 端到端回归测试（标准库 unittest，16 个用例；含移动审批与本地执行器；真实截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
@@ -37,6 +39,34 @@ python3 prototype/acc.py approval list --work W-2
 python3 prototype/acc.py approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766
 python3 prototype/acc.py bridge serve --host 0.0.0.0 --port 8766  # 手机打开链接审批
 ```
+
+## v0.5 新增：PC 本地桌面执行器（攻克“宿主设备授权”）
+
+目标：豆包移动端请求桌面操控时会出现「前往电脑版操作 / 手机上不支持当前操作」的宿主权限弹窗，ACC 不去模拟或绕过它；改为在 PC 上提供 ACC 自己的受控执行器：**PC 一次授权，之后每个动作手机逐次审批**。
+
+### 新增命令
+
+```bash
+acc executor enroll --node sora --confirm-pc           # PC 本机一次性授权（必须显式确认）
+acc executor status                                    # 授权状态 / 待执行审批 / 最近执行记录
+acc executor serve [--once] [--workdir prototype/.acc-executor]  # PC 本地执行器（轮询或只跑一轮）
+acc executor revoke                                    # 撤销 PC 授权
+acc approval request ... --payload '{"x":470,"y":279}' --risk high
+```
+
+### 白名单动作与安全约束
+
+- 白名单仅四个：`desktop.screenshot`（可带 `region`）、`desktop.click`（`x/y/button/double`）、`desktop.type_text`（`text`，剪贴板粘贴）、`desktop.press_key`（`keys`）。不执行任意 shell / 可执行文件。
+- `desktop.*` 审批必须带 `--payload`（JSON 对象）；规范化后的 payload 参与动作指纹（修改 payload 会导致指纹失配）。
+- 执行器只执行 `status=approved`、`consumed_at IS NULL`、`decided_by=user`、未过期、指纹与当前字段一致且动作在白名单内的审批；只消费一次，记录 `executor_runs`（`EX-n`）与事件 `executor.executed/failed`。
+- `executor enroll` 必须在 PC 本机显式 `--confirm-pc`；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页会展示动作参数，便于本人在批准前核对。
+- 依赖：`python -m pip install -r prototype/requirements-desktop.txt`（pywinauto / Pillow / pywin32；核心 `acc.py` 仍只依赖标准库）。运行 `executor serve` 的进程需要处于可访问交互式桌面的 Windows 用户会话。
+
+### 安全边界（v0.5 仍然很薄）
+
+- 这是 **ACC 自己的本地执行通道**，不是让豆包宿主把它的设备权限授予 ACC；若某动作必须用宿主自己的会话/工具，仍受宿主权限约束。
+- PC 一次性授权是本地 CLI 显式命令 + 本地 SQLite `settings` 记录；同一 Windows 用户下的进程可以改库，不是强隔离。更强边界需要独立 Windows 服务账号、设备配对证书和代码签名。
+- 仍未做：设备配对/二维码、TLS/mTLS、公网 relay、自动推送、真实手机宿主装载验证、窗口白名单/前台校验、多显示器与 DPI 适配测试。
 
 ## v0.4 新增：移动审批桥
 

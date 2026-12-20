@@ -160,5 +160,7 @@ vite.config.ts.timestamp-*
 prototype/.demo/
 prototype/.demo-v03/
 prototype/.demo-v04/
+prototype/.demo-v05/
+prototype/.acc-executor/
 __pycache__/
 *.pyc

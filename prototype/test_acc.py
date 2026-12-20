@@ -467,6 +467,89 @@ class TestMobileApprovalBridge(AccTestCase):
                 proc.stdout.close()
 
 
+class TestDesktopExecutor(AccTestCase):
+    def _ap(self, action, payload, risk="high", note="桌面执行器测试"):
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        out = self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
+                           "--requested-by", "workbuddy-2", "--action", action, "--scope", "sora:desktop",
+                           "--payload", payload_json, "--risk", risk,
+                           "--expires-at", "2099-01-01T00:00:00+08:00", "--note", note)
+        apid = out.split("已提交审批 ", 1)[1].split("：", 1)[0]
+        conn = sqlite3.connect(self.db)
+        fp = conn.execute("SELECT fingerprint FROM approvals WHERE id=?", (apid,)).fetchone()[0]
+        conn.close()
+        return apid, fp
+
+    def test_payload_fingerprint_enrollment_and_user_only_gate(self):
+        self.seed_agents()
+        self.make_work()
+        self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
+        self.run_acc("executor", "enroll", "--node", "sora", expect=1)  # 必须 --confirm-pc
+        self.run_acc("executor", "serve", "--once", expect=1)  # 未授权不能执行
+
+        ap1, fp1 = self._ap("desktop.click", {"x": 10, "y": 20}, risk="medium")
+        ap2, fp2 = self._ap("desktop.click", {"x": 10, "y": 21})
+        self.assertNotEqual(fp1, fp2, "payload 必须参与动作指纹；坐标变化应导致指纹不同")
+        show = self.run_acc("approval", "show", "--id", ap1)
+        self.assertIn('"x":10', show)
+        self.assertIn("payload", show)
+
+        self.run_acc("executor", "enroll", "--node", "sora", "--confirm-pc")
+        self.assertIn("已授权 Node sora", self.run_acc("executor", "status"))
+
+        # 即使 reviewer Agent 批准了 desktop.*，执行器也只接受 user 批准且不能消费审批
+        self.run_acc("approval", "decide", "--id", ap1, "--decision", "approve", "--by", "doubao",
+                     "--fingerprint", fp1)
+        out = self.run_acc("executor", "serve", "--once", "--workdir", str(Path(self.tmp.name) / "out"))
+        self.assertIn("只能由 user 本人批准", out)
+        show = self.run_acc("approval", "show", "--id", ap1)
+        self.assertIn("approved", show)
+        self.assertNotIn("consumed_at", show)
+
+        # 手动篡改 payload 后指纹失配，执行器拒绝执行
+        self.run_acc("approval", "decide", "--id", ap2, "--decision", "approve", "--by", "user",
+                     "--fingerprint", fp2)
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE approvals SET payload='{\"x\":999,\"y\":999}' WHERE id=?", (ap2,))
+        conn.commit()
+        conn.close()
+        out = self.run_acc("executor", "serve", "--once", "--workdir", str(Path(self.tmp.name) / "out"))
+        self.assertIn("指纹", out)
+        conn = sqlite3.connect(self.db)
+        self.assertIsNone(conn.execute("SELECT consumed_at FROM approvals WHERE id=?", (ap2,)).fetchone()[0])
+        conn.close()
+
+        self.run_acc("executor", "revoke")
+        self.run_acc("executor", "serve", "--once", expect=1)
+
+    @unittest.skipUnless(os.name == "nt", "桌面截图只在 Windows 本机测试")
+    def test_real_screenshot_approval_executes_once(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("未安装 Pillow")
+        self.seed_agents()
+        self.make_work()
+        self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
+        self.run_acc("executor", "enroll", "--node", "sora", "--confirm-pc")
+        apid, fp = self._ap("desktop.screenshot", {"region": [0, 0, 320, 200]})
+        self.run_acc("approval", "decide", "--id", apid, "--decision", "approve", "--by", "user",
+                     "--fingerprint", fp)
+        outdir = Path(self.tmp.name) / "out"
+        out = self.run_acc("executor", "serve", "--once", "--workdir", str(outdir))
+        self.assertIn("成功", out)
+        pngs = list(outdir.glob("*.png"))
+        self.assertEqual(len(pngs), 1)
+        self.assertGreater(pngs[0].stat().st_size, 100)
+        show = self.run_acc("approval", "show", "--id", apid)
+        self.assertIn("consumed_at", show)
+        self.assertIn("一次性批准已使用", show)
+        # 第二次 --once 不应再次执行（审批已消费）
+        out2 = self.run_acc("executor", "serve", "--once", "--workdir", str(outdir))
+        self.assertNotIn("成功", out2)
+        self.assertEqual(len(list(outdir.glob("*.png"))), 1)
+
+
 class TestMigration(AccTestCase):
     def test_old_v0_database_is_migrated(self):
         conn = sqlite3.connect(self.db)

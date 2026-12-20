@@ -15,7 +15,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.4：移动审批桥 + MCP 壳 + Node / 审批 / 唤醒薄片](prototype/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
+- [原型 ACC v0.5：PC 本地桌面执行器 + 移动审批桥 + MCP 壳 + Node / 审批 / 唤醒薄片](prototype/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
 - [首次真实试用（2026-12-20）：demo-project 多平台改造试用与总结](trials/demo-project-2026-12-20/README.md)（ACC v0 协调豆包 + 两个 WorkBuddy 的离线验收；含发现的问题与 v0 缺口）
 - [v0.3 试运行（2026-12-21）：远程 MCP 链路 + WorkBuddy 每日签到](trials/workbuddy-checkin-2026-12-21/README.md)（本机回环 Supergateway + `acc_host.py` 走通创建工作项/审批/验收；**WorkBuddy 实际未签到成功**，界面文案不代表到账）
 - [ACC v0 首次试用评估报告](docs/ACC_V0_TRIAL_ASSESSMENT_2026-12-20.md)（评估 ACC 是否真正发挥跨 Agent 协调与接续作用）
@@ -40,6 +40,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v0.2 远程薄片（DEC-020）**：新增 Node / Approval / Wake 三个本地可验证对象——节点登记与心跳、动作指纹审批（角色/风险/过期约束、一次性消费）、受控唤醒（默认只计划，执行需已批准审批 + `wake` 能力 + 用户配置命令 + 在线 Node）。
 - **v0.3 MCP 入口（DEC-021 已落地部分）**：`acc_mcp.py` 用官方 MCP Python SDK 暴露 10 个窄工具，`acc_host.py` 用官方 MCP Client 走 Streamable HTTP + Bearer token；Supergateway（MIT）负责 stdio ↔ Streamable HTTP、API Key 与工具白名单。目前只在本机回环验证；Tailscale/Headscale/frp、真实手机宿主、Sora Node 出站连接与设备配对仍后置。
 - **v0.4 移动审批桥（DEC-022）**：`acc bridge serve` 提供本机 H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>` 链接。GET 只展示，POST 才由本人批准/拒绝，复用 CLI 同一审批内核；链接只在本机 CLI 签发、不加入 MCP 工具。默认 127.0.0.1，局域网需显式 `--host 0.0.0.0`；设备配对、TLS、公网 relay 仍后置。
+- **v0.5 PC 本地桌面执行器（DEC-023）**：不模拟、不绕过豆包宿主设备权限弹窗；改为 PC 上一次性 `executor enroll --confirm-pc` 授权 ACC 本地执行器，之后每个 `desktop.*` 动作仍需手机 H5 逐次批准，参数 `payload` 绑定动作指纹，`executor serve` 只执行 `user` 批准、未消费的白名单动作（screenshot/click/type_text/press_key），复用 pywinauto/Pillow/pywin32，不执行任意 shell。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。

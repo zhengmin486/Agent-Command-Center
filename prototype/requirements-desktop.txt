@@ -1,0 +1,5 @@
+# ACC v0.5 本地桌面执行器（可选；核心 acc.py 仍只依赖 Python 标准库）
+# 复用开源组件，不自写 Windows 底层输入：
+pywinauto>=0.6.9,<1
+Pillow>=10
+pywin32>=306

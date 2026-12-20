@@ -118,3 +118,30 @@
 | 复用同一审批内核 | ACC v0.2 约束 | 移动审批和 CLI 共用 `decide_approval()`；批准仍一次性消费，执行仍需 `wake --execute` |
 
 **未在 v0.4 实现**：设备配对/二维码/设备 token、TLS/mTLS、E2E、公网 relay、自动推送（ntfy/Telegram/微信/飞书）、真实手机宿主装载验证；也不替代豆包宿主自己的设备授权弹窗。
+
+## 8. 增补（2026-12-21）：攻克桌面授权——复用 Windows 桌面自动化库
+
+### 8.1 问题与路线
+
+豆包移动端请求桌面操控时的「前往电脑版操作 / 手机上不支持当前操作」是宿主 App 的设备权限弹窗，ACC 不模拟、不绕过。v0.5 的路线是：**不要求宿主把桌面权限授予 ACC，而是由用户在 PC 上一次性授权 ACC 本地执行器**；之后每个动作仍由手机审批页逐次批准，由 PC 本地执行器直接操作键鼠。
+
+### 8.2 可复用候选
+
+| 项目 | 许可证 | 价值 | v0.5 是否采用 |
+|---|---|---|---|
+| [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP) | MIT | Windows MCP Server：Click / Type / Screenshot / Snapshot / App 等工具，带桌面控制协调与本地同意机制 | 作为架构与工具边界参考；它要求 Python 3.14+ 且自带本地同意弹窗/较重 MCP 壳，v0.5 不直接引入整套服务 |
+| [pywinauto](https://github.com/pywinauto/pywinauto) | BSD-3-Clause | Windows UI Automation / 鼠标键盘 / 按键串，成熟稳定 | **采用**：本地执行器的鼠标点击与按键输入 |
+| [Pillow](https://github.com/python-pillow/Pillow) | HPND | `ImageGrab` 桌面截图 | **采用**：`desktop.screenshot` |
+| [pywin32](https://github.com/mhammond/pywin32) | PSF | Windows API / 剪贴板 | **采用**：`desktop.type_text` 的 Unicode 剪贴板粘贴 |
+| [windows-gui-mcp](https://pypi.org/project/windows-gui-mcp/) | 未核实 | 基于 pywinauto 的语义 UI 自动化（find_element、可重放脚本） | 作为后续窗口/控件语义定位参考；v0.5 先做坐标级最小闭环 |
+
+### 8.3 落到 v0.5 的取舍（已实现）
+
+| 借鉴点 | 来源 | v0.5 落法 |
+|---|---|---|
+| 不重复写底层输入 | pywinauto / Pillow / pywin32 | `prototype/acc_executor.py` 仅做参数校验、白名单分发与结果记录 |
+| 动作参数必须绑定审批 | v0.4 动作指纹 + OpenLeash action_hash 思路 | `approval request --payload` 的规范化 JSON 参与 `approval_fingerprint`；篡改 payload 即失配 |
+| 执行器只做受控动作 | Windows-MCP 工具白名单/同意机制 | 仅 `desktop.screenshot/click/type_text/press_key`；不执行任意 shell；只接受 user 批准、未消费的审批 |
+| PC 一次授权、手机逐次批准 | v0.4 手机审批桥 | `executor enroll --confirm-pc` 一次性授权；每个动作仍需手机 H5 批准并由 `executor serve` 一次性消费 |
+
+**未在 v0.5 实现**：直接复用 Windows-MCP 的语义 Snapshot/控件定位、窗口白名单与前台校验、多显示器/DPI 适配、设备配对证书、TLS/mTLS、独立 Windows 服务账号。详见 `docs/DECISIONS.md` DEC-023 与 `trials/acc-local-executor-2026-12-21/README.md`。

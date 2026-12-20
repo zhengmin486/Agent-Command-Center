@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.4 —— 最小可用的 Agent 协调内核（Node / Approval / Wake + 移动审批桥）。
+"""ACC v0.5 —— 最小可用的 Agent 协调内核（Node / Approval / Wake + 移动审批桥 + PC 本地桌面执行器）。
 
 设计要点（对应 docs/DECISIONS.md）：
 - 确定性内核 + 零 LLM：不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017）。
@@ -25,6 +25,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -151,6 +152,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   agent_id TEXT NOT NULL,                  -- 请求/被授权执行的 Agent
   action TEXT NOT NULL,
   scope TEXT NOT NULL,
+  payload TEXT,                            -- v0.5 可选动作参数（JSON）；参与指纹，避免批准被套到另一组参数
   risk TEXT DEFAULT 'medium',              -- low / medium / high
   fingerprint TEXT NOT NULL,               -- 绑定到具体动作；决定时可校验
   status TEXT DEFAULT 'pending',           -- pending / approved / rejected / expired
@@ -194,6 +196,19 @@ CREATE TABLE IF NOT EXISTS approval_tokens (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT
+);
+CREATE TABLE IF NOT EXISTS executor_runs (
+  id TEXT PRIMARY KEY,
+  approval_id TEXT NOT NULL,
+  node_id TEXT,
+  action TEXT NOT NULL,
+  payload TEXT,
+  status TEXT DEFAULT 'running',           -- running / succeeded / failed
+  result TEXT,
+  error TEXT,
+  output_path TEXT,
+  started_at TEXT,
+  ended_at TEXT
 );
 """
 
@@ -243,6 +258,7 @@ def ensure_columns(conn: sqlite3.Connection):
             ("verification_note", "TEXT"),
         ],
         "approvals": [
+            ("payload", "TEXT"),
             ("consumed_at", "TEXT"),
             ("consumed_by", "TEXT"),
         ],
@@ -277,8 +293,18 @@ def log(conn, type_: str, actor: str, work_id=None, attempt_id=None, agent_id=No
     )
 
 
-def approval_fingerprint(work_id, attempt_id, agent_id, action, scope, risk, expires_at=None) -> str:
-    """把审批绑定到具体动作：同一组字段得到同一指纹，改动任一项都会失配。"""
+def canonical_payload(payload) -> str:
+    """把动作参数规范化为稳定 JSON 字符串；空值返回空串（兼容无 payload 的旧审批）。"""
+    if payload is None or payload == "":
+        return ""
+    obj = json.loads(payload) if isinstance(payload, str) else payload
+    if not isinstance(obj, dict):
+        raise ValueError("payload 必须是 JSON 对象（dict）。")
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def approval_fingerprint(work_id, attempt_id, agent_id, action, scope, risk, expires_at=None, payload=None) -> str:
+    """把审批绑定到具体动作：同一组字段得到同一指纹，改动任一项（包括 payload）都会失配。"""
     data = {
         "work_id": work_id or "",
         "attempt_id": attempt_id or "",
@@ -288,6 +314,9 @@ def approval_fingerprint(work_id, attempt_id, agent_id, action, scope, risk, exp
         "risk": risk or "",
         "expires_at": expires_at or "",
     }
+    payload_text = canonical_payload(payload)
+    if payload_text:
+        data["payload"] = payload_text
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -730,21 +759,34 @@ def cmd_approval_request(args):
     requested_by = args.requested_by or ag["id"]
     if args.requested_by:
         get_row(conn, "agents", args.requested_by, "请求 Agent")
+    payload = None
+    if getattr(args, "payload", None) is not None:
+        try:
+            payload = canonical_payload(args.payload)
+        except ValueError as e:
+            die(f"--payload 无效：{e}")
+    if args.action.startswith("desktop.") and not payload:
+        die("desktop.* 动作必须提供 --payload（例如 '{\"x\":100,\"y\":200}'），避免执行参数不明确。")
+    if payload and args.fingerprint:
+        die("带 --payload 的审批必须由系统计算指纹，不能手填 --fingerprint。")
     fp = args.fingerprint or approval_fingerprint(
-        w["id"], attempt_id, ag["id"], args.action, args.scope, args.risk, args.expires_at
+        w["id"], attempt_id, ag["id"], args.action, args.scope, args.risk, args.expires_at, payload
     )
     apid = next_id(conn, "approvals", "AP")
     conn.execute(
-        "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, risk, fingerprint,"
-        " status, expires_at, note, requested_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (apid, w["id"], attempt_id, ag["id"], args.action, args.scope, args.risk, fp,
+        "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, payload, risk, fingerprint,"
+        " status, expires_at, note, requested_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (apid, w["id"], attempt_id, ag["id"], args.action, args.scope, payload, args.risk, fp,
          "pending", args.expires_at, args.note, requested_by, now()),
     )
     log(conn, "approval.requested", requested_by, work_id=w["id"], attempt_id=attempt_id, agent_id=ag["id"],
         payload={"approval": apid, "action": args.action, "scope": args.scope, "risk": args.risk,
-                 "fingerprint": fp, "expires_at": args.expires_at, "note": args.note})
+                 "fingerprint": fp, "expires_at": args.expires_at, "note": args.note,
+                 "payload": payload})
     conn.commit()
     print(f"已提交审批 {apid}：{ag['id']} 请求 [{args.risk}] {args.action}（scope={args.scope}）")
+    if payload:
+        print(f"  payload={payload}")
     print(f"  fingerprint={fp}；状态=pending" + (f"；过期时间={args.expires_at}" if args.expires_at else "（不过期）"))
     if args.risk == "high":
         print("  高风险审批只能由 user 决定。")
@@ -781,6 +823,8 @@ def cmd_approval_show(args):
     print(f"  work：{ap['work_id'] or '（无）'}；attempt：{ap['attempt_id'] or '（无）'}；agent：{ap['agent_id']}")
     print(f"  action：{ap['action']}")
     print(f"  scope：{ap['scope']}")
+    if ap["payload"]:
+        print(f"  payload：{ap['payload']}")
     print(f"  risk：{ap['risk']}；fingerprint：{ap['fingerprint']}")
     print(f"  expires_at：{ap['expires_at'] or '（不过期）'}")
     print(f"  requested_by：{ap['requested_by']}；created_at：{ap['created_at']}")
@@ -905,6 +949,7 @@ def _render_approval_get(token: str):
 <div><b>工作项</b><code>{html.escape(str(ap['work_id'] or '（无）'))}</code></div>
 <div><b>动作</b><code>{html.escape(str(ap['action']))}</code></div>
 <div><b>作用域</b><code>{html.escape(str(ap['scope']))}</code></div>
+{"<div><b>动作参数</b><code>" + html.escape(str(ap['payload'])) + "</code></div>" if ap['payload'] else ""}
 <div><b>风险</b><code>{html.escape(str(ap['risk']))}</code></div>
 <div><b>动作指纹</b><code>{html.escape(str(ap['fingerprint']))}</code></div>
 <div><b>审批链接过期</b><code>{html.escape(row['expires_at'])}</code></div>
@@ -1033,6 +1078,193 @@ def cmd_bridge_serve(args):
         print("\nACC 移动审批桥已停止。", flush=True)
     finally:
         server.server_close()
+
+
+# --------------------------------------------------------------------------- #
+# v0.5 本地桌面执行器：PC 一次授权 + 手机逐次审批
+# --------------------------------------------------------------------------- #
+
+EXECUTOR_ACTIONS = ("desktop.screenshot", "desktop.click", "desktop.type_text", "desktop.press_key")
+
+
+def _setting_get(conn, key: str):
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row and row["value"] is not None else None
+
+
+def _setting_set(conn, key: str, value: str):
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+
+
+def cmd_executor_enroll(args):
+    conn = connect()
+    n = get_row(conn, "nodes", args.node, "Node")
+    if not args.confirm_pc:
+        die("必须在 PC 本机显式加上 --confirm-pc 完成一次性授权；手机审批不能代替这一步。")
+    _setting_set(conn, "executor_enrolled_node", n["id"])
+    _setting_set(conn, "executor_enrolled_at", now())
+    log(conn, "executor.enrolled", "user", payload={"node": n["id"], "scope": "desktop.*", "note": args.note or ""})
+    conn.commit()
+    print(f"已在 PC 本机完成一次性授权：Node {n['id']}（{n['name']}）可运行 ACC 本地桌面执行器。")
+    print("  之后每个 desktop.* 动作仍需手机审批链接由本人逐次批准；授权可在 PC 用 executor revoke 撤销。")
+
+
+def cmd_executor_revoke(args):
+    conn = connect()
+    old = _setting_get(conn, "executor_enrolled_node")
+    if old:
+        _setting_set(conn, "executor_enrolled_node", "")
+        log(conn, "executor.revoked", "user", payload={"node": old, "note": args.note or ""})
+        conn.commit()
+        print(f"已撤销 Node {old} 的 ACC 本地执行器授权。")
+    else:
+        print("当前没有已授权的 ACC 本地执行器。")
+
+
+def cmd_executor_status(args):
+    conn = connect()
+    expire_approvals(conn)
+    conn.commit()
+    enrolled = _setting_get(conn, "executor_enrolled_node")
+    enrolled_at = _setting_get(conn, "executor_enrolled_at")
+    print(f"ACC 本地执行器：{('已授权 Node ' + enrolled) if enrolled else '未授权（需要 PC 上运行 executor enroll --confirm-pc）'}")
+    if enrolled_at:
+        print(f"  授权时间：{enrolled_at}；允许动作：{', '.join(EXECUTOR_ACTIONS)}")
+    rows = conn.execute(
+        "SELECT * FROM approvals WHERE action LIKE 'desktop.%' AND status='approved' AND consumed_at IS NULL ORDER BY id"
+    ).fetchall()
+    print(f"  已批准待执行：{len(rows)} 条" + (f"（{', '.join(r['id'] for r in rows)}）" if rows else ""))
+    runs = conn.execute("SELECT * FROM executor_runs ORDER BY id DESC LIMIT 10").fetchall()
+    if runs:
+        print("  最近执行：")
+        for r in runs:
+            print(f"    {r['id']}  {r['approval_id']}  [{r['status']}]  {r['action']}"
+                  + (f"  → {r['output_path']}" if r["output_path"] else "")
+                  + (f"  err={r['error']}" if r["error"] else ""))
+
+
+def _validate_executor_approval(ap):
+    if ap["action"] not in EXECUTOR_ACTIONS:
+        raise ValueError(f"动作 {ap['action']} 不在 ACC 本地执行器白名单中。")
+    if ap["decided_by"] != "user":
+        raise ValueError("desktop.* 动作只能由 user 本人批准，Agent 不能代批。")
+    if _approval_expired(ap):
+        raise ValueError("审批已过期。")
+    if not ap["payload"]:
+        raise ValueError("缺少动作参数 payload。")
+    try:
+        payload = json.loads(ap["payload"])
+    except Exception:
+        raise ValueError("动作参数 payload 不是有效 JSON。")
+    if not isinstance(payload, dict):
+        raise ValueError("动作参数 payload 必须是 JSON 对象。")
+    expected = approval_fingerprint(
+        ap["work_id"], ap["attempt_id"], ap["agent_id"], ap["action"], ap["scope"], ap["risk"],
+        ap["expires_at"], ap["payload"],
+    )
+    if expected != ap["fingerprint"]:
+        raise ValueError(f"动作指纹与当前字段/参数不匹配（记录 {ap['fingerprint']}，重算 {expected}）。")
+    return payload
+
+
+def _claim_executor_run(conn, ap, node_id: str) -> str:
+    run_id = next_id(conn, "executor_runs", "EX")
+    conn.execute(
+        "INSERT INTO executor_runs(id, approval_id, node_id, action, payload, status, started_at)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (run_id, ap["id"], node_id, ap["action"], ap["payload"], "running", now()),
+    )
+    cur = conn.execute(
+        "UPDATE approvals SET consumed_at=?, consumed_by=? WHERE id=? AND status='approved' AND consumed_at IS NULL",
+        (now(), run_id, ap["id"]),
+    )
+    if cur.rowcount != 1:
+        conn.rollback()
+        raise ValueError(f"审批 {ap['id']} 已被消费或状态已变化。")
+    conn.commit()
+    return run_id
+
+
+def cmd_executor_serve(args):
+    if float(args.interval) <= 0:
+        die("--interval 必须大于 0 秒。")
+    conn = connect()
+    enrolled = _setting_get(conn, "executor_enrolled_node")
+    if not enrolled:
+        die("尚未完成 PC 一次性授权；请先在本机运行：acc executor enroll --node <N> --confirm-pc")
+    if args.node and args.node != enrolled:
+        die(f"当前授权的是 Node {enrolled}，不是 {args.node}；请先在 PC 上重新授权。")
+    n = get_row(conn, "nodes", enrolled, "Node")
+    if n["status"] in ("offline", "disabled"):
+        die(f"Node {n['id']} 状态为 {n['status']}，不能运行本地执行器。")
+    workdir = os.path.abspath(args.workdir)
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    print(f"ACC 本地桌面执行器已授权并运行：node={n['id']}；输出目录={workdir}；白名单={', '.join(EXECUTOR_ACTIONS)}", flush=True)
+    if not args.once:
+        print("  等待已批准且未消费的 desktop.* 审批（Ctrl+C 停止）。", flush=True)
+
+    def process_once() -> int:
+        conn2 = connect()
+        expire_approvals(conn2)
+        conn2.commit()
+        rows = conn2.execute(
+            "SELECT * FROM approvals WHERE action LIKE 'desktop.%' AND status='approved' AND consumed_at IS NULL ORDER BY id"
+        ).fetchall()
+        processed = 0
+        for ap in rows:
+            try:
+                payload = _validate_executor_approval(ap)
+            except ValueError as e:
+                print(f"[executor] 跳过 {ap['id']}：{e}", flush=True)
+                continue
+            try:
+                run_id = _claim_executor_run(conn2, ap, n["id"])
+            except ValueError as e:
+                print(f"[executor] 跳过 {ap['id']}：{e}", flush=True)
+                continue
+            processed += 1
+            print(f"[executor] 执行 {run_id} ← {ap['id']} {ap['action']} payload={ap['payload']}", flush=True)
+            try:
+                import acc_executor  # 延迟导入：核心 acc.py 仍不强制依赖 pywinauto/Pillow
+                out = acc_executor.execute(ap["action"], payload, workdir, run_id)
+                result = out.get("result") if isinstance(out, dict) else out
+                output_path = out.get("output_path") if isinstance(out, dict) else None
+                result_text = json.dumps(result, ensure_ascii=False, sort_keys=True) if result is not None else ""
+                conn2.execute(
+                    "UPDATE executor_runs SET status='succeeded', result=?, output_path=?, ended_at=? WHERE id=?",
+                    (result_text, output_path, now(), run_id),
+                )
+                log(conn2, "executor.executed", "executor", work_id=ap["work_id"], attempt_id=ap["attempt_id"],
+                    agent_id=ap["agent_id"], payload={"run": run_id, "approval": ap["id"], "action": ap["action"],
+                                                      "result": result, "output_path": output_path})
+                conn2.commit()
+                print(f"[executor] {run_id} 成功" + (f"：{output_path}" if output_path else f"：{result_text}"), flush=True)
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+                conn2.execute(
+                    "UPDATE executor_runs SET status='failed', error=?, ended_at=? WHERE id=?",
+                    (err, now(), run_id),
+                )
+                log(conn2, "executor.failed", "executor", work_id=ap["work_id"], attempt_id=ap["attempt_id"],
+                    agent_id=ap["agent_id"], payload={"run": run_id, "approval": ap["id"], "action": ap["action"],
+                                                      "error": err})
+                conn2.commit()
+                print(f"[executor] {run_id} 失败：{err}", flush=True)
+        conn2.close()
+        return processed
+
+    if args.once:
+        process_once()
+        return
+    try:
+        while True:
+            process_once()
+            time.sleep(float(args.interval))
+    except KeyboardInterrupt:
+        print("\nACC 本地桌面执行器已停止。", flush=True)
 
 
 def _caps_set(ag) -> set:
@@ -1964,7 +2196,7 @@ def cmd_status(args):
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.4 — 最小 Agent 协调内核（Node / 审批 / 唤醒 / 移动审批桥；确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.5 — 最小 Agent 协调内核（Node / 审批 / 唤醒 / 移动审批桥 / PC 本地桌面执行器；确定性 / 零 LLM / 本地 SQLite）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
@@ -2013,6 +2245,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--work", required=True); x.add_argument("--agent", required=True)
     x.add_argument("--requested-by", default=None, help="发起请求的宿主 Agent（默认同被授权 Agent）")
     x.add_argument("--action", required=True); x.add_argument("--scope", required=True)
+    x.add_argument("--payload", default=None, help="可选动作参数（JSON 对象）；参与动作指纹，desktop.* 必须提供")
     x.add_argument("--attempt", default=None); x.add_argument("--fence", type=int, default=None)
     x.add_argument("--risk", default="medium", choices=list(APPROVAL_RISK))
     x.add_argument("--expires-at", default=None); x.add_argument("--fingerprint", default=None)
@@ -2042,6 +2275,23 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--host", default="127.0.0.1")
     x.add_argument("--port", type=int, default=8766)
     x.set_defaults(func=cmd_bridge_serve)
+
+    # executor：PC 本地桌面执行器（PC 一次授权；之后每个 desktop.* 动作仍需手机逐次审批）
+    pe = sub.add_parser("executor", help="PC 本地桌面执行器（仅白名单 desktop.*；PC 一次授权 + 手机逐次审批）").add_subparsers(dest="sub", required=True)
+    x = pe.add_parser("enroll", help="在 PC 本机完成一次性授权（必须显式 --confirm-pc）")
+    x.add_argument("--node", required=True); x.add_argument("--confirm-pc", action="store_true")
+    x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_executor_enroll)
+    x = pe.add_parser("revoke", help="撤销 PC 本地执行器授权"); x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_executor_revoke)
+    x = pe.add_parser("status", help="查看本地执行器授权、待执行审批与最近执行记录")
+    x.set_defaults(func=cmd_executor_status)
+    x = pe.add_parser("serve", help="运行本地桌面执行器（默认轮询；--once 只处理一轮）")
+    x.add_argument("--node", default=None, help="默认使用 PC 上已授权的 Node")
+    x.add_argument("--workdir", default="prototype/.acc-executor", help="截图等执行输出目录")
+    x.add_argument("--once", action="store_true")
+    x.add_argument("--interval", type=float, default=1.0)
+    x.set_defaults(func=cmd_executor_serve)
 
     # wake
     x = sub.add_parser("wake", help="唤醒计划/执行（默认只计划；--execute 需已批准审批）")

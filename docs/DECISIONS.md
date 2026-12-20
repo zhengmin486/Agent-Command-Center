@@ -149,6 +149,18 @@
 - 原因：以最小协调成本补齐“手机能审批 Sora/PC 具体动作”的闭环；复用已验证的审批状态机，不引入 Node/React/数据库等重型依赖，也不把审批入口做成发起 Agent 可自批的工具。桌面宿主自己的权限弹窗仍由宿主控制，ACC 不模拟、不绕过。
 - 参考：`docs/RESEARCH_OPEN_SOURCE.md` §6、`prototype/README.md` v0.4 节。
 
+### DEC-023：v0.5 PC 本地桌面执行器——不绕过宿主，改为 ACC 自己的执行通道
+- 状态：Accepted（2026-12-21）
+- 背景：豆包移动端的「前往电脑版操作 / 手机上不支持当前操作」是宿主 App 的设备权限边界；v0.4 移动审批桥只能审批动作，无法让宿主放行桌面控制。要真正让“PC 授权一次、之后手机逐次批准”成立，需要一个由用户本机授权、可直接操作桌面的本地执行器，而不是继续要求宿主授权。
+- 决定：
+  1. **PC 一次授权 + 手机逐次审批**：用户在 PC 本机显式运行 `acc executor enroll --node <N> --confirm-pc`；之后所有 `desktop.*` 动作仍必须由本人在手机审批页逐次批准，执行器不提供“永久放行”。
+  2. **窄白名单，不执行任意 shell**：仅允许 `desktop.screenshot / desktop.click / desktop.type_text / desktop.press_key`；复用 pywinauto（BSD-3-Clause，Windows UI 自动化/输入）、Pillow（HPND，截图）、pywin32（PSF，剪贴板），不自写底层输入。
+  3. **参数绑定指纹**：`approval request --payload` 的规范化 JSON 参与 `approval_fingerprint`；`desktop.*` 必须提供 payload；修改 payload 会导致指纹失配，不能把批准套到另一组坐标/文本上。
+  4. **执行器只认 user 的一次性批准**：`executor serve` 只执行 `approved`、未过期、未消费、`decided_by=user`、指纹与当前字段一致且在白名单内的审批；执行前原子消费并写 `consumed_by=EX-n` 与 `executor_runs` / 事件；失败不自动重试。
+  5. **边界声明**：ACC 本地执行器不改变、不模拟、不绕过豆包宿主权限弹窗；它是 ACC 自己的 PC 执行通道。PC 授权记录目前在本机 SQLite，同一 Windows 用户下不是强隔离；独立服务账号、设备配对证书、TLS/mTLS、窗口白名单/前台校验后置。
+- 原因：把“授权难题”从请求宿主开放权限，转化为用户对自己 PC 上一次授权 + 按动作逐次批准的最小委托；执行面窄、可审计、可撤销，且复用成熟开源库，不引入重型运行时。
+- 试运行：`trials/acc-local-executor-2026-12-21/README.md`（SORA 本机：截图/点击/中文输入/操作后截图均经移动审批桥批准后由 `executor serve` 执行）。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

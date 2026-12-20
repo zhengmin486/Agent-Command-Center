@@ -3,9 +3,9 @@ name: agent-command-center
 description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接，并在需要时通过 ACC 登记执行节点、发起一次性审批、签发手机审批链接、唤醒宿主机上的 Agent。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”“远程唤醒 Sora 上的 Agent / 帮我批准这次操作 / 手机审批”时使用本技能；本机用 `acc` CLI，远程宿主可改用 ACC 的 MCP 工具（acc_status / acc_resume / acc_approval_* / acc_wake 等）。不要凭空编造状态。
 ---
 
-# Agent Command Center（ACC v0.4）
+# Agent Command Center（ACC v0.5）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作。它不替你做规划、编码或审查。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，之后每个 `desktop.*` 动作仍需手机逐次审批，由本机执行器直接操作 Windows 键鼠（不依赖豆包宿主的设备授权弹窗）。它不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令/工具、把结果用人话讲清楚。
 
 ## 本机入口、远程 MCP 入口与移动审批桥（v0.4）
@@ -17,6 +17,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 - **移动审批桥（v0.4，本机 HTTP）**：`acc bridge serve --host 0.0.0.0 --port 8766` 提供手机 H5 审批页；`acc approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766` 为 `pending` 审批签发单次、短时、绑定动作指纹的签名链接。链接只发给本人（手机/人），**不得回传给发起请求的 Agent，不得加入 MCP 工具**；打开链接只展示，点击“批准”才调用与 CLI 相同的决定逻辑（`decided_by=user`，`via=mobile`）。
 - 远程连接方式：本机 Supergateway 把 `acc_mcp.py`（stdio）转成 Streamable HTTP，宿主用官方 MCP Client + Bearer token 连接；`acc_host.py` 是宿主替身/排障客户端。
 - 远程入口的安全边界：只监听私有网络/回环，默认 `127.0.0.1`；token 是共享密钥；不得把完整 CLI、任意 shell、`agent wake-config` 或 `events` 全量日志暴露给远程宿主；远程审批同样受角色、风险、指纹、过期和一次性消费约束。CLI 独有的 `session/attempt/artifact/work accept` 等操作仍需回到本机或由本机协调层执行。移动审批桥的签名链接也不等于设备身份；跨公网仍需 TLS/私有网络/设备配对。
+- **PC 本地桌面执行器（v0.5）**：PC 本机运行 `acc executor enroll --node sora --confirm-pc` 一次性授权；之后手机用 `acc approval link` 批准 `desktop.screenshot / desktop.click / desktop.type_text / desktop.press_key`（参数写入 `--payload` JSON，参与动作指纹，必须 `risk=high` 由 user 批准）；PC 运行 `acc executor serve` 轮询并执行已批准未消费的审批。这是 ACC 自己在 PC 上的执行通道，**不绕过宿主权限**，也不执行任意 shell；只允许白名单动作。
 
 ## 位置与数据库
 
@@ -36,8 +37,9 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 6. **审批不越权（v0.2）**：
    - `acc approval request` 只**发起**审批，不代表已批准；
    - `acc approval decide` 只能由 `user` 或 role=reviewer/both 的 Agent 执行；请求方 `requested_by` 与目标 Agent 不能自批；`risk=high` 只能由 `user` 决定；
-   - 审批绑定动作指纹（work/attempt/agent/action/scope/risk/expires_at），批准**一次性消费**，不能复用到别的动作或下一次唤醒。
+   - 审批绑定动作指纹（work/attempt/agent/action/scope/risk/expires_at；v0.5 起有 `payload` 时也绑定规范化 JSON 参数），批准**一次性消费**，不能复用到别的动作或下一次唤醒。
    - v0.4：`acc approval link` 生成的是“本人手机审批链接”，**只能发给本人**，不得回传给发起请求的 Agent；链接单次使用、短时有效、绑定同一动作指纹；不要把链接写进普通事件/日志。
+   - v0.5：`desktop.*` 动作必须带 `--payload`，且只能由 `user` 批准（Agent 不能代批高风险）；`executor enroll --confirm-pc` 只能由用户在 PC 本机执行，`executor serve` 只执行已批准、未过期、未消费且用户批准的白名单动作；不得给执行器加任意 shell 动作。
 7. **唤醒受控（v0.2）**：`acc wake` 默认只生成计划；`--execute` 必须同时满足：已批准且未消费的 `--approval`、Agent 声明 `wake` 能力、用户配置的 `wake_command`、Node 在线、配额可用。请求方不能内联传入命令；不要绕过审批直接启动其他 Agent。
 8. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
 9. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
@@ -55,10 +57,12 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 | 登记执行节点（Sora / 云主机） | `acc node register --id sora --name "Sora" --platform windows [--endpoint ...]` |
 | 节点心跳 / 绑定 Agent | `acc node heartbeat --id sora [--status online\|offline\|disabled]`；`acc node bind --node sora --agent <id>` |
 | 查看节点 | `acc node list` / `acc node show --id sora` |
-| 发起审批（绑定动作指纹） | `acc approval request --work W-1 --agent <被授权 Agent> [--requested-by <请求宿主>] --action "wake:workbuddy-2" --scope "work:W-1" [--risk low\|medium\|high] [--expires-at ISO] [--attempt A-1 --fence 1]` |
+| 发起审批（绑定动作指纹） | `acc approval request --work W-1 --agent <被授权 Agent> [--requested-by <请求宿主>] --action "wake:workbuddy-2" --scope "work:W-1" [--payload '{"x":100,"y":200}'] [--risk low\|medium\|high] [--expires-at ISO] [--attempt A-1 --fence 1]` |
 | 查看/决定审批 | `acc approval list --work W-1 --status pending`；`acc approval show --id AP-1`；`acc approval decide --id AP-1 --decision approve\|reject --by user [--fingerprint <fp>]` |
 | 签发手机审批链接（仅本机 CLI） | `acc approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766 [--ttl 60]`；只发给本人，不回传请求方 Agent |
 | 启动手机审批桥 | `acc bridge serve --host 0.0.0.0 --port 8766`（仅可信局域网；默认 127.0.0.1） |
+| PC 一次性授权本地执行器（仅本机） | `acc executor enroll --node sora --confirm-pc`；撤销：`acc executor revoke`；查看：`acc executor status` |
+| 运行 PC 本地桌面执行器 | `acc executor serve [--once] [--workdir prototype/.acc-executor]`；只执行已批准、未消费、`decided_by=user` 的 `desktop.*` |
 | 唤醒计划 / 执行 | `acc wake --agent <id> [--work W-1]`（只计划）；`acc wake --agent <id> --work W-1 --approval AP-1 --execute`；`acc wake --list [--work W-1]` |
 | 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao` |
 | 登记会话（用户自开的 External） | `acc session register --agent <id> --title "..." --managed-by user` |
