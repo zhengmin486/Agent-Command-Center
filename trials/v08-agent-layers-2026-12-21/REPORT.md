@@ -50,7 +50,7 @@ ACC v0.8 Agent 两层能力
 
 > **诚实标注**：以下端到端运行时验证使用的是标准库 `ThreadingHTTPServer` 启动的**本机假 OpenAI 兼容服务**（`127.0.0.1` 随机端口），用于验证 ACC 的 Agent loop、工具白名单、fence/归属、审计、计量与失败路径；**不是**对真实外部模型服务商的联调，没有使用任何真实 API Key，也没有调用公网模型 API。
 
-`TestAgentLayers` 8 个用例全部通过（Sora，`python prototype/test_acc.py TestAgentLayers -v`，17.221s）：
+`TestAgentLayers` 8 个用例全部通过（Sora `17.221s`；云主机 vm 全量中同样 8 个通过）：
 
 1. `test_layers_default_and_configured_never_print_key`：默认层状态；配置后 `standalone_api=configured` 且输出不含 key 值；非本机 HTTP 被拒（缺 HTTPS 错误）；`agent_layers` 仅展示 present 布尔值与脱敏地址。
 2. `test_standalone_agent_tool_loop_audit_tokens_and_redaction`：
@@ -66,25 +66,21 @@ ACC v0.8 Agent 两层能力
 7. `test_standalone_agent_http_401_fails_and_redacts_key`：假服务返回 401 且在响应体中回显 key；`agent run` 失败、退出码非 0；stdout/stderr 不含 key；`agent_runs.status=failed`、error 含 401；`model_calls` 1 行 `http_error`/`http_status=401`/tokens=0；事件 `agent.run.failed=1`、`agent.run.completed=0`；全库扫描不含 key。
 8. `test_standalone_agent_max_steps_is_enforced`：假服务持续返回工具调用；`--max-steps 2` 结果为 `status=max_steps`、`steps=2`、`model_calls=2`、`tool_calls=2`；`agent_runs`/`model_calls`/`agent.run.failed` 核对一致。
 
-## 4. 全量回归结果（Sora）
+## 4. 全量回归结果（Sora 与云主机 vm）
 
-命令：`python prototype/test_acc.py`（日志见同目录 `sora-tests.log`）
+| 环境 | 命令 | 结果 | 耗时 | 跳过说明 | 日志 |
+|---|---|---|---|---|---|
+| Sora（Windows 本机） | `python prototype/test_acc.py` | **33 tests OK / 1 skip** | 170.748s | 需系统 `openssl` 的 v0.6 mTLS 用例 | `sora-tests.log` |
+| 云主机 vm（Linux） | 解压本次提交归档后 `python3 prototype/test_acc.py` | **33 tests OK / 1 skip** | 94.441s | 仅 Windows 本机的桌面截图用例 | `vm-tests.log` |
 
-```
-Ran 33 tests in 170.748s
-
-OK (skipped=1)
-```
-
-- 通过：32 个用例（原有 25 个 + 新增 8 个 `TestAgentLayers`；原有用例数包含既有 skipped 用例，总数为 33）。
-- 跳过：1 个（`TestAlwaysOnDeployment.test_core_node_mtls_pair_dispatch_and_revoke`，因本机无系统 `openssl`，与 v0.7 基线一致）。
-- 说明：v0.8 测试在本机进行，未修改常开 Core/Node 运行状态；跨机 vm 运行与部署复测未在本轮执行（避免影响现有常驻进程），本轮以 Sora 全量测试与空库冒烟为准。
+- 全量 33 个用例 = 原有 25 个 + 新增 `TestAgentLayers` 8 个；Sora 与 vm 均通过全部 32 个非跳过用例，v0.8 新增 8 个用例在两环境均通过。
+- 云主机复测使用的是本次提交 `git archive` 的干净副本（`/tmp/acc-v08-verify`），未修改既有常开 Core/Node 进程与部署目录；本轮未重新部署常驻进程，仅确认代码与测试在 Linux/Python 3 环境同样通过。
 
 ## 5. 真实 / 受控模拟 / 未验证
 
 - **真实**：`acc agent layers`、`acc agent run` 本地运行时；真实子进程调用 `acc.py` CLI 工具；真实 SQLite 事务、事件、token 记账与 metrics 动态统计；真实 HTTP 客户端访问本机回环假服务（含 401/超时/错误路径）；API Key 不落库、不输出、错误脱敏验证。
 - **受控模拟**：OpenAI 兼容模型服务为测试内 `ThreadingHTTPServer` 假服务（返回脚本化 tool_call/final/401），不是真实模型厂商；本报告不据此声称已与真实外部模型完成联调。
-- **未验证**：真实外部 API 服务商兼容性/计费口径/流式；真实 API Key 配置下的端到端任务；vm 侧 `python3 prototype/test_acc.py` 全量复跑；多模型路由、预算上限与密钥轮换。
+- **未验证**：真实外部 API 服务商兼容性/计费口径/流式；真实 API Key 配置下的端到端任务；常开 Core/Node 进程重部署后的 v0.8 跨机联调（本轮 vm 仅跑干净归档的全量回归测试，未替换常驻进程）。
 
 ## 6. 结论
 

@@ -238,7 +238,7 @@ acc agent run --prompt - --max-steps 6 --timeout 60 --agent acc-standalone
 
 - **真实**：`acc agent layers` / `acc agent run` 本机运行时；真实子进程工具调用；SQLite 记录、事件、metrics 动态统计；真实 HTTP 客户端访问本机回环假服务（含 401 失败路径）与全库 key 扫描脱敏验证。
 - **受控模拟**：端到端测试的模型服务为测试内 `ThreadingHTTPServer` 假 OpenAI 兼容服务（脚本化 tool_call/final/401），**不是真实外部模型**；未用真实 API Key 联调。
-- **未验证**：真实外部 API 服务商兼容性/计费/流式；真实 key 配置下的端到端任务；多模型路由与预算上限。Sora 全量 33 tests OK / 1 skip（170.7s）。
+- **未验证**：真实外部 API 服务商兼容性/计费/流式；真实 key 配置下的端到端任务；多模型路由与预算上限。Sora 全量 33 tests OK / 1 skip（170.7s）；云主机 vm 干净归档全量 33 tests OK / 1 skip（94.4s）。
 
 ## v0.7 新增：能力边界矩阵 + Agent 失效接续闭环 + 成本度量（议题 #2）
 

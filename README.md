@@ -17,7 +17,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 - [原型 ACC v0.8：Agent 两层能力（默认宿主驱动层 + 可选独立 API Agent 层；叠加 v0.7 能力边界矩阵、失效接续、资源/流量度量、v0.6 常开部署、桌面执行器、会话审批与 MCP 壳）](prototype/README.md)
 - [v0.8 Agent 两层能力设计（hosted 默认零模型调用 + 可选 standalone_api 白名单/审计/密钥卫生）](docs/AGENT_LAYERS.md)
-- [v0.8 实测与交付报告（2026-12-21，两层冒烟 + 本机假 OpenAI 兼容服务端到端 + Sora 全量 33 tests OK / 1 skip）](trials/v08-agent-layers-2026-12-21/REPORT.md)
+- [v0.8 实测与交付报告（2026-12-21，两层冒烟 + 本机假 OpenAI 兼容服务端到端 + Sora/vm 全量 33 tests OK / 1 skip）](trials/v08-agent-layers-2026-12-21/REPORT.md)
 - [v0.7 能力边界与 Adapter 矩阵（四层分开、默认 unknown、证据规则）](docs/ADAPTER_MATRIX.md)
 - [v0.7 实测与交付报告（2026-12-21，受控测试执行器端到端闭环 + 原生 CLI 探测 + 资源流量）](trials/v07-continuity-2026-12-21/REPORT.md)
 - [v0.6 常开部署指南（云主机 Core / Sora Node / TLS 与配对 / 进程守护）](deploy/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）

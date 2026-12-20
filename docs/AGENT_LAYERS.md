@@ -141,4 +141,4 @@ python3 prototype/test_acc.py                 # 全量（v0.2–v0.8）
 python3 prototype/test_acc.py TestAgentLayers -v
 ```
 
-`TestAgentLayers` 8 个用例覆盖：两层状态与 key 不打印、HTTP 拒绝与 URL 校验、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、只创建 pending 审批 + 进度/产物登记、Attempt 归属拒绝、缺配置零模型调用、HTTP 401 脱敏失败、`max_steps`。Sora 全量结果见 `trials/v08-agent-layers-2026-12-21/REPORT.md`（33 tests OK / 1 skip）。
+`TestAgentLayers` 8 个用例覆盖：两层状态与 key 不打印、HTTP 拒绝与 URL 校验、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、只创建 pending 审批 + 进度/产物登记、Attempt 归属拒绝、缺配置零模型调用、HTTP 401 脱敏失败、`max_steps`。Sora 与云主机 vm 全量均为 33 tests OK / 1 skip（skip 分别为需 openssl 的 v0.6 用例与仅 Windows 的桌面截图用例），详见 `trials/v08-agent-layers-2026-12-21/REPORT.md`。
