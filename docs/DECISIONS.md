@@ -173,6 +173,17 @@
   5. **执行衔接**：本地执行器与 `wake` 的门禁不变——仍要求 `approved`、未过期、未消费、`decided_by=user`、指纹匹配；会话批准同样一次性消费。
 - 原因：把授权从“依赖公网可达的网页”改为“已有聊天通道内的明确文字回合”，避免把协调成本转成隧道运维成本，同时保持审批留痕与一次性约束。
 
+### DEC-025：桌面授权范围改为一次任务（`desktop.task`），而非单个动作
+- 状态：Accepted（2026-12-21）
+- 背景：按动作逐次请求授权（一次点击一次批准）在实际签到/额度任务中需要连续多次打断用户，协调成本高于任务本身；用户要求「授权范围应当是一次任务，而不是一个动作」。
+- 决定：
+  1. **任务级审批对象**：桌面授权改为 `approval request --action desktop.task --scope <node>:desktop --payload '{"task":"...","actions":[...],"max_actions":N}'`；旧的单动作 `desktop.screenshot/click/type_text/press_key` 审批请求被明确拒绝并提示改用 `desktop.task`。策略只允许 `task / actions / max_actions` 三个字段，`actions` 必须是执行器白名单非空子集，`max_actions` 取 1–100（默认 20），规范化后的完整策略参与动作指纹。
+  2. **一次批准、任务内自动执行**：`approval ask/reply` 仍以会话文字批准（`decided_by=user`、`via=chat`）；批准后任务内动作由 Agent 调用 `acc executor act --approval AP-x --action desktop.* --payload '{...}'` 排队，`executor serve` 校验任务授权仍有效、user 批准、未关闭、未过期、指纹匹配、作用域属于当前 Node、动作在白名单且在本任务 `actions` 内、payload 合法、未超过 `max_actions` 后自动执行；任务授权不因单个动作被消费。
+  3. **任务边界与结束**：`desktop.task` 未指定 `--expires-at` 时默认 30 分钟过期；任务结束可 `acc approval close --id AP-x --reason ...` 提前关闭并取消排队动作；达到 `max_actions` 且无排队动作时自动关闭；过期任务自动落为 `expired` 并取消排队动作。关闭/过期后的任务不能再排队。
+  4. **审计**：任务策略、每个 `EX-n` 动作的 queued/running/succeeded/failed/cancelled 状态、`approval.task_closed` 与 `approval.task_expired` 事件全部落库；`approval show` / `executor status` 展示任务进度与上限。
+- 原因：把用户的审批粒度对齐“任务”这一自然单位，保留最小委托、白名单、上限、有效期与可提前关闭边界，同时避免把一次任务授权变成永久放行。
+- 影响：DEC-023/DEC-024 中“逐动作审批、一次性消费”的执行方式由本决定取代；`wake` 等其他审批类型的一次性语义不变。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

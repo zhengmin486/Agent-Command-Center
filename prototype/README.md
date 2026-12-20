@@ -2,7 +2,7 @@
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，手机逐次审批 `desktop.*`（参数写入 `payload` 并绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。
 
 > v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；v0.4 的移动审批桥已在 **本机 HTTP + 浏览器/脚本客户端**上验证，并可用 `--host 0.0.0.0` 让同一局域网手机访问。尚未安装 Tailscale/Headscale/frp/cloudflared，也未验证跨公网、设备配对、TLS/mTLS/E2E；不要把局域网访问说成已经能从公网远程控制 Sora。
 
@@ -51,31 +51,37 @@ acc approval ask --id AP-6                         # 输出【ACC 授权请求�
 acc approval reply --id AP-6 --reply "批准" --fingerprint <fp>   # 用户明确回复后记录
 ```
 
-- `approval ask` 展示审批号、动作、作用域、参数、风险、指纹、有效期；不签发链接。
+- `approval ask` 展示审批号、任务/动作、作用域、参数、风险、指纹、有效期；不签发链接。
 - `approval reply` 只接受明确的肯定/否定词（`批准/同意/通过/approve/yes`、`拒绝/不同意/驳回/reject/no`，忽略句末标点）；含糊回复直接报错，审批保持 pending。
-- 记录时固定写 `decided_by=user`、事件 `via=chat`，并把用户回复原文截断写入 `decision_note`；一次性批准被本地执行器消费后即失效。
+- 记录时固定写 `decided_by=user`、事件 `via=chat`，并把用户回复原文截断写入 `decision_note`。桌面任务授权批准后对任务内多个动作有效，直到 `approval close`、过期或达到动作上限；`wake` 等其他审批类型仍保持一次性消费。
 - 安全边界：会话审批是 **Agent 中介** 的模式，ACC 无法密码学证明聊天里的“批准”确实来自用户；它依赖 Agent  忠实引用用户最新、明确的回复，禁止代替用户编造或推断授权。需要更强身份保证时再用备选移动审批链接。
 
 ## v0.5 新增：PC 本地桌面执行器（攻克“宿主设备授权”）
 
-目标：豆包移动端请求桌面操控时会出现「前往电脑版操作 / 手机上不支持当前操作」的宿主权限弹窗，ACC 不去模拟或绕过它；改为在 PC 上提供 ACC 自己的受控执行器：**PC 一次授权，之后每个动作默认由 Agent 在会话里向用户逐次请求文字批准（备选手机链接审批）**。
+目标：豆包移动端请求桌面操控时会出现「前往电脑版操作 / 手机上不支持当前操作」的宿主权限弹窗，ACC 不去模拟或绕过它；改为在 PC 上提供 ACC 自己的受控执行器：**PC 一次授权，之后按任务授权——用户批准一次 `desktop.task`，任务内白名单动作自动执行**。
 
 ### 新增命令
 
 ```bash
 acc executor enroll --node sora --confirm-pc           # PC 本机一次性授权（必须显式确认）
-acc executor status                                    # 授权状态 / 待执行审批 / 最近执行记录
+acc executor status                                    # 授权状态 / 生效中的任务授权 / 排队动作 / 最近执行记录
+acc executor act --approval AP-x --action desktop.click --payload '{"x":470,"y":279}'  # 任务内动作排队
 acc executor serve [--once] [--workdir prototype/.acc-executor]  # PC 本地执行器（轮询或只跑一轮）
 acc executor revoke                                    # 撤销 PC 授权
-acc approval request ... --payload '{"x":470,"y":279}' --risk high
+acc approval request --work W-x --agent workbuddy --action desktop.task \
+  --scope sora:desktop --payload '{"task":"领取签到额度","actions":["desktop.click"],"max_actions":5}' --risk high
+acc approval close --id AP-x --reason "任务完成"       # 提前结束任务授权并取消排队动作
 ```
 
-### 白名单动作与安全约束
+### 任务级授权（`desktop.task`）与安全约束
 
+- 旧的单动作 `desktop.screenshot/click/type_text/press_key` 审批请求被拒绝，必须用 `desktop.task` 一次申请整个任务。任务策略 JSON 只允许 `task`、`actions`、`max_actions`：`task` 省略时取工作项标题；`actions` 默认全部白名单动作，必须是白名单非空子集；`max_actions` 默认 20，范围 1–100。规范化策略参与动作指纹。
+- `desktop.task` 未指定 `--expires-at` 时默认 30 分钟后过期；批准后任务内动作由 `executor act` 排队，`executor serve` 自动执行；任务授权不因单个动作被消费，但只允许 user 本人批准（Agent 不能代批）。
+- `executor act` / `executor serve` 会校验：任务授权 `approved`、`decided_by=user`、未关闭、未过期、指纹匹配、作用域属于当前已 enroll 的 Node、动作在白名单且在任务 `actions` 内、动作 payload 合法、累计动作数未超过 `max_actions`。
+- 任务结束：`approval close` 手动关闭（取消排队动作）；达到 `max_actions` 且无排队动作时自动关闭；过期自动落为 `expired` 并取消排队动作。关闭/过期后不能再排队。
 - 白名单仅四个：`desktop.screenshot`（可带 `region`）、`desktop.click`（`x/y/button/double`）、`desktop.type_text`（`text`，剪贴板粘贴）、`desktop.press_key`（`keys`）。不执行任意 shell / 可执行文件。
-- `desktop.*` 审批必须带 `--payload`（JSON 对象）；规范化后的 payload 参与动作指纹（修改 payload 会导致指纹失配）。
-- 执行器只执行 `status=approved`、`consumed_at IS NULL`、`decided_by=user`、未过期、指纹与当前字段一致且动作在白名单内的审批；只消费一次，记录 `executor_runs`（`EX-n`）与事件 `executor.executed/failed`。
-- `executor enroll` 必须在 PC 本机显式 `--confirm-pc`；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页简化为两个按钮：左红「拒绝」、右绿「批准」；动作与参数仍写入数据库和事件，供 CLI/审计核对。
+- 执行器记录每个动作 `executor_runs`（`EX-n`：queued/running/succeeded/failed/cancelled）与事件 `executor.queued/executed/failed`、`approval.task_closed/task_expired`。
+- `executor enroll` 必须在 PC 本机显式 `--confirm-pc`；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页保留为备选并简化为两个按钮：左红「拒绝」、右绿「批准」；任务与动作仍写入数据库和事件，供 CLI/审计核对。
 - 依赖：`python -m pip install -r prototype/requirements-desktop.txt`（pywinauto / Pillow / pywin32；核心 `acc.py` 仍只依赖标准库）。运行 `executor serve` 的进程需要处于可访问交互式桌面的 Windows 用户会话。
 
 ### 安全边界（v0.5 仍然很薄）

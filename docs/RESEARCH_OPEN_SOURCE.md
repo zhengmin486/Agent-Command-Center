@@ -123,7 +123,7 @@
 
 ### 8.1 问题与路线
 
-豆包移动端请求桌面操控时的「前往电脑版操作 / 手机上不支持当前操作」是宿主 App 的设备权限弹窗，ACC 不模拟、不绕过。v0.5 的路线是：**不要求宿主把桌面权限授予 ACC，而是由用户在 PC 上一次性授权 ACC 本地执行器**；之后每个动作仍由手机审批页逐次批准，由 PC 本地执行器直接操作键鼠。
+豆包移动端请求桌面操控时的「前往电脑版操作 / 手机上不支持当前操作」是宿主 App 的设备权限弹窗，ACC 不模拟、不绕过。v0.5 的路线是：**不要求宿主把桌面权限授予 ACC，而是由用户在 PC 上一次性授权 ACC 本地执行器**；之后桌面授权按一次任务申请（`desktop.task`），用户会话文字批准一次，任务内白名单动作由 PC 本地执行器自动执行（策略绑定指纹、动作上限与有效期，任务可提前关闭）。
 
 ### 8.2 可复用候选
 
@@ -141,7 +141,7 @@
 |---|---|---|
 | 不重复写底层输入 | pywinauto / Pillow / pywin32 | `prototype/acc_executor.py` 仅做参数校验、白名单分发与结果记录 |
 | 动作参数必须绑定审批 | v0.4 动作指纹 + OpenLeash action_hash 思路 | `approval request --payload` 的规范化 JSON 参与 `approval_fingerprint`；篡改 payload 即失配 |
-| 执行器只做受控动作 | Windows-MCP 工具白名单/同意机制 | 仅 `desktop.screenshot/click/type_text/press_key`；不执行任意 shell；只接受 user 批准、未消费的审批 |
-| PC 一次授权、手机逐次批准 | v0.4 手机审批桥 | `executor enroll --confirm-pc` 一次性授权；每个动作仍需手机 H5 批准并由 `executor serve` 一次性消费 |
+| 执行器只做受控动作 | Windows-MCP 工具白名单/同意机制 | 仅 `desktop.screenshot/click/type_text/press_key`；不执行任意 shell；只接受 user 批准、指纹匹配且在任务策略与上限内的动作 |
+| PC 一次授权、按任务会话批准 | v0.4 手机审批桥 + v0.5 会话审批 | `executor enroll --confirm-pc` 一次性授权；任务用 `desktop.task` 申请、用户文字批准一次；任务内动作由 `executor act` 排队、`executor serve` 执行，受 `actions` 白名单、`max_actions`、有效期与 `approval close` 约束 |
 
 **未在 v0.5 实现**：直接复用 Windows-MCP 的语义 Snapshot/控件定位、窗口白名单与前台校验、多显示器/DPI 适配、设备配对证书、TLS/mTLS、独立 Windows 服务账号。详见 `docs/DECISIONS.md` DEC-023 与 `trials/acc-local-executor-2026-12-21/README.md`。

@@ -1,5 +1,7 @@
 # ACC v0.5 试运行记录：PC 本地桌面执行器（PC 一次授权 + 手机逐次审批）
 
+> 历史记录：本次试运行发生在按动作逐次授权阶段。后续已按 DEC-025 改为**一次任务一次批准**（`desktop.task` + `executor act` + `approval close`），任务内多个白名单动作无需逐次请求用户批准；下方记录保留当时证据原貌。
+
 日期：2026-12-21（UTC+8）
 环境：SORA（Windows）
 试运行库：`prototype/.demo-v05/trial.db`（已 gitignore）

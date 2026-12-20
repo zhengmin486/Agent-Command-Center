@@ -354,8 +354,9 @@ class TestRemoteControl(AccTestCase):
 class TestChatApproval(AccTestCase):
     def _new_desktop_approval(self, note="会话审批测试"):
         self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
-                     "--requested-by", "doubao", "--action", "desktop.screenshot",
-                     "--scope", "sora:desktop:main", "--payload", '{"region":[0,0,1920,1080]}',
+                     "--requested-by", "doubao", "--action", "desktop.task",
+                     "--scope", "sora:desktop:main",
+                     "--payload", '{"task":"签到任务","actions":["desktop.screenshot","desktop.click"],"max_actions":5}',
                      "--risk", "high", "--expires-at", "2099-01-01T00:00:00+08:00", "--note", note)
 
     def test_chat_ask_and_reply_flow(self):
@@ -364,9 +365,11 @@ class TestChatApproval(AccTestCase):
         self._new_desktop_approval()
         asked = json.loads(self.run_acc("approval", "ask", "--id", "AP-1", "--format", "json"))
         self.assertIn("【ACC 授权请求】", asked["prompt"])
-        self.assertIn("desktop.screenshot", asked["prompt"])
-        self.assertIn('"region":[0,0,1920,1080]', asked["prompt"])
+        self.assertIn("任务：签到任务", asked["prompt"])
+        self.assertIn("desktop.screenshot, desktop.click", asked["prompt"])
+        self.assertIn("最多执行：5 个动作", asked["prompt"])
         self.assertIn("请直接回复「批准」或「拒绝」", asked["prompt"])
+        self.assertEqual(asked["task"], "签到任务")
         fp = asked["fingerprint"]
 
         # 模棱两可的回复不能代替用户决定
@@ -377,9 +380,12 @@ class TestChatApproval(AccTestCase):
         out = self.run_acc("approval", "reply", "--id", "AP-1", "--reply", "批准。", "--fingerprint", fp)
         self.assertIn("approved", out)
         self.assertIn("via chat", out)
+        self.assertIn("本次任务授权已生效", out)
         show = self.run_acc("approval", "show", "--id", "AP-1")
         self.assertIn("decided_by：user", show)
         self.assertIn("用户文字回复：批准", show)
+        self.assertIn("task：签到任务", show)
+        self.assertIn("executor act --approval AP-1", show)
         events = self.run_acc("events", "--work", "W-1")
         self.assertIn("approval.asked", events)
         self.assertIn("approval.approved", events)
@@ -517,62 +523,129 @@ class TestMobileApprovalBridge(AccTestCase):
 
 
 class TestDesktopExecutor(AccTestCase):
-    def _ap(self, action, payload, risk="high", note="桌面执行器测试"):
-        payload_json = json.dumps(payload, ensure_ascii=False)
+    def _task(self, actions=None, max_actions=3, risk="high", task="桌面测试任务",
+              expires_at="2099-01-01T00:00:00+08:00", note="桌面执行器任务测试", expect=0):
+        policy = {"task": task}
+        if actions is not None:
+            policy["actions"] = actions
+        if max_actions is not None:
+            policy["max_actions"] = max_actions
+        payload_json = json.dumps(policy, ensure_ascii=False)
         out = self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
-                           "--requested-by", "workbuddy-2", "--action", action, "--scope", "sora:desktop",
-                           "--payload", payload_json, "--risk", risk,
-                           "--expires-at", "2099-01-01T00:00:00+08:00", "--note", note)
+                           "--requested-by", "workbuddy-2", "--action", "desktop.task",
+                           "--scope", "sora:desktop", "--payload", payload_json, "--risk", risk,
+                           "--expires-at", expires_at, "--note", note, expect=expect)
+        if expect:
+            return out
         apid = out.split("已提交审批 ", 1)[1].split("：", 1)[0]
         conn = sqlite3.connect(self.db)
         fp = conn.execute("SELECT fingerprint FROM approvals WHERE id=?", (apid,)).fetchone()[0]
         conn.close()
         return apid, fp
 
-    def test_payload_fingerprint_enrollment_and_user_only_gate(self):
+    def test_task_policy_fingerprint_enrollment_and_gates(self):
         self.seed_agents()
         self.make_work()
         self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
         self.run_acc("executor", "enroll", "--node", "sora", expect=1)  # 必须 --confirm-pc
         self.run_acc("executor", "serve", "--once", expect=1)  # 未授权不能执行
 
-        ap1, fp1 = self._ap("desktop.click", {"x": 10, "y": 20}, risk="medium")
-        ap2, fp2 = self._ap("desktop.click", {"x": 10, "y": 21})
-        self.assertNotEqual(fp1, fp2, "payload 必须参与动作指纹；坐标变化应导致指纹不同")
+        ap1, fp1 = self._task(actions=["desktop.screenshot", "desktop.click"], max_actions=3, risk="medium")
+        ap2, fp2 = self._task(actions=["desktop.screenshot", "desktop.click"], max_actions=2)
+        self.assertNotEqual(fp1, fp2, "任务策略（含 max_actions）必须参与指纹")
         show = self.run_acc("approval", "show", "--id", ap1)
-        self.assertIn('"x":10', show)
-        self.assertIn("payload", show)
+        self.assertIn("task：桌面测试任务", show)
+        self.assertIn("最多执行：3 个动作", show)
+        self.assertIn("desktop.screenshot, desktop.click", show)
+
+        # 旧式单动作桌面授权被拒绝，必须按任务申请
+        out = self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
+                           "--requested-by", "workbuddy-2", "--action", "desktop.click",
+                           "--scope", "sora:desktop", "--payload", '{"x":1,"y":2}', expect=1)
+        self.assertIn("desktop.task", out)
+        # 非法策略被拒绝
+        self.assertIn("max_actions", self._task(max_actions=101, expect=1))
+        self.assertIn("白名单", self._task(actions=["desktop.rm_rf"], expect=1))
 
         self.run_acc("executor", "enroll", "--node", "sora", "--confirm-pc")
         self.assertIn("已授权 Node sora", self.run_acc("executor", "status"))
 
-        # 即使 reviewer Agent 批准了 desktop.*，执行器也只接受 user 批准且不能消费审批
+        # reviewer Agent 批准任务也不能放行；必须 user 本人批准
         self.run_acc("approval", "decide", "--id", ap1, "--decision", "approve", "--by", "doubao",
                      "--fingerprint", fp1)
+        out = self.run_acc("executor", "act", "--approval", ap1, "--action", "desktop.screenshot",
+                           "--payload", '{"region":[0,0,320,200]}', expect=1)
+        self.assertIn("只能由 user 本人批准", out)
         out = self.run_acc("executor", "serve", "--once", "--workdir", str(Path(self.tmp.name) / "out"))
         self.assertIn("只能由 user 本人批准", out)
-        show = self.run_acc("approval", "show", "--id", ap1)
-        self.assertIn("approved", show)
-        self.assertNotIn("consumed_at", show)
 
-        # 手动篡改 payload 后指纹失配，执行器拒绝执行
+        ap_user, fp_user = self._task(actions=["desktop.screenshot", "desktop.click"], max_actions=3,
+                                      task="用户批准的任务")
+        self.run_acc("approval", "decide", "--id", ap_user, "--decision", "approve", "--by", "user",
+                     "--fingerprint", fp_user)
+        queued = json.loads(self.run_acc("executor", "act", "--approval", ap_user, "--action", "desktop.screenshot",
+                                         "--payload", '{"region":[0,0,320,200]}', "--format", "json"))
+        self.assertEqual(queued["status"], "queued")
+        self.assertEqual(queued["action"], "desktop.screenshot")
+
+        # 任务内未授权动作 / 非法参数被拒绝，且不占用额度
+        out = self.run_acc("executor", "act", "--approval", ap_user, "--action", "desktop.press_key",
+                           "--payload", '{"keys":"enter"}', expect=1)
+        self.assertIn("不在本次任务授权范围内", out)
+        out = self.run_acc("executor", "act", "--approval", ap_user, "--action", "desktop.click",
+                           "--payload", '{}', expect=1)
+        self.assertIn("整数 x", out)
+        self.assertIn("共 1/3（排队 1", self.run_acc("approval", "show", "--id", ap_user))
+
+        # 篡改任务策略后指纹失配，拒绝排队
         self.run_acc("approval", "decide", "--id", ap2, "--decision", "approve", "--by", "user",
                      "--fingerprint", fp2)
         conn = sqlite3.connect(self.db)
-        conn.execute("UPDATE approvals SET payload='{\"x\":999,\"y\":999}' WHERE id=?", (ap2,))
+        conn.execute("UPDATE approvals SET payload=? WHERE id=?",
+                     (json.dumps({"task": "被篡改的任务", "actions": ["desktop.screenshot"], "max_actions": 3},
+                                 ensure_ascii=False), ap2))
         conn.commit()
         conn.close()
-        out = self.run_acc("executor", "serve", "--once", "--workdir", str(Path(self.tmp.name) / "out"))
+        out = self.run_acc("executor", "act", "--approval", ap2, "--action", "desktop.screenshot",
+                           "--payload", '{}', expect=1)
         self.assertIn("指纹", out)
+
+        # 手动结束任务：取消排队动作，之后不能再排队
+        out = self.run_acc("approval", "close", "--id", ap_user, "--reason", "测试结束")
+        self.assertIn("取消排队动作 1 条", out)
+        show = self.run_acc("approval", "show", "--id", ap_user)
+        self.assertIn("任务授权关闭", show)
+        self.assertIn("测试结束", show)
+        out = self.run_acc("executor", "act", "--approval", ap_user, "--action", "desktop.screenshot",
+                           "--payload", '{}', expect=1)
+        self.assertIn("任务授权已关闭", out)
+
+        # 任务过期：自动落为 expired 并取消排队动作
+        ap3, fp3 = self._task(actions=["desktop.screenshot"], max_actions=1)
+        self.run_acc("approval", "decide", "--id", ap3, "--decision", "approve", "--by", "user",
+                     "--fingerprint", fp3)
+        self.run_acc("executor", "act", "--approval", ap3, "--action", "desktop.screenshot", "--payload", '{}')
         conn = sqlite3.connect(self.db)
-        self.assertIsNone(conn.execute("SELECT consumed_at FROM approvals WHERE id=?", (ap2,)).fetchone()[0])
+        conn.execute("UPDATE approvals SET expires_at='2000-01-01T00:00:00Z' WHERE id=?", (ap3,))
+        conn.commit()
         conn.close()
+        self.run_acc("executor", "status")
+        show = self.run_acc("approval", "show", "--id", ap3)
+        self.assertIn("[expired]", show)
+        self.assertIn("授权已过期", show)
+        conn = sqlite3.connect(self.db)
+        status = conn.execute("SELECT status FROM executor_runs WHERE approval_id=?", (ap3,)).fetchone()[0]
+        conn.close()
+        self.assertEqual(status, "cancelled")
 
         self.run_acc("executor", "revoke")
         self.run_acc("executor", "serve", "--once", expect=1)
+        out = self.run_acc("executor", "act", "--approval", ap3, "--action", "desktop.screenshot",
+                           "--payload", '{}', expect=1)
+        self.assertIn("PC 一次性授权", out)
 
     @unittest.skipUnless(os.name == "nt", "桌面截图只在 Windows 本机测试")
-    def test_real_screenshot_approval_executes_once(self):
+    def test_task_approval_covers_multiple_actions_and_auto_closes(self):
         try:
             import PIL  # noqa: F401
         except ImportError:
@@ -581,22 +654,39 @@ class TestDesktopExecutor(AccTestCase):
         self.make_work()
         self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
         self.run_acc("executor", "enroll", "--node", "sora", "--confirm-pc")
-        apid, fp = self._ap("desktop.screenshot", {"region": [0, 0, 320, 200]})
+        apid, fp = self._task(actions=["desktop.screenshot"], max_actions=2, task="连续截图任务")
         self.run_acc("approval", "decide", "--id", apid, "--decision", "approve", "--by", "user",
                      "--fingerprint", fp)
         outdir = Path(self.tmp.name) / "out"
+
+        # 同一任务授权内连续两个动作：无需再次请求用户批准
+        self.run_acc("executor", "act", "--approval", apid, "--action", "desktop.screenshot",
+                     "--payload", '{"region":[0,0,320,200]}')
         out = self.run_acc("executor", "serve", "--once", "--workdir", str(outdir))
         self.assertIn("成功", out)
-        pngs = list(outdir.glob("*.png"))
-        self.assertEqual(len(pngs), 1)
-        self.assertGreater(pngs[0].stat().st_size, 100)
+        self.assertEqual(len(list(outdir.glob("*.png"))), 1)
         show = self.run_acc("approval", "show", "--id", apid)
-        self.assertIn("consumed_at", show)
-        self.assertIn("一次性批准已使用", show)
-        # 第二次 --once 不应再次执行（审批已消费）
+        self.assertIn("共 1/2", show)
+        self.assertNotIn("任务授权关闭", show)
+        self.assertIn("进度=1/2", self.run_acc("executor", "status"))
+
+        self.run_acc("executor", "act", "--approval", apid, "--action", "desktop.screenshot",
+                     "--payload", '{"region":[0,0,320,200]}')
+        out = self.run_acc("executor", "serve", "--once", "--workdir", str(outdir))
+        self.assertIn("成功", out)
+        self.assertIn("已自动关闭", out)
+        self.assertEqual(len(list(outdir.glob("*.png"))), 2)
+        show = self.run_acc("approval", "show", "--id", apid)
+        self.assertIn("共 2/2", show)
+        self.assertIn("达到任务授权动作上限（2）", show)
+
+        # 达到上限并自动关闭后，不能再排队，也不会重复执行
+        out = self.run_acc("executor", "act", "--approval", apid, "--action", "desktop.screenshot",
+                           "--payload", '{}', expect=1)
+        self.assertIn("任务授权已关闭", out)
         out2 = self.run_acc("executor", "serve", "--once", "--workdir", str(outdir))
         self.assertNotIn("成功", out2)
-        self.assertEqual(len(list(outdir.glob("*.png"))), 1)
+        self.assertEqual(len(list(outdir.glob("*.png"))), 2)
 
 
 class TestMigration(AccTestCase):

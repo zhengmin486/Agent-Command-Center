@@ -5,7 +5,7 @@ description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的�
 
 # Agent Command Center（ACC v0.5）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，之后每个 `desktop.*` 动作仍需手机逐次审批，由本机执行器直接操作 Windows 键鼠（不依赖豆包宿主的设备授权弹窗）。它不替你做规划、编码或审查。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，桌面授权按**一次任务**申请（`desktop.task`，一次任务一次会话文字批准），任务内白名单动作由本机执行器自动执行（不依赖豆包宿主的设备授权弹窗）。它不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令/工具、把结果用人话讲清楚。
 
 ## 本机入口、远程 MCP 入口与授权方式（会话审批 / 移动审批桥）
@@ -18,7 +18,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 - **移动审批桥（v0.4，备选，本机 HTTP）**：`acc bridge serve --host 0.0.0.0 --port 8766` 提供手机 H5 审批页；`acc approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766` 为 `pending` 审批签发单次、短时、绑定动作指纹的签名链接。链接只发给本人（手机/人），**不得回传给发起请求的 Agent，不得加入 MCP 工具**；打开链接只展示，点击“批准”才调用与 CLI 相同的决定逻辑（`decided_by=user`，`via=mobile`）。
 - 远程连接方式：本机 Supergateway 把 `acc_mcp.py`（stdio）转成 Streamable HTTP，宿主用官方 MCP Client + Bearer token 连接；`acc_host.py` 是宿主替身/排障客户端。
 - 远程入口的安全边界：只监听私有网络/回环，默认 `127.0.0.1`；token 是共享密钥；不得把完整 CLI、任意 shell、`agent wake-config` 或 `events` 全量日志暴露给远程宿主；远程审批同样受角色、风险、指纹、过期和一次性消费约束。CLI 独有的 `session/attempt/artifact/work accept` 等操作仍需回到本机或由本机协调层执行。移动审批桥的签名链接也不等于设备身份；跨公网仍需 TLS/私有网络/设备配对。
-- **PC 本地桌面执行器（v0.5）**：PC 本机运行 `acc executor enroll --node sora --confirm-pc` 一次性授权；之后每个 `desktop.screenshot / desktop.click / desktop.type_text / desktop.press_key` 动作默认由 Agent 在会话里向用户逐次请求文字批准（备选：手机审批链接）（参数写入 `--payload` JSON，参与动作指纹，必须 `risk=high` 由 user 批准）；PC 运行 `acc executor serve` 轮询并执行已批准未消费的审批。这是 ACC 自己在 PC 上的执行通道，**不绕过宿主权限**，也不执行任意 shell；只允许白名单动作。
+- **PC 本地桌面执行器（v0.5）**：PC 本机运行 `acc executor enroll --node sora --confirm-pc` 一次性授权；之后桌面授权按**一次任务**申请 `acc approval request --action desktop.task --payload '{"task":"...","actions":[...],"max_actions":N}'`（策略参与动作指纹，必须 `risk=high` 由 user 批准；旧的单动作 `desktop.*` 审批请求会被拒绝），默认在会话里用 `approval ask/reply` 向用户请求一次文字批准（备选：手机审批链接）。批准后任务内白名单动作由 Agent 用 `acc executor act --approval AP-x --action desktop.* --payload ...` 排队，PC 上的 `acc executor serve` 自动执行；任务授权不因单个动作被消费，结束用 `acc approval close` 关闭、默认 30 分钟过期、达到 `max_actions` 自动关闭。这是 ACC 自己在 PC 上的执行通道，**不绕过宿主权限**，也不执行任意 shell；只允许白名单动作。
 
 ## 位置与数据库
 
@@ -39,9 +39,9 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
    - `acc approval request` 只**发起**审批，不代表已批准；
    - 默认走**会话审批**：`approval ask` → 用户文字回复「批准/拒绝」→ `approval reply --reply <原话>`；`approval reply` 只接受明确的批准/拒绝，不得替用户推断或编造回复；只有用户本人明确授权时才可调用 `approval decide --by user`；
   - 非 user 的 `approval decide` 只能由 role=reviewer/both 的 Agent 执行；请求方 `requested_by` 与目标 Agent 不能自批；`risk=high` 只能由 `user` 决定；
-   - 审批绑定动作指纹（work/attempt/agent/action/scope/risk/expires_at；v0.5 起有 `payload` 时也绑定规范化 JSON 参数），批准**一次性消费**，不能复用到别的动作或下一次唤醒。
+   - 审批绑定动作指纹（work/attempt/agent/action/scope/risk/expires_at；v0.5 起有 `payload` 时也绑定规范化 JSON 参数）。一般审批一次性消费；`desktop.task` 任务授权对任务内多个白名单动作有效，受动作白名单、`max_actions`、有效期与 `approval close` 约束，不能复用到别的任务。
    - v0.4：`acc approval link` 生成的是“本人手机审批链接”，**只能发给本人**，不得回传给发起请求的 Agent；链接单次使用、短时有效、绑定同一动作指纹；不要把链接写进普通事件/日志。
-   - v0.5：`desktop.*` 动作必须带 `--payload`，且只能由 `user` 批准（Agent 不能代批高风险）；`executor enroll --confirm-pc` 只能由用户在 PC 本机执行，`executor serve` 只执行已批准、未过期、未消费且用户批准的白名单动作；不得给执行器加任意 shell 动作。
+   - v0.5：`desktop.task` 必须带策略 `--payload`（只含 `task / actions / max_actions`），且只能由 `user` 批准（Agent 不能代批高风险）；`executor enroll --confirm-pc` 只能由用户在 PC 本机执行；`executor act` 只排队、`executor serve` 只执行已批准、未关闭、未过期、`decided_by=user`、指纹匹配、作用域属于当前 Node 且在白名单与任务策略内的动作；不得给执行器加任意 shell 动作。
 7. **唤醒受控（v0.2）**：`acc wake` 默认只生成计划；`--execute` 必须同时满足：已批准且未消费的 `--approval`、Agent 声明 `wake` 能力、用户配置的 `wake_command`、Node 在线、配额可用。请求方不能内联传入命令；不要绕过审批直接启动其他 Agent。
 8. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
 9. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
@@ -60,13 +60,16 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 | 节点心跳 / 绑定 Agent | `acc node heartbeat --id sora [--status online\|offline\|disabled]`；`acc node bind --node sora --agent <id>` |
 | 查看节点 | `acc node list` / `acc node show --id sora` |
 | 发起审批（绑定动作指纹） | `acc approval request --work W-1 --agent <被授权 Agent> [--requested-by <请求宿主>] --action "wake:workbuddy-2" --scope "work:W-1" [--payload '{"x":100,"y":200}'] [--risk low\|medium\|high] [--expires-at ISO] [--attempt A-1 --fence 1]` |
+| 发起桌面任务授权 | `acc approval request --work W-1 --agent <被授权 Agent> --requested-by <请求宿主> --action desktop.task --scope sora:desktop --payload '{"task":"...","actions":["desktop.click","desktop.screenshot"],"max_actions":10}' --risk high [--expires-at ISO]` |
 | 发起会话授权请求（默认） | `acc approval ask --id AP-6 [--format json]`；把输出的【ACC 授权请求】原样发给用户，等待文字回复「批准」或「拒绝」 |
 | 按用户文字回复记账 | `acc approval reply --id AP-6 --reply "批准" --fingerprint <fp>`；只接受用户明确文字回复，原话写入 decision_note（via=chat, decided_by=user） |
+| 结束任务授权 | `acc approval close --id AP-6 --reason "任务完成"`；取消该任务排队中的动作，之后不能再排队 |
 | 查看/手工决定审批 | `acc approval list --work W-1 --status pending`；`acc approval show --id AP-1`；仅本人明确授权时：`acc approval decide --id AP-1 --decision approve\|reject --by user [--fingerprint <fp>]` |
 | 签发手机审批链接（仅本机 CLI） | `acc approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766 [--ttl 60]`；只发给本人，不回传请求方 Agent |
 | 启动手机审批桥 | `acc bridge serve --host 0.0.0.0 --port 8766`（仅可信局域网；默认 127.0.0.1） |
 | PC 一次性授权本地执行器（仅本机） | `acc executor enroll --node sora --confirm-pc`；撤销：`acc executor revoke`；查看：`acc executor status` |
-| 运行 PC 本地桌面执行器 | `acc executor serve [--once] [--workdir prototype/.acc-executor]`；只执行已批准、未消费、`decided_by=user` 的 `desktop.*` |
+| 任务内动作排队 | `acc executor act --approval AP-6 --action desktop.click --payload '{"x":100,"y":200}'`；只排队，由执行器自动执行 |
+| 运行 PC 本地桌面执行器 | `acc executor serve [--once] [--workdir prototype/.acc-executor]`；自动执行已批准 `desktop.task` 下排队且通过白名单/上限/有效期校验的动作 |
 | 唤醒计划 / 执行 | `acc wake --agent <id> [--work W-1]`（只计划）；`acc wake --agent <id> --work W-1 --approval AP-1 --execute`；`acc wake --list [--work W-1]` |
 | 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao` |
 | 登记会话（用户自开的 External） | `acc session register --agent <id> --title "..." --managed-by user` |
