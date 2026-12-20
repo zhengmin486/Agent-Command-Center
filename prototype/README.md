@@ -1,8 +1,8 @@
-# ACC v0.7 原型——能力边界矩阵 + Agent 失效接续闭环 + 旧 Attempt 栅栏 + 资源/流量度量
+# ACC v0.8 原型——Agent 两层能力：默认宿主驱动层 + 可选独立 API Agent 层（叠加 v0.7 能力边界矩阵、失效接续、资源/流量度量）
 
-这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
+这是 ACC 的纵向薄片：**默认确定性、宿主驱动层零 LLM、零 API Key、本地 SQLite、事件日志为真相源**；v0.8 起另有一个**显式启用**的独立 API Agent 层（`acc agent run`，使用用户配置的 OpenAI 兼容 API，不需要其他宿主）。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。v0.7 按议题 #2 增加 **能力边界矩阵（四层分开、默认 unknown、supported 需证据）**、**Agent 失效检测与接续闭环**（`attempt watch/heartbeat/monitor/diagnose`、`incident`、约束/决策/快照交接、verify 证据门、`continuity report`）与 **资源/流量/模型调用成本度量**（`metrics sample/report`、Core `traffic_counters`/`poll_interval_s`）；新增受控测试执行器 `acc_worker.py` 与 `demo_v07.py` 真实跑通闭环，并明确其不是原生商业 Agent；Sora 本机 Claude Code `--live` 探测未登录（no_credential），原生 Session 控制仍 unknown。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。v0.7 按议题 #2 增加 **能力边界矩阵（四层分开、默认 unknown、supported 需证据）**、**Agent 失效检测与接续闭环**（`attempt watch/heartbeat/monitor/diagnose`、`incident`、约束/决策/快照交接、verify 证据门、`continuity report`）与 **资源/流量/模型调用成本度量**（`metrics sample/report`、Core `traffic_counters`/`poll_interval_s`）；新增受控测试执行器 `acc_worker.py` 与 `demo_v07.py` 真实跑通闭环，并明确其不是原生商业 Agent；Sora 本机 Claude Code `--live` 探测未登录（no_credential），原生 Session 控制仍 unknown。v0.8 把 Agent 能力分成两层：**宿主驱动层（默认）**由豆包等宿主经 Skill/MCP/CLI 驱动归一内核（零模型调用、不需要 API Key）；**独立 API Agent 层（显式启用）**由 `acc agent run --prompt ...` 用用户配置的 OpenAI 兼容 API 直接运行最小 Agent loop，默认 `acc-standalone`，只能调用 10 个窄工具白名单（只读查询、工作项登记、发起 pending 审批、归属自己的 Attempt 进度/产物登记），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；`agent_runs`/`model_calls` 审计、`metrics report` 动态统计 token，API Key 只从环境变量读取、不落库不打印；详见 `docs/AGENT_LAYERS.md` 与 `trials/v08-agent-layers-2026-12-21/REPORT.md`（端到端用本机假 OpenAI 兼容服务，未用真实外部 API 凭据联调）。
 
 > v0.3 的 MCP 远程入口只在本机回环 `127.0.0.1` + 官方 MCP Client 替身上验证过；v0.4 的移动审批桥在本机 HTTP + 浏览器/脚本客户端上验证；v0.6 的 Core↔Node 已通过 **Pinggy raw TCP 临时隧道**（60 分钟租约）完成云主机↔Sora 的 mTLS 配对、心跳、远程白名单截图、撤销与自动重连实测。尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口，也没有移动端 UI/真实宿主 App；Pinggy 免费隧道地址会变，不能当作生产入口。
 
@@ -10,7 +10,8 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 
 | 文件 | 作用 |
 |---|---|
-| `acc.py` | 内核 + CLI（单文件，Python 3 标准库，无第三方依赖；自动迁移 v0 / v0.1 旧库） |
+| `acc.py` | 内核 + CLI（单文件，Python 3 标准库，无第三方依赖；自动迁移 v0 / v0.1 旧库；v0.8 新表 `agent_runs`/`model_calls` 与 `agent layers/run`） |
+| `acc_agent_runtime.py` | v0.8 两层能力运行时：`agent layers` 配置/状态、OpenAI 兼容 Chat Completions 最小 Agent loop、10 工具白名单（子进程复用 `acc.py`）、Attempt 归属校验、API Key 脱敏与 `agent_runs`/`model_calls` 审计 |
 | `acc_core.py` | v0.6 Core 中继：HTTPS + mTLS、私有 CA/服务器证书初始化、一次性配对码、客户端证书签发/撤销、Node API（health/pair/node me/heartbeat/poll/result） |
 | `acc_node_agent.py` | v0.6 Node 主动出站：`node pair`（`--confirm-pc`）、`node agent`（心跳/轮询/本地白名单复检/执行/回传）、`node remote-status` |
 | `acc_supervise.py` | v0.6 跨平台进程守护薄壳：指数退避重启、日志/pid、退出码 2 不重启、SIGTERM 清理子进程 |
@@ -24,7 +25,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2–v0.7 端到端回归测试（标准库 unittest，25 个用例；新增 `TestContinuity` 6 个：能力矩阵/证据、真实 probe 与 no_credential、进程/心跳/session 检测与 incident、handoff 追问与 continuity 报告、metrics 零模型调用、demo_v07 端到端；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
+| `test_acc.py` | v0.2–v0.8 端到端回归测试（标准库 unittest，33 个用例：原 25 个 + `TestAgentLayers` 8 个：两层状态/密钥不打印、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、仅 pending 审批与进度/产物、Attempt 归属拒绝、缺配置零调用、HTTP 401 脱敏、max_steps；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
@@ -33,7 +34,11 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 ## 快速开始
 
 ```bash
-python3 prototype/test_acc.py                # 跑 v0.2–v0.7 回归测试（零第三方依赖）
+python3 prototype/test_acc.py                # 跑 v0.2–v0.8 回归测试（默认层零第三方依赖）
+python3 prototype/test_acc.py TestAgentLayers -v  # 只跑 v0.8 两层能力测试（本机假 OpenAI 兼容服务）
+python3 prototype/acc.py agent layers        # 查看宿主驱动层 / 独立 API Agent 层状态（不显示 key 值）
+# 独立 API 层（显式启用）：export ACC_API_KEY=... ACC_API_MODEL=... [ACC_API_BASE_URL=...]；未配置时直接报错且零模型调用
+python3 prototype/acc.py agent run --prompt "查看 W-1 当前状态" --work W-1 --format json
 python3 prototype/demo_v07.py --root <空目录> --report <报告.md>  # 跑 v0.7 端到端接续演示并生成报告
 python3 -m pip install -r prototype/requirements.txt  # 仅 v0.3 MCP 壳需要
 python3 prototype/test_acc_mcp.py            # 跑 v0.3 MCP stdio 测试
@@ -199,6 +204,42 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 2026-12-21 用本机 `127.0.0.1:8765` + Supergateway + `acc_host.py` 走通了“节点心跳 → 创建工作项 → 发起审批 → 用户批准 → 远程读取状态/接手包”的闭环，并以 WorkBuddy 每日签到作为真实桌面任务；**用户实际检查确认两个 WorkBuddy 均未签到成功**，界面上的「今日已领取/已签到」文案不能当作到账凭证。详见 [`trials/workbuddy-checkin-2026-12-21/README.md`](../trials/workbuddy-checkin-2026-12-21/README.md)。
 
+## v0.8 新增：Agent 两层能力（宿主驱动层默认 + 可选独立 API Agent 层）
+
+对应 `docs/DECISIONS.md` DEC-029；设计与安全边界详见 [`docs/AGENT_LAYERS.md`](../docs/AGENT_LAYERS.md)，实测见 [`trials/v08-agent-layers-2026-12-21/REPORT.md`](../trials/v08-agent-layers-2026-12-21/REPORT.md)。
+
+### 1. 两层状态
+
+```bash
+acc agent layers [--format json] [--api-key-env ENV] [--model M] [--base-url URL]
+acc adapter matrix --format json   # 含 agent_layers 摘要，version=0.8
+```
+
+- **宿主驱动层 hosted（默认）**：豆包等宿主经 Skill / MCP / CLI 驱动 ACC；ACC 是确定性协调内核，不调用模型、不需要 API Key，模型成本归宿主。
+- **独立 API Agent 层 standalone_api（显式启用）**：`status=configured|unconfigured`；只显示 `api_key_present` 布尔值、模型、脱敏 `base_url`、环境变量名，不显示 key 值。
+
+### 2. 显式运行独立 API Agent
+
+```bash
+export ACC_API_KEY="..."               # 只从环境变量读取；CLI 不提供明文 --api-key 参数
+export ACC_API_MODEL="<模型名>"
+export ACC_API_BASE_URL="https://api.openai.com/v1"   # 可选；默认 OpenAI 兼容地址；HTTP 仅允许本机回环
+acc agent run --prompt "查看 W-1 当前状态，必要时发起审批请求" --work W-1 [--format json]
+acc agent run --prompt - --max-steps 6 --timeout 60 --agent acc-standalone
+```
+
+- 只有显式 `acc agent run` 才发起模型调用；未配置时非 0 退出、不写运行/调用记录。`--max-steps` 默认 6（1–20）；输出 JSON 含 `run_id/status/steps/model_calls/tool_calls/tokens/final/error`。
+- 独立 Agent 默认 `acc-standalone`（自动登记：`managed_by=acc`、`formats=api`、`role=executor`、`capabilities=unknown`，记 `agent.registered`）。
+- 工具白名单 10 个（子进程调用同一 `acc.py`，不直接写库）：`acc_status`、`acc_resume`、`acc_work_list`、`acc_agent_list`、`acc_approval_list`、`acc_handoff_show`、`acc_work_create`、`acc_approval_request`、`acc_attempt_progress`、`acc_attempt_artifact`。**不提供** `acc_approval_decide`、`acc_work_accept/reject`、`acc_artifact_verify`、`acc_executor_act`、`acc_wake`、`acc_agent_wake_config`、任意 shell；模型即使请求也会被运行时拒绝并记 `agent.tool_denied`。只能发起 pending 审批；进度/产物工具还要求 Attempt 归属当前独立 Agent（再叠加 fence 校验）。
+- 审计与计量：`agent_runs`（RUN-n：status=completed|failed|max_steps、steps、tool_calls、prompt/completion/total_tokens、脱敏 base_url、api_key_env、error、起止时间）与 `model_calls`（每次 HTTP 调用：status=ok|http_error|network_error|invalid_response、http_status、tokens、latency_ms、脱敏 error）；事件 `agent.registered`/`agent.run.started`/`agent.tool_called`/`agent.tool_denied`/`agent.run.completed`/`agent.run.failed`。API Key 不落库、不打印、不入事件；错误信息脱敏 key 与 `sk-*` 模式。
+- `acc metrics report` 从 `model_calls` 动态统计 `model_calls_total` 与 `token_usage_total`（无独立调用仍为 0），并输出 `standalone_runs`。
+
+### 3. 真实/模拟/未验证（v0.8）
+
+- **真实**：`acc agent layers` / `acc agent run` 本机运行时；真实子进程工具调用；SQLite 记录、事件、metrics 动态统计；真实 HTTP 客户端访问本机回环假服务（含 401 失败路径）与全库 key 扫描脱敏验证。
+- **受控模拟**：端到端测试的模型服务为测试内 `ThreadingHTTPServer` 假 OpenAI 兼容服务（脚本化 tool_call/final/401），**不是真实外部模型**；未用真实 API Key 联调。
+- **未验证**：真实外部 API 服务商兼容性/计费/流式；真实 key 配置下的端到端任务；多模型路由与预算上限。Sora 全量 33 tests OK / 1 skip（170.7s）。
+
 ## v0.7 新增：能力边界矩阵 + Agent 失效接续闭环 + 成本度量（议题 #2）
 
 对应 `docs/DECISIONS.md` DEC-028 与 `docs/ADAPTER_MATRIX.md`；实测报告见 [`trials/v07-continuity-2026-12-21/REPORT.md`](../trials/v07-continuity-2026-12-21/REPORT.md)。
@@ -254,7 +295,7 @@ acc metrics sample --component core|core-supervisor|node|node-supervisor --pid <
 acc metrics report [--format json]
 ```
 
-- `metrics report` 报告 `model_calls_total=0`、`token_usage_total=0`（ACC 内核不调用模型 API；外部 Agent 的模型消耗不计入 ACC 内置成本）；资源样本为跨平台进程累计 CPU 平均值（非瞬时）与 RSS；Core `traffic_counters` 按 UTC 小时桶累计请求数与 JSON payload 字节（不含 HTTP/TLS 头），并保存 Node 上报的 `poll_interval_s`。
+- v0.7 时 `metrics report` 报告 `model_calls_total=0`、`token_usage_total=0`；v0.8 改为从 `model_calls` 动态统计——默认宿主驱动层仍不调用模型，只有显式 `acc agent run` 的调用/token 才计入；外部宿主的模型消耗仍不计入 ACC。资源样本为跨平台进程累计 CPU 平均值（非瞬时）与 RSS；Core `traffic_counters` 按 UTC 小时桶累计请求数与 JSON payload 字节（不含 HTTP/TLS 头），并保存 Node 上报的 `poll_interval_s`。
 - v0.7 实测（详见 `trials/v07-continuity-2026-12-21/RESOURCE_COST.md`）：vm Core 26.0 MB / 运行 354s 平均 CPU 0.61%（冷启 78s 为 0.82%）；Core supervisor 8.6 MB / 0.04%；Sora Node 42.6 MB / 运行 319s 平均 CPU 0.60%（冷启 11.9s 为 3.01%）；Node supervisor 17.5 MB / 0.01%；2s 轮询实测约 0.56 请求/s、payload ≈110 B/s（≈0.40 MB/h，不含 TLS/HTTP 头）。
 
 ### 5. 真实/模拟/未验证（v0.7）
@@ -364,9 +405,9 @@ acc metrics report [--format json]
 
 ## 哪些是真实的，哪些是模拟的
 
-- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）；v0.7 的真实子进程终止/PID 探针/文件交接/独立验证演示、Core 流量计数与 `poll_interval_s` 上报、Claude Code `--live` 未登录探测（不存在外部 Agent 或 LLM 调用）。
-- **模拟/受控替身**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；演示脚本里的 Node 心跳是手工命令，演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行（v0.6 的真实跨网络 Node 见上，不在此模拟范围内）；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成；v0.7 的 `acc_worker.py` 是确定性受控测试执行器，演示中的 worker-a/worker-b 不是原生商业 Agent，不能据此宣称已接管 Claude Code/Codex/WorkBuddy 等真实会话。
-- 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；v0.6 证明真实跨网络 Core↔Node mTLS 与受控桌面执行可行；v0.7 证明 ACC 自身的四层边界声明、失效检测、交接/续接/验收证据门与耗时/成本度量在受控执行器上闭环可行。跨公网固定入口、真实手机宿主装载、原生商业 Agent Session 控制/接续仍需单独验证。
+- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）；v0.7 的真实子进程终止/PID 探针/文件交接/独立验证演示、Core 流量计数与 `poll_interval_s` 上报、Claude Code `--live` 未登录探测（不存在外部 Agent 或 LLM 调用）；v0.8 的两层状态/独立 Agent 工具循环/审计与 metrics 动态计数（端到端模型服务为本机假 OpenAI 兼容 HTTP 服务，不是真实外部模型）。
+- **模拟/受控替身**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；演示脚本里的 Node 心跳是手工命令，演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行（v0.6 的真实跨网络 Node 见上，不在此模拟范围内）；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成；v0.7 的 `acc_worker.py` 是确定性受控测试执行器，演示中的 worker-a/worker-b 不是原生商业 Agent，不能据此宣称已接管 Claude Code/Codex/WorkBuddy 等真实会话；v0.8 独立 API 层的端到端测试使用本机假 OpenAI 兼容服务，不冒充真实厂商 API 联调。
+- 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；v0.6 证明真实跨网络 Core↔Node mTLS 与受控桌面执行可行；v0.7 证明 ACC 自身的四层边界声明、失效检测、交接/续接/验收证据门与耗时/成本度量在受控执行器上闭环可行；v0.8 证明默认宿主层保持零模型调用，独立 API 层在同内核/白名单/审计约束下可独立完成只读查询、pending 审批发起与自有 Attempt 留痕（假 API 服务验证）。跨公网固定入口、真实手机宿主装载、原生商业 Agent Session 控制/接续、真实外部模型 API 兼容性仍需单独验证。
 
 ## 对应哪些决策
 
@@ -386,6 +427,7 @@ acc metrics report [--format json]
 | DEC-027 v0.6 常开部署 | `acc_core.py`（HTTPS/mTLS Core）、`acc_node_agent.py`（Node 主动出站 pair/agent）、`acc_supervise.py`（守护）、`deploy/`；任务级审批/白名单不变，截图等实测见 `deploy/README.md` |
 | DEC-022 v0.4 移动审批桥 | `acc bridge serve` 本地 HTTP H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>`；只在本机 CLI 签发，不加入 MCP 工具；审批后仍需 `wake --execute` 消费；设备配对/TLS/公网 relay 后置 |
 | DEC-028 v0.7 能力矩阵与接续闭环 | `acc_continuity.py` + `acc.py` 包装：`adapter matrix/declare/probe`、`attempt watch/heartbeat/monitor/diagnose`、`incident`、handoff constraints/decisions/snapshot、verify 证据门、`continuity report`、metrics/traffic、`poll_interval_s`；`acc_worker.py` + `demo_v07.py` 真实受控闭环 |
+| DEC-029 v0.8 Agent 两层能力 | `acc_agent_runtime.py` + `acc.py`：`agent layers`、`agent run`（OpenAI 兼容 API 最小 Agent loop + 10 工具白名单 + Attempt 归属校验 + API Key 脱敏）；`agent_runs`/`model_calls` 审计；`metrics report` 动态 token 计数；`adapter matrix` 附 `agent_layers`；默认宿主驱动层仍零模型调用 |
 
 ## 设计细节：为什么用 `--fence` 而不是“最后写入获胜”
 
@@ -401,6 +443,7 @@ acc metrics report [--format json]
 - **失效信号半自动**：v0.7 已有 PID 探针、心跳超时、session closed 与 incident 分类，但无磁盘级持久化轮询守护（`attempt monitor` 是一次性扫描），也未采真人对照交接样本；交接耗时是秒级精度。
 - **只验证受控测试执行器**：`acc_worker.py` 是确定性脚本（零 LLM），不是外部 Agent；不能把 `demo_v07.py` 的 accepted 当作原生商业 Agent 能力证据。
 - **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。
+- **独立 API Agent 层只验证到本机假服务**：v0.8 未使用真实外部模型 API 凭据联调，不保证各家 OpenAI 兼容实现差异（工具调用格式/流式/计费）；独立层不自动拆分/调度工作项、不自动批准，尚无预算上限/多模型路由；真实外部 API 联调列为后续。
 - **还没有自动失效信号**：免费套餐下 WorkBuddy 是 External，失效信号靠用户粘贴或宿主 Agent 按 `SKILL.md` 主动调用。
 - **事件日志仍非完整事件溯源**：是“带事件日志的本地状态管理”，尚无全量重放重建投影。
 - 数据库暂为单文件 SQLite，未做并发/迁移版本表。

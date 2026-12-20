@@ -1,6 +1,7 @@
-# ACC v0.7 能力边界与 Adapter 矩阵（议题 #2 P0）
+# ACC v0.8 能力边界与 Adapter 矩阵（议题 #2 P0；v0.8 附 Agent 两层能力）
 
 > 更新：2026-12-21。原则：**默认 unknown；只有真实接口/探测有证据才声明 supported；unsupported 表示明确不支持；降级路径必须说清楚，不把人工/脚本桥接包装成“自动接续”。**
+> v0.8 补充：Agent 能力分两层——默认**宿主驱动层**（豆包等宿主经 Skill/MCP/CLI 驱动 ACC，零模型调用、不需要 API Key）与显式启用的**独立 API Agent 层**（`acc agent run`，OpenAI 兼容 API + 10 工具白名单，默认 `acc-standalone`，`managed_by=acc`、`formats=api`、`capabilities=unknown`）。`acc adapter matrix` 新增 `agent_layers` 摘要（version=0.8）；独立层只是 ACC 内部受控的 API Agent，不是原生商业 Agent，也不改变本矩阵四层的 unknown 状态。详见 `docs/AGENT_LAYERS.md`。
 
 ## 四层严格分开
 

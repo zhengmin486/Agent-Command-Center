@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.7 端到端回归测试（标准库 unittest，不依赖第三方包）。"""
+"""ACC v0.8 端到端回归测试（标准库 unittest，不依赖第三方包）。"""
 from __future__ import annotations
 
 import json
@@ -13,8 +13,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1000,7 +1002,7 @@ class TestContinuity(AccTestCase):
     def test_adapter_capability_matrix_defaults_and_required_evidence(self):
         self.seed_agents()
         m = json.loads(self.run_acc("adapter", "matrix", "--format", "json"))
-        self.assertEqual(m["version"], "0.7")
+        self.assertEqual(m["version"], "0.8")
         self.assertIn("node_remote", m)
         self.assertIn("acc_kernel_handoff", m)
         for aid in ("doubao", "workbuddy-1"):
@@ -1207,6 +1209,390 @@ class TestContinuity(AccTestCase):
         md = report.read_text(encoding="utf-8")
         self.assertIn("人工对照样本", md)
         self.assertIn("重复劳动检查", md)
+
+
+class _FakeOpenAIHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+
+    def _send(self, status, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        srv = self.server
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = {}
+        auth = self.headers.get("Authorization") or ""
+        srv.requests.append({"path": self.path, "authorization": auth, "body": body})
+        if srv.auth_error:
+            token = auth.replace("Bearer ", "")
+            self._send(401, {"error": {"message": f"invalid api key provided: {token}"}})
+            return
+        idx = srv.counter
+        srv.counter += 1
+        step = srv.script[min(idx, len(srv.script) - 1)] if srv.script else {"final": "ok"}
+        if "tool" in step:
+            name, args = step["tool"]
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call_{idx + 1}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }]}
+        else:
+            message = {"role": "assistant", "content": step.get("final", "")}
+        self._send(200, {
+            "id": "chatcmpl-test", "object": "chat.completion",
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "tool_calls" if "tool" in step else "stop"}],
+            "usage": step.get("usage", {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+        })
+
+
+class TestAgentLayers(AccTestCase):
+    def setUp(self):
+        super().setUp()
+        for key in list(self.env.keys()):
+            if key.startswith("ACC_API_"):
+                self.env.pop(key, None)
+
+    def _start_fake(self, script, auth_error=False):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAIHandler)
+        srv.script = script
+        srv.requests = []
+        srv.counter = 0
+        srv.auth_error = auth_error
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    def _api_env(self, base_url, key="sk-test-secret-123456", model="fake-model"):
+        env = self.env.copy()
+        env["ACC_API_BASE_URL"] = base_url
+        env["ACC_API_KEY"] = key
+        env["ACC_API_MODEL"] = model
+        return env
+
+    def _run(self, *args, env=None):
+        return subprocess.run([sys.executable, ACC, *args], env=env or self.env,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def _db(self):
+        conn = sqlite3.connect(self.db)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _assert_secret_not_stored(self, secret):
+        conn = self._db()
+        try:
+            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            for table in tables:
+                for row in conn.execute(f"SELECT * FROM {table}").fetchall():
+                    blob = " ".join(str(v) for v in tuple(row))
+                    self.assertNotIn(secret, blob, msg=f"API Key 泄漏到表 {table}: {blob[:300]}")
+        finally:
+            conn.close()
+
+    def test_layers_default_and_configured_never_print_key(self):
+        p = self._run("agent", "layers", "--format", "json")
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["version"], "0.8")
+        h = data["layers"]["hosted"]
+        s = data["layers"]["standalone_api"]
+        self.assertTrue(h["default"])
+        self.assertEqual(h["status"], "available")
+        self.assertFalse(h["api_key_required"])
+        self.assertEqual(s["status"], "unconfigured")
+        self.assertFalse(s["api_key_present"])
+        self.assertFalse(s["stores_api_key"] if "stores_api_key" in s else s["audit"]["stores_api_key"])
+        self.assertIn("acc_work_create", s["tool_whitelist"])
+        self.assertNotIn("acc_approval_decide", s["tool_whitelist"])
+        self.assertNotIn("acc_work_accept", s["tool_whitelist"])
+        self.assertNotIn("acc_artifact_verify", s["tool_whitelist"])
+
+        secret = "sk-test-secret-abcdef987654"
+        env = self._api_env("http://127.0.0.1:9/v1", key=secret)
+        p = self._run("agent", "layers", "--format", "json", env=env)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        self.assertNotIn(secret, p.stdout + p.stderr)
+        s2 = json.loads(p.stdout)["layers"]["standalone_api"]
+        self.assertEqual(s2["status"], "configured")
+        self.assertTrue(s2["api_key_present"])
+        self.assertEqual(s2["model"], "fake-model")
+        self.assertEqual(s2["base_url"], "http://127.0.0.1:9/v1")
+        self.assertEqual(s2["api_key_env"], "ACC_API_KEY")
+
+        # 非本机 HTTP 必须拒绝；CLI 层不泄露 key
+        env_bad = self._api_env("http://example.com/v1", key=secret)
+        p = self._run("agent", "layers", "--format", "json", env=env_bad)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        self.assertNotIn(secret, p.stdout + p.stderr)
+        s3 = json.loads(p.stdout)["layers"]["standalone_api"]
+        self.assertEqual(s3["status"], "unconfigured")
+        self.assertTrue(any("HTTPS" in m for m in s3["missing"]))
+        self.assertEqual(s3["base_url"], "http://example.com/v1")
+
+    def test_standalone_agent_tool_loop_audit_tokens_and_redaction(self):
+        self.seed_agents()
+        self.make_work(title="独立层巡检")
+        srv, base = self._start_fake([
+            {"tool": ("acc_status", {"work": "W-1"}), "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+            {"final": "已查询 W-1 状态：open。", "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}},
+        ])
+        secret = "sk-test-secret-loop-987654"
+        env = self._api_env(base, key=secret)
+        p = self._run("agent", "run", "--prompt", "看一下 W-1 当前状态", "--work", "W-1", "--format", "json", env=env)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        self.assertNotIn(secret, p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["version"], "0.8")
+        self.assertEqual(out["layer"], "standalone_api")
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["steps"], 2)
+        self.assertEqual(out["model_calls"], 2)
+        self.assertEqual(out["tool_calls"][0]["name"], "acc_status")
+        self.assertTrue(out["tool_calls"][0]["ok"])
+        self.assertEqual(out["tokens"], {"prompt": 22, "completion": 11, "total": 33})
+        self.assertIn("open", out["final"])
+
+        self.assertEqual(len(srv.requests), 2)
+        first = srv.requests[0]
+        self.assertEqual(first["path"], "/v1/chat/completions")
+        self.assertEqual(first["authorization"], f"Bearer {secret}")
+        self.assertEqual(first["body"]["model"], "fake-model")
+        tool_names = [t["function"]["name"] for t in first["body"]["tools"]]
+        for name in ("acc_status", "acc_resume", "acc_work_create", "acc_approval_request", "acc_attempt_progress"):
+            self.assertIn(name, tool_names)
+        for name in ("acc_approval_decide", "acc_work_accept", "acc_artifact_verify", "acc_wake", "executor_act"):
+            self.assertNotIn(name, tool_names)
+        # 第二次请求应带回工具结果
+        self.assertTrue(any(m.get("role") == "tool" and "W-1" in str(m.get("content")) for m in srv.requests[1]["body"]["messages"]))
+
+        conn = self._db()
+        try:
+            run = dict(conn.execute("SELECT * FROM agent_runs WHERE id=?", (out["run_id"],)).fetchone())
+            self.assertEqual(run["status"], "completed")
+            self.assertEqual(run["steps"], 2)
+            self.assertEqual(run["tool_calls"], 1)
+            self.assertEqual(run["total_tokens"], 33)
+            self.assertEqual(run["prompt_tokens"], 22)
+            self.assertEqual(run["completion_tokens"], 11)
+            self.assertEqual(run["api_key_env"], "ACC_API_KEY")
+            self.assertEqual(run["base_url"], base)
+            self.assertEqual(run["layer"], "standalone_api")
+            self.assertIsNotNone(run["ended_at"])
+            calls = [dict(r) for r in conn.execute("SELECT * FROM model_calls WHERE run_id=? ORDER BY id", (out["run_id"],))]
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(c["status"] == "ok" and c["http_status"] == 200 for c in calls))
+            self.assertEqual(sum(c["total_tokens"] for c in calls), 33)
+            events = [r[0] for r in conn.execute("SELECT type FROM events").fetchall()]
+            for ev in ("agent.registered", "agent.run.started", "agent.tool_called", "agent.run.completed"):
+                self.assertIn(ev, events)
+            self.assertIn("ACC 独立 Agent", self.run_acc("agent", "list"))
+            agent = dict(conn.execute("SELECT * FROM agents WHERE id='acc-standalone'").fetchone())
+            self.assertEqual(agent["managed_by"], "acc")
+            self.assertEqual(agent["formats"], "api")
+        finally:
+            conn.close()
+        self._assert_secret_not_stored(secret)
+        # 审计文本/JSON 与 metrics 动态统计
+        dump = self.run_acc("status", "--work", "W-1")
+        self.assertNotIn(secret, dump)
+        rep = json.loads(self.run_acc("metrics", "report", "--format", "json"))
+        self.assertEqual(rep["version"], "0.8")
+        self.assertEqual(rep["model_calls_total"], 2)
+        self.assertEqual(rep["token_usage_total"], 33)
+        self.assertEqual(rep["standalone_runs"][0]["status"], "completed")
+        matrix = json.loads(self._run("adapter", "matrix", "--format", "json", env=env).stdout)
+        self.assertEqual(matrix["version"], "0.8")
+        self.assertEqual(matrix["agent_layers"]["layers"]["hosted"]["status"], "available")
+        self.assertEqual(matrix["agent_layers"]["layers"]["standalone_api"]["status"], "configured")
+
+    def test_standalone_agent_forbidden_tool_denied_even_if_model_asks(self):
+        self.seed_agents()
+        self.make_work()
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
+                     "--action", "desktop.task", "--scope", "work:W-1", "--risk", "medium",
+                     "--payload", '{"task":"测试任务","actions":["desktop.screenshot"],"max_actions":1}')
+        srv, base = self._start_fake([
+            {"tool": ("acc_approval_decide", {"id": "AP-1", "decision": "approve"})},
+            {"tool": ("acc_work_accept", {"work": "W-1", "agent": "acc-standalone"})},
+            {"final": "这两个操作我无权执行，需要你本人决定。"},
+        ])
+        env = self._api_env(base)
+        p = self._run("agent", "run", "--prompt", "帮我批准 AP-1 并验收 W-1", "--format", "json", env=env)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["steps"], 3)
+        self.assertEqual(len(out["tool_calls"]), 2)
+        self.assertTrue(all(t["denied"] for t in out["tool_calls"]))
+        conn = self._db()
+        try:
+            ap = dict(conn.execute("SELECT * FROM approvals WHERE id='AP-1'").fetchone())
+            self.assertEqual(ap["status"], "pending")
+            self.assertIsNone(ap["decided_by"])
+            w = dict(conn.execute("SELECT * FROM work_items WHERE id='W-1'").fetchone())
+            self.assertNotEqual(w["status"], "done")
+            denied = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.tool_denied'").fetchone()[0]
+            self.assertGreaterEqual(denied, 2)
+            called = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.tool_called'").fetchone()[0]
+            self.assertEqual(called, 0)
+        finally:
+            conn.close()
+
+    def test_standalone_agent_can_only_request_pending_approval_and_report_progress(self):
+        self.seed_agents()
+        self.make_work(title="需要授权的任务")
+        self.run_acc("agent", "add", "--id", "acc-standalone", "--name", "ACC 独立 Agent",
+                     "--role", "executor", "--formats", "api", "--managed-by", "acc")
+        self.run_acc("session", "register", "--agent", "acc-standalone", "--title", "standalone")
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-1")
+        payload = json.dumps({"task": "整理桌面窗口并截图", "actions": ["desktop.screenshot"], "max_actions": 2}, ensure_ascii=False)
+        srv, base = self._start_fake([
+            {"tool": ("acc_approval_request", {"work": "W-1", "agent": "acc-standalone", "action": "desktop.task",
+                                               "scope": "work:W-1", "risk": "medium", "payload": payload,
+                                               "note": "由独立 Agent 发起请求，等待用户文字批准"})},
+            {"tool": ("acc_attempt_progress", {"attempt": "A-1", "fence": 1, "done": "已分析任务", "next": "等待审批"})},
+            {"tool": ("acc_attempt_artifact", {"attempt": "A-1", "fence": 1, "kind": "report",
+                                               "locator": "reports/analysis.md", "desc": "分析记录"})},
+            {"final": "已发起 pending 审批 AP-1，并记录进度和产物登记，等待你批准。"},
+        ])
+        env = self._api_env(base)
+        p = self._run("agent", "run", "--prompt", "申请桌面任务授权并记录进度", "--work", "W-1", "--format", "json", env=env)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["steps"], 4)
+        self.assertEqual([t["name"] for t in out["tool_calls"]],
+                         ["acc_approval_request", "acc_attempt_progress", "acc_attempt_artifact"])
+        self.assertTrue(all(t["ok"] for t in out["tool_calls"]))
+        conn = self._db()
+        try:
+            ap = dict(conn.execute("SELECT * FROM approvals WHERE id='AP-1'").fetchone())
+            self.assertEqual(ap["status"], "pending")
+            self.assertEqual(ap["requested_by"], "acc-standalone")
+            self.assertEqual(ap["agent_id"], "acc-standalone")
+            self.assertEqual(ap["action"], "desktop.task")
+            arts = [dict(r) for r in conn.execute("SELECT * FROM artifacts WHERE work_id='W-1'").fetchall()]
+            self.assertEqual(len(arts), 1)
+            self.assertEqual(arts[0]["verification"], "registered")
+            evs = [r[0] for r in conn.execute("SELECT type FROM events").fetchall()]
+            self.assertIn("approval.requested", evs)
+            self.assertIn("attempt.progress", evs)
+            self.assertIn("artifact.added", evs)
+            self.assertNotIn("approval.approved", evs)
+        finally:
+            conn.close()
+
+    def test_standalone_agent_cannot_touch_other_agents_attempt(self):
+        self.seed_agents()
+        self.make_work()
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1")
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-1")
+        srv, base = self._start_fake([
+            {"tool": ("acc_attempt_progress", {"attempt": "A-1", "fence": 1, "done": "越权写入"})},
+            {"tool": ("acc_attempt_artifact", {"attempt": "A-1", "fence": 1, "kind": "report", "locator": "forged.md"})},
+            {"final": "我无权更新其他 Agent 的 Attempt。"},
+        ])
+        env = self._api_env(base)
+        p = self._run("agent", "run", "--prompt", "把 A-1 标记为完成", "--format", "json", env=env)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(len(out["tool_calls"]), 2)
+        self.assertTrue(all(t["denied"] for t in out["tool_calls"]))
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0], 0)
+            reasons = [json.loads(r[0]).get("reason") for r in conn.execute(
+                "SELECT payload FROM events WHERE type='agent.tool_denied'").fetchall()]
+            self.assertEqual(reasons, ["attempt_not_owned", "attempt_not_owned"])
+            progress = conn.execute("SELECT COUNT(*) FROM events WHERE type='attempt.progress'").fetchone()[0]
+            self.assertEqual(progress, 0)
+        finally:
+            conn.close()
+
+    def test_standalone_agent_missing_config_makes_zero_model_calls(self):
+        env = self.env.copy()
+        env.pop("ACC_API_KEY", None)
+        env.pop("ACC_API_MODEL", None)
+        env.pop("ACC_API_BASE_URL", None)
+        p = self._run("agent", "run", "--prompt", "你好", env=env)
+        self.assertNotEqual(p.returncode, 0)
+        out = p.stdout + p.stderr
+        self.assertIn("未就绪", out)
+        self.assertIn("ACC_API_KEY", out)
+        if self.db.exists():
+            conn = self._db()
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0], 0)
+            finally:
+                conn.close()
+
+    def test_standalone_agent_http_401_fails_and_redacts_key(self):
+        srv, base = self._start_fake([], auth_error=True)
+        secret = "sk-leak-401-verysecret"
+        env = self._api_env(base, key=secret)
+        p = self._run("agent", "run", "--prompt", "测试失败路径", "--format", "json", env=env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn(secret, p.stdout + p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["status"], "failed")
+        self.assertIn("401", data["error"])
+        self.assertEqual(data["steps"], 1)
+        conn = self._db()
+        try:
+            run = dict(conn.execute("SELECT * FROM agent_runs WHERE id=?", (data["run_id"],)).fetchone())
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["total_tokens"], 0)
+            self.assertIn("401", run["error"])
+            calls = [dict(r) for r in conn.execute("SELECT * FROM model_calls WHERE run_id=?", (data["run_id"],)).fetchall()]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["status"], "http_error")
+            self.assertEqual(calls[0]["http_status"], 401)
+            self.assertEqual(calls[0]["total_tokens"], 0)
+            self.assertIn("401", calls[0]["error"])
+            failed = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.run.failed'").fetchone()[0]
+            self.assertEqual(failed, 1)
+            completed = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.run.completed'").fetchone()[0]
+            self.assertEqual(completed, 0)
+        finally:
+            conn.close()
+        self._assert_secret_not_stored(secret)
+
+    def test_standalone_agent_max_steps_is_enforced(self):
+        srv, base = self._start_fake([{"tool": ("acc_work_list", {})}])
+        env = self._api_env(base)
+        p = self._run("agent", "run", "--prompt", "一直查", "--max-steps", "2", "--format", "json", env=env)
+        self.assertNotEqual(p.returncode, 0)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["status"], "max_steps")
+        self.assertEqual(data["steps"], 2)
+        self.assertEqual(data["model_calls"], 2)
+        self.assertEqual(len(srv.requests), 2)
+        conn = self._db()
+        try:
+            run = dict(conn.execute("SELECT * FROM agent_runs WHERE id=?", (data["run_id"],)).fetchone())
+            self.assertEqual(run["status"], "max_steps")
+            self.assertEqual(run["steps"], 2)
+            self.assertEqual(run["tool_calls"], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM model_calls WHERE run_id=?", (data["run_id"],)).fetchone()[0], 2)
+            failed = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.run.failed'").fetchone()[0]
+            self.assertEqual(failed, 1)
+        finally:
+            conn.close()
 
 
 class TestMigration(AccTestCase):

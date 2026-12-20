@@ -52,7 +52,7 @@
 - [x] MCP Server v0（结构化入口）：`prototype/acc_mcp.py` 用官方 MCP Python SDK（stdio）暴露 10 个窄工具，内部调用同一 `acc.py` 内核；已有 stdio 回归测试。
 - [ ] 推送型通道 v0：宿主 Agent 主动写入 checkpoint（v0.1 已有 `attempt progress --done/--next/--blocked` 的结构化原型；自动/宿主集成待做）。
 - [ ] 记忆 v0：目标、约束、决策、交接摘要；区分事实 / 自述 / 推断 / 未知。
-- [ ] 明确不做：自建 LLM 循环 / 接付费 API 模型（DEC-017）。
+- [ ] 明确不做：默认自建 LLM 循环 / 接付费 API 模型（DEC-017）；v0.8 经 DEC-029 增设显式可选独立 API Agent 层（`acc agent run`），默认宿主层仍零模型调用、零 API Key。
 
 **指标（V0.1 即埋点）**：首次有效修改成本（接手到第一次有效文件修改的耗时/额度）、ACC 净开销、重复劳动率、误接管率、交接包追问数、额度耗尽后的平均恢复耗时。按 DEC-018，先只在一个真实接续场景 + 一组人工对照里采集最小指标，不做全量基准。
 
@@ -79,6 +79,7 @@
 - [x] v0.5 PC 本地桌面执行器原型：`acc executor enroll --confirm-pc`（PC 一次授权）+ `acc approval request --action desktop.task --payload`（任务策略绑定指纹）+ `acc executor act`（任务内白名单动作排队）+ `acc executor serve`（自动执行白名单 `desktop.screenshot/click/type_text/press_key`）；任务授权需 user 批准、默认 30 分钟过期、可 `approval close` 提前关闭、达到 `max_actions` 自动关闭；在 SORA 本机验证截图/点击/中文输入/操作后截图；不绕过豆包宿主权限弹窗，改为 ACC 自己的受控执行通道。
 - [x] v0.5.1 本机 Agent 应用盘点：`acc agent discover` 参考 CC Switch / OpenAgents registry / ACP Registry，只读探测 Windows 注册表、进程、PATH 与配置目录，并在 Sora `trial.db` 幂等登记 14 个本地 Agent 应用（豆包、WorkBuddy、WorkBuddy AI、TRAE CN、Cursor、Qoder、Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot）；能力保持 unknown，不自动配置 wake，后续逐项接真实 Adapter。
 - [x] v0.7 能力边界与失效接续闭环（DEC-028，对应议题 #2）：`adapter matrix/declare/probe` 分开 Node 远程执行 / 原生 Agent 接入 / Session 控制 / 跨 Agent 交接四层，默认 unknown，supported 必须附真实证据；`attempt watch/heartbeat/monitor/diagnose` 基于 PID/心跳/session/Node 在线度检测 Agent 失效，网络/ACC 自身故障只记 `incident` 不归咎 Agent；`handoff prepare` 支持约束/决策/快照，验收要求至少一个 verified 产物，`continuity report` 汇总失效→交接→验收耗时/人工介入/追问/重复劳动；Core 记录 `poll_interval_s` 与请求/流量计数，`metrics sample/report` 跨平台采样资源并如实报告零模型调用；受控测试适配器 `acc_worker.py` + `demo_v07.py` 真实跑通闭环（并明确不是原生商业 Agent）；Sora 本机 Claude Code `--live` 因未登录 no_credential，原生 Session 控制保持 unknown。证据：`trials/v07-continuity-2026-12-21/`、`docs/ADAPTER_MATRIX.md`。
+- [x] v0.8 Agent 两层能力（DEC-029）：保留默认宿主驱动层（豆包等宿主经 Skill/MCP/CLI 驱动 ACC，零 LLM、零 API Key）；新增可选独立 API Agent 层 `acc agent layers` / `acc agent run --prompt ...`（OpenAI 兼容 Chat Completions，`ACC_API_BASE_URL`/`ACC_API_KEY`/`ACC_API_MODEL` 或 CLI 覆盖，API Key 只从环境变量读取、不落库不打印）；独立层复用同内核 CLI 的 10 个窄工具白名单（只读查询、工作项登记、发起 pending 审批、归属当前 Agent 的 Attempt 进度/产物登记），拒绝审批决定/验收/产物核验/桌面执行/唤醒/任意 shell 与越权 Attempt；新增 `agent_runs`/`model_calls` 审计与 metrics 动态模型/Token 计数；测试用本机假 OpenAI 兼容服务完成端到端，未使用真实外部 API 凭据联调。证据：`docs/AGENT_LAYERS.md`、`trials/v08-agent-layers-2026-12-21/REPORT.md`。
 - [ ] 云主机 Agent 作为值守控制方：定时巡检、日志汇总；受同一套审批/fence/actor 审计约束，不能自批高风险审批或自验。
 - [ ] 真实审批/适配桥接：优先接 ACP `session/request_permission`（Codex CLI 等）与 OpenCode permission reply；再评估 MCP elicitation/审批扩展。
 
@@ -89,7 +90,7 @@
 目标：让系统能持续观察目标推进情况，并在异常时采取合适行动。
 
 - [ ] 持久化运行循环（状态机 + 定时器 + 幂等 step）。
-- [ ] 无人值守巡检方案评估：优先“调度器 + 免费宿主 CLI 无头模式（`doubao -p`、`codex exec`）借脑”，不接付费 API（DEC-017）。
+- [ ] 无人值守巡检方案评估：优先“调度器 + 免费宿主 CLI 无头模式（`doubao -p`、`codex exec`）借脑”；默认不依赖付费 API，必要时可显式启用 v0.8 独立 API Agent 层（DEC-029，独立配置与预算限制仍待补）。
 - [ ] 停滞识别与异常分类（只信显式信号；V1 禁止纯时间阈值自动接管）。
 - [ ] 切换 / 接管决策与审批策略、风险分级。
 - [ ] 事件驱动恢复与状态重建。

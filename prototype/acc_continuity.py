@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.7 连续性与能力边界模块（议题 #2）。
+"""ACC v0.8 连续性与能力边界模块（v0.7 议题 #2；v0.8 接入两层能力状态与 model_calls 度量）。
 
 包含：
 - 四层能力边界矩阵与声明/探测（PC Node 远程执行 / 原生 Agent 接入 / Session 控制 / 跨 Agent 交接）。
@@ -176,9 +176,15 @@ def build_matrix(conn, only_agent=None):
             "credential_status": cred["status"] if cred else "",
             "note": "PC Node 远程白名单执行（desktop.*）；不是 Agent 原生 Session 接入",
         })
+    try:
+        runtime = kernel._import_v06("acc_agent_runtime")
+        agent_layers = runtime.build_layers(conn)
+    except Exception as exc:  # 能力矩阵不因可选层加载失败而不可用
+        agent_layers = {"error": str(exc)}
     return {
-        "version": "0.7",
+        "version": "0.8",
         "warning": "ACC 确定性内核支持交接机制；未声明能力默认 unknown，不宣称任意商业 Agent 已自动接续。",
+        "agent_layers": agent_layers,
         "layers": {k: {"label": v, "capabilities": CAPABILITY_CATALOG.get(k, {})} for k, v in LAYER_LABELS.items()},
         "node_remote": {
             "executor_enrolled_node": kernel._setting_get(conn, "executor_enrolled_node") or "",
@@ -206,8 +212,18 @@ def cmd_adapter_matrix(args):
         if args.format == "json":
             print(json.dumps(m, ensure_ascii=False, indent=2))
             return
-        print("ACC v0.7 能力边界矩阵（四层严格分开；未声明=unknown）")
+        print("ACC v0.8 能力边界矩阵（四层严格分开；未声明=unknown）")
         print("!" * 62)
+        print("Agent 运行两层（详见 acc agent layers）")
+        al = m.get("agent_layers", {})
+        if isinstance(al.get("layers"), dict):
+            h = al["layers"].get("hosted", {})
+            s = al["layers"].get("standalone_api", {})
+            print(f"  - 宿主驱动层（默认）: {h.get('status', '-')}（零模型调用；模型成本归宿主）")
+            print(f"  - 独立 API 层: {s.get('status', '-')}（显式 acc agent run；base={s.get('base_url') or '-'} "
+                  f"model={s.get('model') or '-'} key_present={s.get('api_key_present')}）")
+        else:
+            print(f"  - （两层配置读取失败：{al.get('error', 'unknown')}）")
         print("层1 PC Node 远程执行（不等于 Agent Session 接入）")
         print(f"  executor_enrolled_node: {m['node_remote']['executor_enrolled_node'] or '（无）'}")
         if not m["node_remote"]["nodes"]:
@@ -806,11 +822,20 @@ def cmd_metrics_report(args):
         ).fetchall():
             traffic.append(dict(r))
         nodes = [dict(r) for r in conn.execute("SELECT id, status, poll_interval_s, last_seen_at FROM nodes ORDER BY id").fetchall()]
+        model_calls_total = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0]
+        token_usage_total = conn.execute("SELECT COALESCE(SUM(total_tokens), 0) FROM model_calls").fetchone()[0]
+        standalone_runs = [dict(r) for r in conn.execute(
+            "SELECT status, COUNT(*) AS n, COALESCE(SUM(steps),0) AS steps, COALESCE(SUM(tool_calls),0) AS tool_calls,"
+            " COALESCE(SUM(total_tokens),0) AS tokens FROM agent_runs GROUP BY status ORDER BY status"
+        ).fetchall()]
         out = {
-            "version": "0.7",
-            "model_calls_total": 0,
-            "token_usage_total": 0,
-            "model_policy_note": "ACC v0.7 内核不调用任何模型 API；model/token 成本来自外部 Agent，不由 ACC 产生。",
+            "version": "0.8",
+            "model_calls_total": model_calls_total,
+            "token_usage_total": token_usage_total,
+            "model_policy_note": ("ACC v0.8 宿主驱动层默认不调用任何模型 API；仅显式运行独立 API 层"
+                                  "（acc agent run）时调用用户配置的 OpenAI 兼容 API，调用/token 记入 model_calls，"
+                                  "不保存 API Key；未调用时计数为 0。"),
+            "standalone_runs": standalone_runs,
             "resource_samples": samples,
             "resource_samples_count": total_samples,
             "traffic": traffic,
@@ -821,8 +846,12 @@ def cmd_metrics_report(args):
         if args.format == "json":
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return
-        print("ACC v0.7 成本/流量报告")
-        print(f"  模型调用：{out['model_calls_total']}（{out['model_policy_note']}）")
+        print("ACC v0.8 成本/流量报告")
+        print(f"  模型调用：{out['model_calls_total']}  tokens={out['token_usage_total']}（{out['model_policy_note']}）")
+        if standalone_runs:
+            for r in standalone_runs:
+                print(f"  独立 API 运行 [{r['status']}]: 次数={r['n']} steps={r['steps']} "
+                      f"tool_calls={r['tool_calls']} tokens={r['tokens']}")
         if not samples:
             print("  进程资源：尚无采样（acc metrics sample --component core|node --pid <pid>）")
         for c, s in samples.items():
@@ -834,7 +863,8 @@ def cmd_metrics_report(args):
         for n in nodes:
             print(f"  Node {n['id']}: status={n['status']} poll_interval_s={n['poll_interval_s']} last_seen={n['last_seen_at']}")
         interesting = ["node.heartbeat", "node.connected", "attempt.failed", "failure.detected", "handoff.prepared",
-                       "handoff.delivered", "handoff.acknowledged", "handoff.verified", "work.accepted"]
+                       "handoff.delivered", "handoff.acknowledged", "handoff.verified", "work.accepted",
+                       "agent.run.completed", "agent.run.failed", "agent.tool_called", "agent.tool_denied"]
         for k in interesting:
             if k in events:
                 print(f"  事件 {k}: {events[k]}")
@@ -923,7 +953,7 @@ def build_continuity_report(conn, work_id):
 
     resumed_at = takeover["started_at"] if takeover else None
     report = {
-        "version": "0.7",
+        "version": "0.8",
         "work": work_id,
         "work_status": w["status"],
         "goal": w["goal"],

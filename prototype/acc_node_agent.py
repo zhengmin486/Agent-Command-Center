@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.7 Sora Node 主动出站 Agent（不监听任何入站端口；上报轮询间隔供成本度量）。
+"""ACC v0.8 Sora Node 主动出站 Agent（不监听任何入站端口；复用 v0.7 轮询流量度量）。
 
 职责：
 - `acc node pair`：在 PC 本机显式 `--confirm-pc`，用 Core 一次性配对码换取 mTLS 客户端证书；
@@ -291,7 +291,7 @@ def cmd_node_agent(args):
                 "capabilities": list(kernel.EXECUTOR_ACTIONS),
                 "meta": {
                     "platform": state.get("platform", ""),
-                    "version": "0.7",
+                    "version": "0.8",
                     "pc_confirmed": True,
                     "poll_interval_s": interval,
                 },

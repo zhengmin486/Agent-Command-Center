@@ -80,6 +80,8 @@ Agent 面是“操作协调系统的那个智能体”。按 DEC-017，它采用
 
 **自主性从哪里来**：不需要自建模型。若 Phase 3 需要无人值守巡检，优先评估“调度器 + 免费宿主 CLI 无头模式（如 `doubao -p`、`codex exec`）借脑”——由宿主 CLI 的模型执行 ACC Skill，仍零 API Key；只有在借脑不可行且用户明确接受付费时，才重新评估自带模型。
 
+**v0.8 两层补充（DEC-029，修订 DEC-017 的旧裁决）**：默认仍是上面的宿主驱动层（Embedded，Skill + MCP，ACC 自身不调用模型）；新增显式可选的**独立 API Agent 层**（`acc agent run`）：ACC 用用户环境变量配置的 OpenAI 兼容 API 运行最小 Agent loop，默认 `acc-standalone`，工具仅限 10 个白名单（只读查询、工作项登记、发起 pending 审批、归属当前 Agent 的 Attempt 进度/产物登记），审批决定/验收/核验/桌面执行/唤醒/任意 shell 均不开放；模型调用与 token 记入 `model_calls`/`agent_runs`，API Key 不落库不打印。详见 `docs/AGENT_LAYERS.md`。
+
 **Skill 的已知局限**（由 MCP 与工作台补位）：触发依赖模型判断、每条命令可能要宿主过权限审批、输出是文本而非类型化结构。
 
 面向免费套餐的宿主机形态（待实测确认）：豆包工作「自定义连接器」（MCP，HTTP / STDIO）；TRAE（桌面端，免费版支持 Skills / MCP / 自定义智能体）。

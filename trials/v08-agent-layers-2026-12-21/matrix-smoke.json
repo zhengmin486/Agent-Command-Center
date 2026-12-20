@@ -1,0 +1,128 @@
+{
+  "version": "0.8",
+  "warning": "ACC 确定性内核支持交接机制；未声明能力默认 unknown，不宣称任意商业 Agent 已自动接续。",
+  "agent_layers": {
+    "version": "0.8",
+    "layers": {
+      "hosted": {
+        "id": "hosted",
+        "label": "宿主驱动层（默认）",
+        "status": "available",
+        "default": true,
+        "who_drives": "豆包等宿主 Agent 通过 Skill / MCP / CLI 调用 ACC",
+        "entry_points": [
+          "Skill (prototype/SKILL.md)",
+          "MCP (prototype/acc_mcp.py)",
+          "CLI (prototype/acc.py)"
+        ],
+        "acc_role": "确定性协调内核（零 LLM、零 API Key）",
+        "api_key_required": false,
+        "model_cost_owner": "宿主 Agent",
+        "note": "ACC 不调用模型；状态/审批/交接/验收由宿主驱动并经内核约束。"
+      },
+      "standalone_api": {
+        "id": "standalone_api",
+        "label": "独立 API Agent 层（显式启用）",
+        "status": "unconfigured",
+        "default": false,
+        "who_drives": "ACC 内置最小 Agent loop 直接调用用户配置的 OpenAI 兼容 API",
+        "entry_points": [
+          "acc agent run --prompt ..."
+        ],
+        "acc_role": "独立 Agent（同内核 + 窄工具白名单 + 审计/计量）",
+        "api_key_required": true,
+        "api_key_env": "ACC_API_KEY",
+        "api_key_present": false,
+        "provider": "openai-compatible",
+        "base_url": "https://api.openai.com/v1",
+        "model": "",
+        "missing": [
+          "未设置 API Key（环境变量 ACC_API_KEY）",
+          "未设置模型（--model 或环境变量 ACC_API_MODEL）"
+        ],
+        "model_cost_owner": "ACC 独立 API 层（记录在 model_calls，不保存 API Key）",
+        "tool_whitelist": [
+          "acc_status",
+          "acc_resume",
+          "acc_work_list",
+          "acc_agent_list",
+          "acc_approval_list",
+          "acc_handoff_show",
+          "acc_work_create",
+          "acc_approval_request",
+          "acc_attempt_progress",
+          "acc_attempt_artifact"
+        ],
+        "forbidden": [
+          "acc_approval_decide",
+          "acc_work_accept",
+          "acc_work_reject",
+          "acc_artifact_verify",
+          "acc_executor_act",
+          "acc_wake",
+          "acc_agent_wake_config",
+          "shell/任意命令"
+        ],
+        "audit": {
+          "tables": [
+            "agent_runs",
+            "model_calls",
+            "events"
+          ],
+          "stores_api_key": false
+        },
+        "note": "只有显式执行 acc agent run 才会调用模型；批准/验收/核验/桌面执行不在工具权限内。"
+      }
+    },
+    "recent_runs": []
+  },
+  "layers": {
+    "node_remote": {
+      "label": "层1 PC Node 远程执行（不等于 Agent Session 接入）",
+      "capabilities": {}
+    },
+    "agent_integration": {
+      "label": "层2 原生 Agent 接入",
+      "capabilities": {
+        "discover": "发现本机 Agent 应用/可执行文件/配置目录（只读）",
+        "session.list": "列出该 Agent 的原生会话",
+        "session.read": "读取指定原生会话的状态/消息/结果",
+        "session.send": "向已有原生会话发送消息/指令",
+        "session.resume": "按会话 ID 恢复原生会话",
+        "session.cancel": "中断/取消运行中的原生会话",
+        "result.read": "读取任务结果/最终回复/模型用量"
+      }
+    },
+    "session_control": {
+      "label": "层3 Session 控制",
+      "capabilities": {
+        "start": "启动一个新的受控 Agent 会话/进程",
+        "resume": "从已保存会话或交接包继续执行",
+        "cancel": "取消/终止运行中的会话",
+        "read_status": "读取运行状态/退出码/心跳",
+        "send_message": "向运行中的会话发送消息"
+      }
+    },
+    "handoff": {
+      "label": "层4 跨 Agent 交接",
+      "capabilities": {
+        "receive": "能读取 ACC 交接包/接手入口",
+        "continue": "能基于交接包继续未完成工作",
+        "verify_handoff": "能独立验证交接后的产物"
+      }
+    }
+  },
+  "node_remote": {
+    "executor_enrolled_node": "",
+    "nodes": []
+  },
+  "acc_kernel_handoff": {
+    "prepare": "supported（确定性内核，测试覆盖）",
+    "deliver": "supported（确定性内核，测试覆盖）",
+    "ack": "supported（确定性内核，测试覆盖）",
+    "verify": "supported（确定性内核；有交接包时需已核验产物）",
+    "resume_render": "supported（确定性内核）",
+    "note": "机制支持不代表目标 Agent 能自主读取/接续；目标 Agent 需声明 handoff.receive/continue。"
+  },
+  "agents": {}
+}

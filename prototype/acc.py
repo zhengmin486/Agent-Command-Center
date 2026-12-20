@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""ACC v0.7 —— 连续性与能力边界版：v0.6 常开部署之上，正视 Agent 失效接续闭环（议题 #2）。
+"""ACC v0.8 —— Agent 两层能力版：v0.7 连续性与能力边界之上，把 Agent 能力拆成
+宿主驱动层（默认，豆包等宿主通过 Skill / MCP / CLI 驱动 ACC）与可选独立 API 层
+（显式 `acc agent run` 时由 ACC 调用用户配置的 OpenAI 兼容 API，独立作为 Agent 运行，不需要其他宿主）。
 
 设计要点（对应 docs/DECISIONS.md）：
-- 确定性内核 + 零 LLM：不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017）。
+- 确定性内核 + 默认零 LLM：宿主驱动层不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017 / DEC-029）。
 - 单内核、多入口：本 CLI 即内核；SKILL.md / MCP 壳复用同一组命令（DEC-017）。
 - 事件日志是唯一真相源（events 表只追加）；其余表是投影。
 - Attempt 带 fence（= 该工作项内的第几次尝试）；旧 fence 的写入被拒绝（DEC-014）。
@@ -21,6 +23,9 @@
   看护的是 Agent 执行进程与心跳（不是只守 Core/Node 服务进程）；`incident` 记录网络/ACC 服务故障，
   不归咎 Agent；有交接包时验收必须至少有一个 `verified` 产物；`metrics` / `continuity report`
   量化资源、流量、人工介入与接续耗时。受限测试执行器见 acc_worker.py + demo_v07.py（不冒充原生商业 Agent）。
+- v0.8 Agent 两层（DEC-029）：`acc agent layers` 展示宿主驱动层（默认，零模型调用）与独立 API 层
+  （显式 `acc agent run`，OpenAI 兼容 Chat Completions，窄工具白名单，同内核审批/fence/审计）。
+  API Key 只从环境变量读取、不入库不打印；调用/token 记入 model_calls；不能批准审批/验收/核验产物/桌面执行。
 """
 from __future__ import annotations
 
@@ -304,6 +309,43 @@ CREATE TABLE IF NOT EXISTS traffic_counters (
   bytes_in INTEGER DEFAULT 0,
   bytes_out INTEGER DEFAULT 0,
   PRIMARY KEY(bucket, node_id)
+);
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id TEXT PRIMARY KEY,                     -- 独立 API Agent 一次运行（RUN-n）
+  ts TEXT,
+  agent_id TEXT NOT NULL,
+  work_id TEXT,
+  layer TEXT DEFAULT 'standalone_api',     -- 仅独立 API 层写此表；宿主驱动层不调用模型
+  provider TEXT,
+  model TEXT,
+  base_url TEXT,                           -- 去掉 userinfo/query 的展示地址，不含 API Key
+  api_key_env TEXT,                         -- 环境变量名，不存 key 值
+  status TEXT DEFAULT 'running',           -- running / completed / failed / max_steps
+  steps INTEGER DEFAULT 0,                 -- 模型调用轮数
+  tool_calls INTEGER DEFAULT 0,             -- 工具调用次数
+  prompt_tokens INTEGER DEFAULT 0,
+  completion_tokens INTEGER DEFAULT 0,
+  total_tokens INTEGER DEFAULT 0,
+  final_text TEXT,
+  error TEXT,
+  started_at TEXT,
+  ended_at TEXT
+);
+CREATE TABLE IF NOT EXISTS model_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT,
+  ts TEXT,
+  provider TEXT,
+  model TEXT,
+  base_url TEXT,
+  purpose TEXT DEFAULT 'chat.completions',
+  status TEXT,                             -- ok / http_error / network_error / invalid_response
+  http_status INTEGER,
+  prompt_tokens INTEGER DEFAULT 0,
+  completion_tokens INTEGER DEFAULT 0,
+  total_tokens INTEGER DEFAULT 0,
+  latency_ms INTEGER,
+  error TEXT                                -- 已脱敏；永不存 API Key
 );
 """
 
@@ -3314,20 +3356,33 @@ def cmd_handoff_question(args):
 
 
 # --------------------------------------------------------------------------- #
+# v0.8 Agent 两层能力命令入口（实现见 acc_agent_runtime.py）
+# --------------------------------------------------------------------------- #
+
+
+def cmd_agent_layers(args):
+    _import_v06("acc_agent_runtime").cmd_agent_layers(args)
+
+
+def cmd_agent_run(args):
+    _import_v06("acc_agent_runtime").cmd_agent_run(args)
+
+
+# --------------------------------------------------------------------------- #
 # 参数解析
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.7 — 连续性与能力边界版（v0.6 云主机 Core 中继 + Sora Node 主动出站 + 四层能力矩阵 / Agent 失效看护 / 交接验收证据门 / 资源与流量度量；确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.8 — Agent 两层能力版（宿主驱动层默认零 LLM + 可选独立 API Agent 层；叠加 v0.7 四层能力矩阵 / 失效看护 / 交接证据门 / 成本度量）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
 
     # agent
-    pa = sub.add_parser("agent", help="Agent 登记与能力/配额状态").add_subparsers(dest="sub", required=True)
+    pa = sub.add_parser("agent", help="Agent 登记、两层能力与配额状态").add_subparsers(dest="sub", required=True)
     x = pa.add_parser("add"); x.add_argument("--id", required=True); x.add_argument("--name", required=True)
     x.add_argument("--product", default=""); x.add_argument("--plan", default="free")
-    x.add_argument("--managed-by", default="host", choices=["host", "user"])
+    x.add_argument("--managed-by", default="host", choices=["host", "user", "acc"])
     x.add_argument("--formats", default="skill"); x.add_argument("--role", default="executor", choices=["executor", "reviewer", "both"])
     x.add_argument("--capabilities", default="unknown", help="默认 unknown；验证后再声明，如 observe,resume,wake")
     x.add_argument("--node", default=None, help="绑定执行节点（先 acc node register）")
@@ -3351,6 +3406,23 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--json", action="store_true", help="输出 JSON")
     x.add_argument("--snapshot", default=None, help="从探测快照 JSON 读取（离线测试/复核；不访问本机）")
     x.set_defaults(func=cmd_agent_discover)
+    x = pa.add_parser("layers", help="查看 Agent 两层能力：宿主驱动层（默认）/ 独立 API 层（显式启用）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.add_argument("--api-key-env", default=None, help="API Key 所在环境变量名（默认 ACC_API_KEY；不读取也不打印值）")
+    x.add_argument("--model", default=None, help="覆盖 ACC_API_MODEL 的模型名")
+    x.add_argument("--base-url", default=None, help="覆盖 ACC_API_BASE_URL 的 OpenAI 兼容 API 基地址")
+    x.set_defaults(func=cmd_agent_layers)
+    x = pa.add_parser("run", help="显式运行独立 API Agent 层（OpenAI 兼容 API + 窄工具白名单；默认不调用模型）")
+    x.add_argument("--prompt", required=True, help="任务提示；传 - 从标准输入读取")
+    x.add_argument("--agent", default=None, help="独立 Agent ID（默认 acc-standalone；不存在则自动登记）")
+    x.add_argument("--work", default=None, help="可选工作项上下文（只记审计/事件与提示，不自动改状态）")
+    x.add_argument("--model", default=None, help="覆盖 ACC_API_MODEL 的模型名")
+    x.add_argument("--base-url", default=None, help="覆盖 ACC_API_BASE_URL 的 OpenAI 兼容 API 基地址")
+    x.add_argument("--api-key-env", default=None, help="API Key 所在环境变量名（默认 ACC_API_KEY）")
+    x.add_argument("--max-steps", type=int, default=6, help="最多模型调用轮数（1–20，默认 6）")
+    x.add_argument("--timeout", type=float, default=60, help="单次 API 调用超时秒数（默认 60）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_agent_run)
 
     # core：云主机常驻 Core 中继（HTTPS + mTLS + 一次性设备配对）
     pc = sub.add_parser("core", help="云主机常驻 ACC Core（HTTPS + mTLS 中继 / 设备配对 / 远程白名单动作下发）").add_subparsers(dest="sub", required=True)

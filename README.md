@@ -6,7 +6,7 @@
 
 Agent Command Center（ACC）协调多个独立 Agent、模型与执行会话，重点处理单个 Agent 难以独立解决的跨执行者问题，例如执行恢复、模型资源切换、会话接续和上下文交接。
 
-ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，零 LLM 调用）。
+ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层）。
 
 ACC 具有**双重身份**（DEC-010）：
 
@@ -15,7 +15,9 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.7：能力边界矩阵 + Agent 失效接续闭环 + 旧 Attempt 栅栏 + 资源/流量度量（叠加 v0.6 常开部署、桌面执行器、会话审批与 MCP 壳）](prototype/README.md)
+- [原型 ACC v0.8：Agent 两层能力（默认宿主驱动层 + 可选独立 API Agent 层；叠加 v0.7 能力边界矩阵、失效接续、资源/流量度量、v0.6 常开部署、桌面执行器、会话审批与 MCP 壳）](prototype/README.md)
+- [v0.8 Agent 两层能力设计（hosted 默认零模型调用 + 可选 standalone_api 白名单/审计/密钥卫生）](docs/AGENT_LAYERS.md)
+- [v0.8 实测与交付报告（2026-12-21，两层冒烟 + 本机假 OpenAI 兼容服务端到端 + Sora 全量 33 tests OK / 1 skip）](trials/v08-agent-layers-2026-12-21/REPORT.md)
 - [v0.7 能力边界与 Adapter 矩阵（四层分开、默认 unknown、证据规则）](docs/ADAPTER_MATRIX.md)
 - [v0.7 实测与交付报告（2026-12-21，受控测试执行器端到端闭环 + 原生 CLI 探测 + 资源流量）](trials/v07-continuity-2026-12-21/REPORT.md)
 - [v0.6 常开部署指南（云主机 Core / Sora Node / TLS 与配对 / 进程守护）](deploy/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
@@ -33,7 +35,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 当前讨论基线
 
-- **Agent 面（DEC-017）**：单内核、双入口——Agent Skill 与 MCP Server 并行（同一份工具 schema 生成 CLI 子命令与 MCP tools）；手动接 API 模型的独立 Agent 方向不列入路线图。
+- **Agent 面（DEC-017，经 DEC-029 修订）**：单内核、双层——第一层是默认的**宿主驱动层**（Skill + MCP + CLI，由豆包等宿主驱动，ACC 零模型调用、不需要 API Key）；第二层是显式启用的**独立 API Agent 层**（`acc agent run`，OpenAI 兼容 API + 窄工具白名单 + 同内核审批/fence/审计，不需要其他宿主；API Key 只从环境变量读取、不落库不打印）。
 - **免费套餐基线（DEC-016）**：所有被协调 Agent 与 ACC 自身按免费套餐权限设计——不假设付费/企业权益（TRAE CLI、OpenAPI、AI 同事等），ACC 不自备 LLM API Key；额度耗尽是常态。首批 Managed 目标为 Codex CLI（ChatGPT Free），豆包 CLI 视免费可用性而定，TRAE 降为 External-only（人工桥接 / Skill 推送）。
 - 外部 Agent（首批为 Codex CLI 与豆包工作（豆包 CLI）；TRAE、Cursor 随后）承担可独立完成的专业任务。
 - ACC 的核心资产是工作状态的持久化与失效转移，不重复外部 Agent 的规划与执行能力（DEC-009）。
@@ -46,6 +48,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v0.5 PC 本地桌面执行器（DEC-023 / DEC-024 / DEC-025）**：不模拟、不绕过豆包宿主设备权限弹窗；改为 PC 上一次性 `executor enroll --confirm-pc` 授权 ACC 本地执行器。桌面授权按**一次任务**申请（`approval request --action desktop.task --payload '{"task":"...","actions":[...],"max_actions":N}'`），默认用**会话审批**：Agent 发 `approval ask` 的授权请求，用户文字回复「批准/拒绝」，Agent 用 `approval reply` 记账（via=chat）。批准后任务内白名单动作由 `acc executor act --approval AP-x --action desktop.* --payload ...` 排队，`executor serve` 自动执行，任务授权不因单个动作被消费；任务可 `approval close` 提前关闭、默认 30 分钟过期、达到动作上限自动关闭。白名单仅 screenshot/click/type_text/press_key，不执行任意 shell，复用 pywinauto/Pillow/pywin32。
 - **v0.6 常开部署架构（DEC-027）**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继，私有 CA、一次性配对码、客户端证书指纹与撤销，SQLite 仍是唯一真相源）；Sora Node 运行 `acc node agent` 主动出站心跳/轮询/回传，不监听入站端口；远程桌面动作仍受 `desktop.task` 任务级批准、白名单、上限与有效期约束；`acc_supervise.py` 负责崩溃重启。已通过 Pinggy raw TCP 临时隧道完成跨云主机↔Sora 实测（配对、心跳、远程截图、自动关闭、杀进程自动重启重连、撤销 401）；生产固定入口建议 Tailscale/Headscale 或 frp，移动端 UI 仍待后续。
 - **v0.7 能力边界与失效接续（DEC-028，议题 #2）**：新增 `adapter matrix/declare/probe` 把 Node 远程执行、原生 Agent 接入、Session 控制、跨 Agent 交接四层分开（默认 unknown，supported 必须附证据）；`attempt watch/heartbeat/monitor/diagnose` 基于 PID/心跳/session/Node 在线度检出 Agent 失效并分类，网络/ACC 自身故障只记 `incident` 不归咎 Agent；`handoff prepare` 支持约束/决策/快照，`work accept`/`handoff verify` 要求至少一个 verified 产物，`continuity report` 汇总失效到验收的耗时/人工介入/追问/重复劳动；Core 记录 `poll_interval_s` 与请求/流量计数，`metrics sample/report` 跨平台采样资源并报告零模型调用；受控测试执行器 `acc_worker.py` + `demo_v07.py` 真实跑通闭环（明确不是原生商业 Agent）；Sora 本机 Claude Code `--live` 探测因未登录 `no_credential`，原生 Session 控制能力仍标 unknown。详见 `docs/ADAPTER_MATRIX.md` 与 `trials/v07-continuity-2026-12-21/`。
+- **v0.8 Agent 两层能力（DEC-029）**：`acc agent layers` 查看两层状态；默认宿主驱动层不调用模型；显式 `acc agent run --prompt ...` 才由 ACC 调用用户配置的 OpenAI 兼容 API（`ACC_API_BASE_URL`/`ACC_API_KEY`/`ACC_API_MODEL` 或 `--model`/`--base-url`/`--api-key-env`），默认 Agent `acc-standalone`，工具白名单 10 个（只读查询、工作项登记、发起 pending 审批、归属当前 Agent 的 Attempt 进度/登记产物），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；`agent_runs`/`model_calls`/events 审计、`metrics report` 动态统计 token 调用；API Key 不落库不打印。端到端验证用本机假 OpenAI 兼容服务，未使用真实外部 API 凭据联调（诚实边界见 `docs/AGENT_LAYERS.md` 与 `trials/v08-agent-layers-2026-12-21/REPORT.md`）。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。

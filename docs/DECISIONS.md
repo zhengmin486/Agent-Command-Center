@@ -80,13 +80,14 @@
 - 原因：用户当前不使用付费套餐；任何依赖付费或企业权益的设计在真实使用中不可运行。
 
 ### DEC-017：Agent 面采用“单内核、双入口”——Skill + MCP 并行，API 模型后置
-- 状态：Accepted（2026-12-20）
+- 状态：Accepted（2026-12-20；第 3/4 条经 DEC-029 修订——独立 API 层改为显式可选，默认宿主层仍零模型调用、零 API Key）
 - 背景：ACC 本体的形态有三个候选方向：① 手动接 API 模型（自建 LLM 循环的独立 Agent）；② 通过宿主 Agent 的 MCP 连接；③ 单纯的 Skill。
 - 决定：三者不是三选一，而是同一内核的不同外壳。
   1. **一个内核**：`acc` CLI + 本地存储（SQLite / 事件日志）+ 协调能力实现。工具的输入输出用**同一份 JSON schema**定义，由它生成 CLI 子命令与 MCP tools 两套壳，避免两条代码路径分叉。
   2. **两个 P0 入口并行**：**Agent Skill（SKILL.md + 脚本）**与 **MCP Server（stdio / HTTP）**。Skill 负责“何时想到 ACC、怎么调用、以什么格式汇报”；MCP 负责“结构化、类型化的工具调用”。按宿主能力选择：能装 Skill 且能跑命令的宿主（豆包 CLI、TRAE、Codex 等）优先 Skill（渐进披露、更省配额）；只能配连接器或需要类型化调用的宿主（豆包工作「自定义连接器」）走 MCP。
   3. **方向 ①（手动接 API 模型）不列入路线图**：它会自付 API Key（违反 DEC-016），且把 ACC 做成“又一个通用 Agent”（违反 DEC-009）。ACC 需要语义判断的两处（交接包措辞、歧义分类）由已“在场”的宿主模型顺手完成，或用确定性模板生成。
-  4. **自主性 ≠ 自建 API 模型**：若 Phase 3 需要无人值守巡检，优先评估“调度器 + 免费宿主 CLI 无头模式（如 `doubao -p`、`codex exec`）借脑”，仍不接付费 API；只有确认借脑不可行且用户明确接受付费时，才重新评估自带模型。
+  4. **自主性 ≠ 自建 API 模型**：若 Phase 3 需要无人值守巡检，优先评估“调度器 + 免费宿主 CLI 无头模式（如 `doubao -p`、`codex exec`）借脑”，仍不默认接付费 API；只有确认借脑不可行且用户明确接受付费时，才重新评估自带模型。
+  5. **v0.8 修订（DEC-029）**：用户明确要求把 Agent 能力分成两层——第一层仍是默认的宿主驱动层（Skill/MCP/CLI，零模型调用、不需要 API Key）；第二层是显式启用的独立 API Agent 层（`acc agent run`，OpenAI 兼容 API + 窄工具白名单 + 同内核审计/审批/fence）。第 3 条“不列入路线图”据此改为“不默认启用、不自动索要 API Key；仅显式 opt-in 时可作为独立 Agent 运行”。
 - 影响：DEC-013 中“Agent 面入口”的落地形态以此为准；ARCHITECTURE §3.2 已同步改写。
 - 原因：在免费套餐基线（DEC-016）下，Skill 与 MCP 都能做到零额外 Token、零 API Key，且覆盖不同宿主能力；API 模型是成本最高、与定位冲突最大、当前又非必需的方向。
 
@@ -223,6 +224,20 @@
   5. **端到端演示与诚实边界**：新增 `prototype/acc_worker.py` 受控测试执行器（纯本地脚本，零 LLM）与 `prototype/demo_v07.py`，真实跑通“worker-a 写 slugify → 被终止 → monitor 检出 process_exit → route → handoff prepare（含约束/决策/快照）→ worker-b 读 `.acc/resume.md`/`.acc/resume.json` ack 后只补 word_count → 独立验证脚本 `VERIFY_OK slugify=3/3 word_count=3/3` → 产物核验 → work accept → continuity report”。演示报告必须标注“受控测试执行器，不是原生商业 Agent”；Sora 本机 Claude Code `--live` 探测因未登录返回 `no_credential`、token=0，相关能力保持 unknown，不得宣称已接入原生商业 Agent Session。
 - 验证：`prototype/test_acc.py` 新增 `TestContinuity` 6 个用例；全量 25 用例在 Sora 实跑 **25 OK / 1 skip（131.6s，skip 为需系统 openssl 的 v0.6 用例）**，在云主机实跑 **25 OK / 1 skip（96.5s，skip 为仅 Windows 的桌面截图用例）**；真实端到端见 `trials/v07-continuity-2026-12-21/REPORT.md`（受控执行器，result=accepted，duplicate_work_avoided=true，manual_interventions_after_failure=0，handoff_questions=0）；能力矩阵与实测见 `docs/ADAPTER_MATRIX.md`；资源/流量见 `trials/v07-continuity-2026-12-21/RESOURCE_COST.md`。
 - 边界：原生商业 Agent Session 控制、session.list/read/send/resume/cancel、真实 ACP adapter 仍未知/未实现；人工交接对照样本未采集；固定入口 Tailscale/Headscale/frp 未真实部署，仍是 Pinggy 临时隧道；多 Node 执行器授权与 at-most-once 回传边界未变。
+
+### DEC-029：Agent 能力分成两层——宿主驱动层（默认）+ 可选独立 API Agent 层（v0.8）
+- 状态：Accepted（2026-12-21）
+- 背景：用户提出“把 Agent 能力分成两层：一层像现在这样由豆包作为宿主通过 Skill/MCP/CLI 驱动 ACC；另一层在必要时也可以接入 API，让 ACC 单独作为一个 Agent 使用，不需要其他宿主”。这是对 DEC-017“手动接 API 模型的独立 Agent 方向不列入路线图”的修订：默认宿主层仍然零 LLM、零 API Key，独立 API 层只作为显式 opt-in 的可选能力。
+- 决定：
+  1. **第一层 `hosted`（宿主驱动层，默认、常开可用）**：豆包等宿主 Agent 通过 `prototype/SKILL.md`、`acc_mcp.py` 或 CLI 驱动 ACC；ACC 充当确定性协调内核（登记、审批、fence、交接、验收、审计），自身不调用模型 API；模型成本归宿主。该层不要求 API Key。
+  2. **第二层 `standalone_api`（独立 API Agent 层，显式启用）**：新增 `prototype/acc_agent_runtime.py` 与 `acc agent run --prompt ...`；ACC 在自身进程内运行最小 Agent loop，直接调用用户配置的 OpenAI 兼容 Chat Completions API（`/chat/completions`），不需要豆包或其他宿主。只有显式执行 `acc agent run` 才发起模型调用；默认安装/启动/宿主层操作行为不变、不会触发任何模型调用。
+  3. **配置与密钥卫生**：配置来自环境变量 `ACC_API_BASE_URL`（默认 `https://api.openai.com/v1`）、`ACC_API_KEY`、`ACC_API_MODEL`；CLI 支持 `--api-key-env`（指定密钥所在环境变量名）、`--model`、`--base-url` 覆盖，不提供明文 `--api-key` 参数以免进入 shell 历史。API Key 只从环境变量读取，不写入 SQLite、不打印、不进入事件 payload；错误信息与审计日志中的 key 与 `sk-*` 模式会被脱敏。Base URL 必须 HTTPS；仅本机回环（`127.0.0.1`/`localhost`/`::1`）允许 HTTP 供本地测试/网关；拒绝内嵌凭据、查询参数与片段。
+  4. **独立层仍受同一内核约束**：`acc agent run` 默认为 `acc-standalone` 自动登记（`managed_by=acc`、`formats=api`、`role=executor`、`capabilities=unknown`；不冒充原生商业 Agent）；Agent loop 不直接写数据库，而是通过子进程调用 `acc.py` CLI 窄工具白名单：`acc_status`、`acc_resume`、`acc_work_list`、`acc_agent_list`、`acc_approval_list`、`acc_handoff_show`、`acc_work_create`、`acc_approval_request`、`acc_attempt_progress`、`acc_attempt_artifact`。**不提供**审批决定、工作项验收/退回、产物核验、桌面执行、唤醒/唤醒命令、任意 shell、事件全量或 MCP 工具管理；只能发起 pending 审批请求，等待用户/宿主决定。`acc_attempt_progress`/`acc_attempt_artifact` 还要求目标 Attempt 归属当前独立 Agent，再叠加内核 `fence` 校验；越权请求记 `agent.tool_denied`。
+  5. **审计与计量**：新增 `agent_runs`（RUN-n：layer/provider/model/脱敏 base_url/api_key_env/status=completed|failed|max_steps/steps/tool_calls/prompt,completion,total_tokens/final_text/error/起止时间）与 `model_calls`（每次 HTTP 调用的模型、脱敏 base_url、purpose、status=ok|http_error|network_error|invalid_response、http_status、tokens、latency_ms、脱敏 error）。事件：`agent.registered`、`agent.run.started`、`agent.tool_called`、`agent.tool_denied`、`agent.run.completed`/`agent.run.failed`。`acc metrics report` 改为从 `model_calls` 动态统计 `model_calls_total`/`token_usage_total`（无调用时仍为 0）并列出 `standalone_runs`。
+  6. **工具与状态入口**：`acc agent layers [--format json]` 只读展示两层状态（含 `api_key_present` 布尔值、模型、脱敏 base_url、环境变量名，不显示 key）；`acc adapter matrix` 增加 `agent_layers` 摘要（版本 0.8）。`acc agent add --managed-by` 扩展允许 `acc`。`--max-steps` 默认 6（范围 1–20），单次 HTTP 超时默认 60s（范围 1–600），工具输出截断 12000 字符。
+- 原因：宿主层保持“默认零成本、确定性、不绕过宿主权限”；独立层用同内核、同审批/fence/审计，把“ACC 自身作为 Agent”做成可审计、可限额、可降级的可选模式，而不是重写第二套协调系统。选择 OpenAI 兼容协议是覆盖面最广的最小实现；不引入第三方依赖（urllib + 标准库）。
+- 验证：`prototype/test_acc.py` 新增 `TestAgentLayers` 8 个用例，用标准库 `ThreadingHTTPServer` 起本机假 OpenAI 兼容服务，覆盖两层状态/密钥不打印、tool-call 循环与 token/audit、metrics 动态计数、白名单拒绝高权限工具、仅创建 pending 审批、Attempt 归属拒绝、缺配置零模型调用、HTTP 401 脱敏失败、`max_steps`。Sora 全量 **33 tests OK / 1 skip（170.7s，skip 为需系统 openssl 的 v0.6 用例）**；实测记录见 `trials/v08-agent-layers-2026-12-21/REPORT.md`。
+- 边界：仅在本机假 OpenAI 兼容服务上完成端到端验证，未使用真实外部 API 凭据联调，未验证各家厂商兼容差异（工具调用格式、流式、计费口径）；独立层不自动拆分/调度工作项，不代替宿主规划，不自动批准；API Key 轮换、配额/预算上限与多模型路由仍属后续。
 
 ## Proposed / Open
 
