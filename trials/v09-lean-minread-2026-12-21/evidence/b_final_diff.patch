@@ -1,0 +1,638 @@
+diff --git a/README.md b/README.md
+index 9a9cf45..f0fcb20 100644
+--- a/README.md
++++ b/README.md
+@@ -32,4 +32,43 @@ Behavior:
+ 
+ ## Implementation status
+ 
+-Skeleton only; the feature above is not implemented yet.
+\ No newline at end of file
++Implemented and tested. See the examples below.
++
++## Usage examples
++
++Filter lines by level (case-insensitive) and a case-sensitive substring, reading NDJSON from stdin:
++
++```
++printf '%s\n' \
++  '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"server started"}' \
++  '{"ts":"2026-12-21T10:00:01Z","level":"error","message":"disk almost full"}' \
++  | python -m logslice --level info --contains server
++```
++
++Each matching record is written as a compact canonical JSON line. Time bounds are inclusive and timezones are normalized to UTC:
++
++```
++printf '%s\n' \
++  '{"ts":"2026-12-21T18:00:00+08:00","level":"INFO","message":"ok"}' \
++  | python -m logslice --since 2026-12-21T10:00:00Z --until 2026-12-21T10:00:00
++```
++
++Summarize matching records by level; all four levels are always present:
++
++```
++printf '%s\n' \
++  '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}' \
++  '{"ts":"2026-12-21T10:00:01Z","level":"error","message":"bad"}' \
++  | python -m logslice --summary
++```
++
++Invalid input exits 2 with the 1-based line number on stderr and nothing on stdout:
++
++```
++printf '%s\n' \
++  '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}' \
++  '{"level":"INFO","message":"missing ts"}' \
++  | python -m logslice
++```
++
++Run the test suite with `python -m unittest discover -s tests -v`.
+\ No newline at end of file
+diff --git a/logslice/cli.py b/logslice/cli.py
+index 438bf68..040f633 100644
+--- a/logslice/cli.py
++++ b/logslice/cli.py
+@@ -1,23 +1,96 @@
+-"""Command-line entry point for logslice (skeleton)."""
++"""Command-line entry point for logslice."""
+ 
+ from __future__ import annotations
+ 
+ import argparse
++import sys
++from typing import Any, Sequence
+ 
+ from . import __version__
++from .core import (
++    InputError,
++    canonical_json,
++    filter_records,
++    parse_level,
++    parse_line,
++    parse_timestamp,
++    summarize,
++)
++
++
++class UsageError(Exception):
++    """Raised when command-line arguments are invalid."""
++
++
++class _ArgumentParser(argparse.ArgumentParser):
++    def error(self, message: str) -> None:
++        raise UsageError(message)
++
++
++def _level_arg(value: str) -> str:
++    try:
++        return parse_level(value)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(str(exc)) from exc
++
++
++def _timestamp_arg(value: str) -> str:
++    try:
++        parse_timestamp(value)
++    except ValueError as exc:
++        raise argparse.ArgumentTypeError(str(exc)) from exc
++    return value
+ 
+ 
+ def build_parser() -> argparse.ArgumentParser:
+-    parser = argparse.ArgumentParser(prog="logslice")
++    parser = _ArgumentParser(prog="logslice")
+     parser.add_argument("--version", action="version", version=__version__)
+-    parser.add_argument("--level")
+-    parser.add_argument("--since")
+-    parser.add_argument("--until")
++    parser.add_argument("--level", type=_level_arg)
++    parser.add_argument("--since", type=_timestamp_arg)
++    parser.add_argument("--until", type=_timestamp_arg)
+     parser.add_argument("--contains")
+     parser.add_argument("--summary", action="store_true")
+     return parser
+ 
+ 
+-def main(argv: list[str] | None = None) -> int:
+-    build_parser().parse_args(argv)
+-    raise NotImplementedError("logslice CLI is not implemented yet")
+\ No newline at end of file
++def main(argv: Sequence[str] | None = None) -> int:
++    """Run the CLI and return the process exit status.
++
++    Input is fully parsed before anything is written to stdout, so a bad
++    line anywhere in the stream leaves stdout empty.
++    """
++    parser = build_parser()
++    try:
++        args = parser.parse_args(argv)
++    except UsageError as exc:
++        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
++        return 2
++
++    records: list[dict[str, Any]] = []
++    for line_no, raw in enumerate(sys.stdin, 1):
++        if not raw.strip():
++            continue
++        try:
++            records.append(parse_line(raw, line_no))
++        except InputError as exc:
++            print(f"{parser.prog}: {exc}", file=sys.stderr)
++            return 2
++
++    matched = list(
++        filter_records(
++            records,
++            level=args.level,
++            since=args.since,
++            until=args.until,
++            contains=args.contains,
++        )
++    )
++
++    if args.summary:
++        lines = [canonical_json(summarize(matched))]
++    else:
++        lines = [canonical_json(record) for record in matched]
++
++    if lines:
++        sys.stdout.write("\n".join(lines) + "\n")
++    return 0
+diff --git a/logslice/core.py b/logslice/core.py
+index 471951b..a445d2d 100644
+--- a/logslice/core.py
++++ b/logslice/core.py
+@@ -1,32 +1,135 @@
+-"""Core filtering and summary logic for logslice.
+-
+-Skeleton only: implementation is intentionally left to the assigned agent.
+-"""
++"""Core parsing, filtering and summary logic for logslice."""
+ 
+ from __future__ import annotations
+ 
++import json
++from datetime import datetime, timezone
+ from typing import Any, Iterable
+ 
+ LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
+ 
+ 
+-def parse_timestamp(value: str):
+-    """Parse an ISO-8601 timestamp to a timezone-aware datetime in UTC."""
+-    raise NotImplementedError
++class InputError(ValueError):
++    """An input line is not a valid log record."""
++
++    def __init__(self, line: int, detail: str) -> None:
++        super().__init__(f"line {line}: {detail}")
++        self.line = line
++        self.detail = detail
++
++
++def parse_timestamp(value: str) -> datetime:
++    """Parse an ISO-8601 timestamp and return it as a UTC datetime.
++
++    Naive timestamps are interpreted as UTC.  ``Z`` is normalised to
++    ``+00:00`` so that older Python versions accept it as well.
++    """
++    if not isinstance(value, str):
++        raise ValueError("ts must be a string")
++    text = value.strip()
++    if not text:
++        raise ValueError("ts must not be empty")
++    if text[-1] in "Zz":
++        text = f"{text[:-1]}+00:00"
++    try:
++        parsed = datetime.fromisoformat(text)
++    except ValueError as exc:
++        raise ValueError(f"invalid ISO-8601 timestamp: {value!r}") from exc
++    if parsed.tzinfo is None:
++        parsed = parsed.replace(tzinfo=timezone.utc)
++    return parsed.astimezone(timezone.utc)
++
++
++def parse_level(value: Any) -> str:
++    """Validate a level and return its upper-case form."""
++    if not isinstance(value, str):
++        raise ValueError("level must be a string")
++    normalized = value.upper()
++    if normalized not in LEVELS:
++        raise ValueError(f"unknown level: {value!r}")
++    return normalized
++
++
++def _reject_constant(value: str) -> None:
++    # json.loads accepts NaN / Infinity by default, which is not valid JSON.
++    raise ValueError(f"invalid JSON constant: {value}")
++
++
++def parse_line(raw: str, line_no: int) -> dict[str, Any]:
++    """Parse and validate one NDJSON line, returning the original object.
++
++    The returned dict keeps the key insertion order from the input so that
++    canonical output does not reorder fields.
++    """
++    try:
++        record = json.loads(raw, parse_constant=_reject_constant)
++    except ValueError as exc:
++        raise InputError(line_no, f"invalid JSON: {exc}") from exc
++    if not isinstance(record, dict):
++        raise InputError(line_no, "record must be a JSON object")
++    for field in ("ts", "level", "message"):
++        if field not in record:
++            raise InputError(line_no, f"missing required field: {field!r}")
++    try:
++        parse_timestamp(record["ts"])
++    except ValueError as exc:
++        raise InputError(line_no, f"invalid ts: {exc}") from exc
++    try:
++        parse_level(record["level"])
++    except ValueError as exc:
++        raise InputError(line_no, f"invalid level: {exc}") from exc
++    if not isinstance(record["message"], str):
++        raise InputError(line_no, "invalid message: must be a string")
++    return record
++
++
++def _as_utc(value: str | datetime | None) -> datetime | None:
++    if value is None:
++        return None
++    if isinstance(value, datetime):
++        if value.tzinfo is None:
++            return value.replace(tzinfo=timezone.utc)
++        return value.astimezone(timezone.utc)
++    return parse_timestamp(value)
+ 
+ 
+ def filter_records(
+     records: Iterable[dict[str, Any]],
+     *,
+     level: str | None = None,
+-    since: str | None = None,
+-    until: str | None = None,
++    since: str | datetime | None = None,
++    until: str | datetime | None = None,
+     contains: str | None = None,
+ ) -> Iterable[dict[str, Any]]:
+     """Yield records matching all supplied filters."""
+-    raise NotImplementedError
++    wanted_level = parse_level(level) if level is not None else None
++    lower = _as_utc(since)
++    upper = _as_utc(until)
++
++    for record in records:
++        if wanted_level is not None and parse_level(record["level"]) != wanted_level:
++            continue
++        if lower is not None or upper is not None:
++            ts = parse_timestamp(record["ts"])
++            if lower is not None and ts < lower:
++                continue
++            if upper is not None and ts > upper:
++                continue
++        if contains is not None and contains not in record["message"]:
++            continue
++        yield record
+ 
+ 
+ def summarize(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+     """Return {"by_level": {...}, "total": N} for already-filtered records."""
+-    raise NotImplementedError
+\ No newline at end of file
++    by_level = {name: 0 for name in LEVELS}
++    total = 0
++    for record in records:
++        by_level[parse_level(record["level"])] += 1
++        total += 1
++    return {"by_level": by_level, "total": total}
++
++
++def canonical_json(value: Any) -> str:
++    """Serialize with compact separators and unescaped non-ASCII characters."""
++    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+new file mode 100644
+index 0000000..6863ca0
+--- /dev/null
++++ b/tests/test_cli.py
+@@ -0,0 +1,142 @@
++"""End-to-end tests for the logslice command-line interface."""
++
++import io
++import unittest
++from contextlib import redirect_stderr, redirect_stdout
++from unittest.mock import patch
++
++from logslice.cli import main
++
++
++def run_cli(lines, argv=None):
++    """Feed NDJSON lines to main() and capture (exit code, stdout, stderr)."""
++    stdin = io.StringIO("".join(line + "\n" for line in lines))
++    stdout = io.StringIO()
++    stderr = io.StringIO()
++    with patch("sys.stdin", stdin), redirect_stdout(stdout), redirect_stderr(stderr):
++        code = main(argv if argv is not None else [])
++    return code, stdout.getvalue(), stderr.getvalue()
++
++
++class CliFilterTests(unittest.TestCase):
++    def test_writes_canonical_lines_for_matching_records(self):
++        code, out, err = run_cli(
++            [
++                '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"started"}',
++                '{"ts":"2026-12-21T10:00:01Z","level":"error","message":"failed"}',
++            ],
++            ["--level", "INFO"],
++        )
++        self.assertEqual(code, 0)
++        self.assertEqual(err, "")
++        self.assertEqual(
++            out,
++            '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"started"}\n',
++        )
++
++    def test_blank_lines_are_ignored(self):
++        code, out, err = run_cli(
++            [
++                "",
++                '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}',
++                "   ",
++            ]
++        )
++        self.assertEqual(code, 0)
++        self.assertEqual(err, "")
++        self.assertEqual(
++            out, '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}\n'
++        )
++
++    def test_combined_filters_and_inclusive_time_bounds(self):
++        code, out, err = run_cli(
++            [
++                '{"ts":"2026-12-21T09:59:59Z","level":"INFO","message":"server boot"}',
++                '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"server ready"}',
++                '{"ts":"2026-12-21T10:00:01Z","level":"INFO","message":"server ready"}',
++                '{"ts":"2026-12-21T10:00:00Z","level":"WARN","message":"server ready"}',
++            ],
++            [
++                "--since",
++                "2026-12-21T10:00:00Z",
++                "--until",
++                "2026-12-21T10:00:00Z",
++                "--level",
++                "info",
++                "--contains",
++                "ready",
++            ],
++        )
++        self.assertEqual(code, 0)
++        self.assertEqual(err, "")
++        self.assertEqual(
++            out,
++            '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"server ready"}\n',
++        )
++
++    def test_no_matches_writes_nothing(self):
++        code, out, err = run_cli(
++            ['{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}'],
++            ["--contains", "missing"],
++        )
++        self.assertEqual(code, 0)
++        self.assertEqual(out, "")
++        self.assertEqual(err, "")
++
++
++class CliSummaryTests(unittest.TestCase):
++    def test_summary_writes_one_object_with_all_levels(self):
++        code, out, err = run_cli(
++            [
++                '{"ts":"2026-12-21T10:00:00Z","level":"info","message":"a"}',
++                '{"ts":"2026-12-21T10:00:01Z","level":"INFO","message":"b"}',
++                '{"ts":"2026-12-21T10:00:02Z","level":"error","message":"c"}',
++                '{"ts":"2026-12-21T10:00:03Z","level":"DEBUG","message":"d"}',
++            ],
++            ["--summary"],
++        )
++        self.assertEqual(code, 0)
++        self.assertEqual(err, "")
++        self.assertEqual(
++            out,
++            '{"by_level":{"DEBUG":1,"INFO":2,"WARN":0,"ERROR":1},"total":4}\n',
++        )
++
++    def test_summary_of_no_matches_is_still_complete(self):
++        code, out, err = run_cli([], ["--summary"])
++        self.assertEqual(code, 0)
++        self.assertEqual(err, "")
++        self.assertEqual(
++            out,
++            '{"by_level":{"DEBUG":0,"INFO":0,"WARN":0,"ERROR":0},"total":0}\n',
++        )
++
++
++class CliErrorTests(unittest.TestCase):
++    def test_invalid_input_reports_line_number_and_leaves_stdout_empty(self):
++        code, out, err = run_cli(
++            [
++                '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"ok"}',
++                '{"level":"INFO","message":"missing ts"}',
++                '{"ts":"2026-12-21T10:00:02Z","level":"INFO","message":"late"}',
++            ]
++        )
++        self.assertEqual(code, 2)
++        self.assertEqual(out, "")
++        self.assertIn("line 2", err)
++
++    def test_invalid_level_is_a_usage_error(self):
++        code, out, err = run_cli([], ["--level", "TRACE"])
++        self.assertEqual(code, 2)
++        self.assertEqual(out, "")
++        self.assertIn("error", err.lower())
++
++    def test_invalid_timestamp_is_a_usage_error(self):
++        code, out, err = run_cli([], ["--since", "not-a-time"])
++        self.assertEqual(code, 2)
++        self.assertEqual(out, "")
++        self.assertIn("error", err.lower())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_core.py b/tests/test_core.py
+new file mode 100644
+index 0000000..9895806
+--- /dev/null
++++ b/tests/test_core.py
+@@ -0,0 +1,171 @@
++import unittest
++from datetime import timezone
++
++from logslice.core import (
++    LEVELS,
++    InputError,
++    canonical_json,
++    filter_records,
++    parse_line,
++    parse_level,
++    parse_timestamp,
++    summarize,
++)
++
++
++def record(ts, level, message, **extra):
++    return {"ts": ts, "level": level, "message": message, **extra}
++
++
++class TimestampTests(unittest.TestCase):
++    def test_z_offset_and_naive_denote_the_same_instant(self):
++        utc = parse_timestamp("2026-12-21T10:00:00Z")
++        self.assertEqual(utc, parse_timestamp("2026-12-21T18:00:00+08:00"))
++        self.assertEqual(utc, parse_timestamp("2026-12-21T10:00:00"))
++        self.assertEqual(utc.tzinfo, timezone.utc)
++
++    def test_fractional_seconds_and_lowercase_z(self):
++        self.assertEqual(
++            parse_timestamp("2026-12-21T10:00:00.500z"),
++            parse_timestamp("2026-12-21T18:00:00.500+08:00"),
++        )
++
++    def test_invalid_values_raise_value_error(self):
++        for value in ("", "   ", "not-a-time", "2026-13-45T99:00:00Z", 123, None):
++            with self.subTest(value=value), self.assertRaises(ValueError):
++                parse_timestamp(value)
++
++
++class LevelTests(unittest.TestCase):
++    def test_case_insensitive_normalization(self):
++        self.assertEqual(parse_level("info"), "INFO")
++        self.assertEqual(parse_level("Warn"), "WARN")
++        self.assertEqual(parse_level("ERROR"), "ERROR")
++
++    def test_unknown_levels_raise_value_error(self):
++        for value in ("TRACE", " info ", "", 3, None):
++            with self.subTest(value=value), self.assertRaises(ValueError):
++                parse_level(value)
++
++
++class ParseLineTests(unittest.TestCase):
++    def test_valid_line_keeps_key_order_and_extra_fields(self):
++        raw = '{"message":"你好","level":"info","ts":"2026-12-21T10:00:00Z","host":"h1"}'
++        parsed = parse_line(raw, 1)
++        self.assertEqual(list(parsed), ["message", "level", "ts", "host"])
++        self.assertEqual(parsed["host"], "h1")
++
++    def test_invalid_lines_report_the_input_line_number(self):
++        cases = [
++            "{not json",
++            "[1, 2, 3]",
++            '"a string"',
++            '{"level":"INFO","message":"x"}',
++            '{"ts":"2026-12-21T10:00:00Z","message":"x"}',
++            '{"ts":"2026-12-21T10:00:00Z","level":"INFO"}',
++            '{"ts":"nope","level":"INFO","message":"x"}',
++            '{"ts":123,"level":"INFO","message":"x"}',
++            '{"ts":"2026-12-21T10:00:00Z","level":"TRACE","message":"x"}',
++            '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":42}',
++            '{"ts":"2026-12-21T10:00:00Z","level":"INFO","message":"x","x":NaN}',
++        ]
++        for raw in cases:
++            with self.subTest(raw=raw), self.assertRaises(InputError) as caught:
++                parse_line(raw, 7)
++            self.assertEqual(caught.exception.line, 7)
++            self.assertIn("line 7", str(caught.exception))
++
++
++class FilterTests(unittest.TestCase):
++    def setUp(self):
++        self.records = [
++            record("2026-12-21T10:00:00Z", "INFO", "server started"),
++            record("2026-12-21T18:00:00+08:00", "warn", "disk almost full"),
++            record("2026-12-21T10:00:01Z", "error", "server crashed"),
++            record("2026-12-21T09:59:59", "DEBUG", "cache warm"),
++        ]
++
++    def test_filter_by_level_is_case_insensitive(self):
++        result = list(filter_records(self.records, level="info"))
++        self.assertEqual(result, [self.records[0]])
++        self.assertIs(result[0], self.records[0])
++
++    def test_time_bounds_are_inclusive_and_normalized_to_utc(self):
++        result = list(
++            filter_records(
++                self.records,
++                since="2026-12-21T18:00:00+08:00",
++                until="2026-12-21T10:00:00Z",
++            )
++        )
++        self.assertEqual(result, [self.records[0], self.records[1]])
++
++    def test_naive_bounds_are_treated_as_utc(self):
++        result = list(
++            filter_records(
++                self.records,
++                since="2026-12-21T09:59:59",
++                until="2026-12-21T10:00:00",
++            )
++        )
++        self.assertEqual(result, [self.records[0], self.records[1], self.records[3]])
++
++    def test_contains_is_case_sensitive(self):
++        self.assertEqual(
++            list(filter_records(self.records, contains="server")),
++            [self.records[0], self.records[2]],
++        )
++        self.assertEqual(list(filter_records(self.records, contains="Server")), [])
++
++    def test_all_filters_are_applied_together(self):
++        result = list(
++            filter_records(
++                self.records,
++                level="ERROR",
++                since="2026-12-21T10:00:00Z",
++                contains="crash",
++            )
++        )
++        self.assertEqual(result, [self.records[2]])
++
++    def test_no_filters_returns_every_record(self):
++        self.assertEqual(list(filter_records(self.records)), self.records)
++
++    def test_unknown_filter_level_raises(self):
++        with self.assertRaises(ValueError):
++            list(filter_records(self.records, level="TRACE"))
++
++
++class SummaryTests(unittest.TestCase):
++    def test_all_levels_present_and_total_counts_matches(self):
++        records = [
++            record("2026-12-21T10:00:00Z", "info", "a"),
++            record("2026-12-21T10:00:01Z", "INFO", "b"),
++            record("2026-12-21T10:00:02Z", "error", "c"),
++            record("2026-12-21T10:00:03Z", "DEBUG", "d"),
++        ]
++        self.assertEqual(
++            summarize(records),
++            {
++                "by_level": {"DEBUG": 1, "INFO": 2, "WARN": 0, "ERROR": 1},
++                "total": 4,
++            },
++        )
++
++    def test_empty_summary_still_has_all_levels(self):
++        self.assertEqual(
++            summarize([]),
++            {
++                "by_level": {level: 0 for level in LEVELS},
++                "total": 0,
++            },
++        )
++
++
++class CanonicalJsonTests(unittest.TestCase):
++    def test_compact_separators_and_unicode(self):
++        self.assertEqual(canonical_json({"b": 1, "a": "中文"}), '{"b":1,"a":"中文"}')
++
++
++if __name__ == "__main__":
++    unittest.main()

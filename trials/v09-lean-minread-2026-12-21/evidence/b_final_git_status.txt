@@ -1,0 +1,6 @@
+ M README.md
+ M logslice/cli.py
+ M logslice/core.py
+ A tests/test_cli.py
+ A tests/test_core.py
+?? .acc/
