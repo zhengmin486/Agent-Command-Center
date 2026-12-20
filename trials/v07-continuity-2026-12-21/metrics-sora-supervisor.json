@@ -1,0 +1,10 @@
+{
+  "ts": "2026-12-20T21:11:57Z",
+  "component": "node-supervisor",
+  "pid": 24288,
+  "rss_kb": 17880.0,
+  "cpu_percent": 0.01,
+  "elapsed_s": 1987.1,
+  "cpu_seconds": 0.109,
+  "interval_sec": 0
+}

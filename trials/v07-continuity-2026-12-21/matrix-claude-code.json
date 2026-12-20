@@ -1,0 +1,158 @@
+{
+  "version": "0.7",
+  "warning": "ACC 确定性内核支持交接机制；未声明能力默认 unknown，不宣称任意商业 Agent 已自动接续。",
+  "layers": {
+    "node_remote": {
+      "label": "层1 PC Node 远程执行（不等于 Agent Session 接入）",
+      "capabilities": {}
+    },
+    "agent_integration": {
+      "label": "层2 原生 Agent 接入",
+      "capabilities": {
+        "discover": "发现本机 Agent 应用/可执行文件/配置目录（只读）",
+        "session.list": "列出该 Agent 的原生会话",
+        "session.read": "读取指定原生会话的状态/消息/结果",
+        "session.send": "向已有原生会话发送消息/指令",
+        "session.resume": "按会话 ID 恢复原生会话",
+        "session.cancel": "中断/取消运行中的原生会话",
+        "result.read": "读取任务结果/最终回复/模型用量"
+      }
+    },
+    "session_control": {
+      "label": "层3 Session 控制",
+      "capabilities": {
+        "start": "启动一个新的受控 Agent 会话/进程",
+        "resume": "从已保存会话或交接包继续执行",
+        "cancel": "取消/终止运行中的会话",
+        "read_status": "读取运行状态/退出码/心跳",
+        "send_message": "向运行中的会话发送消息"
+      }
+    },
+    "handoff": {
+      "label": "层4 跨 Agent 交接",
+      "capabilities": {
+        "receive": "能读取 ACC 交接包/接手入口",
+        "continue": "能基于交接包继续未完成工作",
+        "verify_handoff": "能独立验证交接后的产物"
+      }
+    }
+  },
+  "node_remote": {
+    "executor_enrolled_node": "",
+    "nodes": []
+  },
+  "acc_kernel_handoff": {
+    "prepare": "supported（确定性内核，测试覆盖）",
+    "deliver": "supported（确定性内核，测试覆盖）",
+    "ack": "supported（确定性内核，测试覆盖）",
+    "verify": "supported（确定性内核；有交接包时需已核验产物）",
+    "resume_render": "supported（确定性内核）",
+    "note": "机制支持不代表目标 Agent 能自主读取/接续；目标 Agent 需声明 handoff.receive/continue。"
+  },
+  "agents": {
+    "claude-code": {
+      "name": "Claude Code",
+      "legacy_capabilities": "unknown",
+      "layers": {
+        "agent_integration": {
+          "discover": {
+            "state": "supported",
+            "evidence": "executable=E:\\Program Files\\ClaudeCode\\claude.EXE; version=2.1.349 (Claude Code); discovered via agent discover: CLI=E:\\Program Files\\ClaudeCode\\claude.EXE；配置=C:\\Users\\<user>\\.claude；版本=2.1.349",
+            "verified_by": "acc-probe",
+            "verified_at": "2026-12-20T21:03:43Z",
+            "note": ""
+          },
+          "session.list": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "session.read": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "session.send": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "session.resume": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "session.cancel": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "result.read": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          }
+        },
+        "session_control": {
+          "start": {
+            "state": "unknown",
+            "evidence": "live print probe blocked/failed: no_credential; model=haiku; session=redacted-session-02; returncode=1; elapsed=0.921s; usage={\"output_tokens_details\": {\"thinking_tokens\": 0}, \"input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"output_tokens\": 0, \"server_tool_use\": {\"web_search_requests\": 0, \"web_fetch_requests\": 0}, \"service_tier\": \"standard\", \"cache_creation\": {\"ephemeral_1h_input_tokens\": 0, \"ephemeral_5m_input_tokens\": 0}, \"inference_geo\": \"\", \"iterations\": [], \"speed\": \"standard\", \"fallback_credit\": null}",
+            "verified_by": "acc-probe",
+            "verified_at": "2026-12-20T21:03:44Z",
+            "note": "探测未成功，不能声明 supported"
+          },
+          "resume": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "cancel": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "read_status": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "send_message": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          }
+        },
+        "handoff": {
+          "receive": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "continue": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          },
+          "verify_handoff": {
+            "state": "unknown",
+            "evidence": "",
+            "verified_by": "",
+            "verified_at": ""
+          }
+        }
+      }
+    }
+  }
+}

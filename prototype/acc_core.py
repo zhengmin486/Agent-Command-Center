@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.6 云主机常驻 Core 中继（HTTPS + mTLS + 一次性设备配对）。
+"""ACC v0.7 云主机常驻 Core 中继（HTTPS + mTLS + 一次性设备配对；v0.7 增加轮询流量计数与版本信息）。
 
 设计约束：
 - Core 的 SQLite 仍是唯一真相源：审批、任务策略、白名单动作、执行结果都落在这里。
@@ -339,7 +339,7 @@ class AuthError(Exception):
 
 
 class CoreHandler(BaseHTTPRequestHandler):
-    server_version = "ACC-Core/0.6"
+    server_version = "ACC-Core/0.7"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -367,6 +367,7 @@ class CoreHandler(BaseHTTPRequestHandler):
         if length < 0 or length > limit:
             raise ValueError(f"请求体过大（上限 {limit} 字节）。")
         raw = self.rfile.read(length) if length else b"{}"
+        self._last_read_bytes = len(raw)
         try:
             obj = json.loads(raw.decode("utf-8"))
         except Exception as e:
@@ -402,7 +403,7 @@ class CoreHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/v1/health":
-                self._send_json(200, {"ok": True, "service": "acc-core", "version": "0.6", "time": kernel.now()})
+                self._send_json(200, {"ok": True, "service": "acc-core", "version": "0.7", "time": kernel.now()})
                 return
             if path == "/v1/node/me":
                 conn = kernel.connect()
@@ -549,17 +550,23 @@ class CoreHandler(BaseHTTPRequestHandler):
                 cap_text = ",".join(str(x) for x in capabilities if isinstance(x, str))[:500]
             meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
             platform = str(meta.get("platform") or (prev["platform"] if prev else "") or "")[:50]
+            poll_interval = meta.get("poll_interval_s")
+            try:
+                poll_interval = float(poll_interval) if poll_interval is not None else None
+            except (TypeError, ValueError):
+                poll_interval = None
             client_ip = self.client_address[0] if self.client_address else ""
             if prev:
                 conn.execute(
-                    "UPDATE nodes SET status='online', last_seen_at=?, platform=?, capabilities=COALESCE(?, capabilities) WHERE id=?",
-                    (ts, platform, cap_text, node_id),
+                    "UPDATE nodes SET status='online', last_seen_at=?, platform=?,"
+                    " capabilities=COALESCE(?, capabilities), poll_interval_s=COALESCE(?, poll_interval_s) WHERE id=?",
+                    (ts, platform, cap_text, poll_interval, node_id),
                 )
             else:
                 conn.execute(
-                    "INSERT INTO nodes(id, name, platform, endpoint, status, capabilities, last_seen_at, created_at)"
-                    " VALUES (?,?,?,?,?,?,?,?)",
-                    (node_id, node_id, platform, "outbound-mtls", "online", cap_text or "", ts, ts),
+                    "INSERT INTO nodes(id, name, platform, endpoint, status, capabilities, last_seen_at, created_at, poll_interval_s)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (node_id, node_id, platform, "outbound-mtls", "online", cap_text or "", ts, ts, poll_interval),
                 )
             conn.execute(
                 "UPDATE node_credentials SET last_seen_at=?, last_ip=? WHERE node_id=? AND status='active'",
@@ -587,10 +594,17 @@ class CoreHandler(BaseHTTPRequestHandler):
                 "SELECT COUNT(*) FROM executor_runs WHERE node_id=? AND status='queued'", (node_id,)
             ).fetchone()[0]
             enrolled = kernel._setting_get(conn, "executor_enrolled_node") == node_id
-            self._send_json(200, {
+            resp = {
                 "ok": True, "node_id": node_id, "server_time": ts,
                 "queued_runs": int(queued), "executor_enrolled": enrolled,
-            })
+            }
+            try:
+                import acc_continuity as continuity
+                continuity.record_traffic(conn, node_id, getattr(self, "_last_read_bytes", 0), resp)
+            except Exception as e:
+                print(f"[core] traffic counter error: {e}", flush=True)
+            conn.commit()
+            self._send_json(200, resp)
         finally:
             conn.close()
 
@@ -675,7 +689,14 @@ class CoreHandler(BaseHTTPRequestHandler):
                     "agent_id": ap["agent_id"],
                 })
                 print(f"[core] 下发 {run_id} → Node {node_id}：{run['action']}", flush=True)
-            self._send_json(200, {"ok": True, "jobs": jobs, "server_time": kernel.now()})
+            resp = {"ok": True, "jobs": jobs, "server_time": kernel.now()}
+            try:
+                import acc_continuity as continuity
+                continuity.record_traffic(conn, node_id, getattr(self, "_last_read_bytes", 0), resp)
+            except Exception as e:
+                print(f"[core] traffic counter error: {e}", flush=True)
+            conn.commit()
+            self._send_json(200, resp)
         finally:
             conn.close()
 

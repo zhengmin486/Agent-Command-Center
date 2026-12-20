@@ -1,8 +1,8 @@
-# ACC v0.6 原型——常开部署（云主机 Core + Sora Node 主动出站 mTLS）+ 会话审批 + PC 本地桌面执行器
+# ACC v0.7 原型——能力边界矩阵 + Agent 失效接续闭环 + 旧 Attempt 栅栏 + 资源/流量度量
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。v0.7 按议题 #2 增加 **能力边界矩阵（四层分开、默认 unknown、supported 需证据）**、**Agent 失效检测与接续闭环**（`attempt watch/heartbeat/monitor/diagnose`、`incident`、约束/决策/快照交接、verify 证据门、`continuity report`）与 **资源/流量/模型调用成本度量**（`metrics sample/report`、Core `traffic_counters`/`poll_interval_s`）；新增受控测试执行器 `acc_worker.py` 与 `demo_v07.py` 真实跑通闭环，并明确其不是原生商业 Agent；Sora 本机 Claude Code `--live` 探测未登录（no_credential），原生 Session 控制仍 unknown。
 
 > v0.3 的 MCP 远程入口只在本机回环 `127.0.0.1` + 官方 MCP Client 替身上验证过；v0.4 的移动审批桥在本机 HTTP + 浏览器/脚本客户端上验证；v0.6 的 Core↔Node 已通过 **Pinggy raw TCP 临时隧道**（60 分钟租约）完成云主机↔Sora 的 mTLS 配对、心跳、远程白名单截图、撤销与自动重连实测。尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口，也没有移动端 UI/真实宿主 App；Pinggy 免费隧道地址会变，不能当作生产入口。
 
@@ -14,6 +14,9 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_core.py` | v0.6 Core 中继：HTTPS + mTLS、私有 CA/服务器证书初始化、一次性配对码、客户端证书签发/撤销、Node API（health/pair/node me/heartbeat/poll/result） |
 | `acc_node_agent.py` | v0.6 Node 主动出站：`node pair`（`--confirm-pc`）、`node agent`（心跳/轮询/本地白名单复检/执行/回传）、`node remote-status` |
 | `acc_supervise.py` | v0.6 跨平台进程守护薄壳：指数退避重启、日志/pid、退出码 2 不重启、SIGTERM 清理子进程 |
+| `acc_continuity.py` | v0.7 能力矩阵/声明/探测、Attempt 看护与失效检测、诊断分类、incident、资源/流量度量、continuity 报告（由 `acc.py` 包装调用） |
+| `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
+| `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
 | `acc_mcp.py` | v0.3 MCP 壳（stdio，官方 MCP Python SDK）；把 10 个窄工具转成 `acc.py` 子命令 |
 | `acc_host.py` | v0.3 远程宿主客户端（官方 MCP Client，Streamable HTTP + Bearer token） |
@@ -21,7 +24,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2–v0.6 端到端回归测试（标准库 unittest，19 个用例；含会话审批、移动审批、本地执行器、本机 Agent 盘点/登记与常开部署 mTLS 配对/心跳/poll/result/撤销；真实截图用例仅 Windows 执行，v0.6 用例需要 `openssl`，否则跳过） |
+| `test_acc.py` | v0.2–v0.7 端到端回归测试（标准库 unittest，25 个用例；新增 `TestContinuity` 6 个：能力矩阵/证据、真实 probe 与 no_credential、进程/心跳/session 检测与 incident、handoff 追问与 continuity 报告、metrics 零模型调用、demo_v07 端到端；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
@@ -30,7 +33,8 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 ## 快速开始
 
 ```bash
-python3 prototype/test_acc.py                # 跑 v0.2–v0.4 回归测试（零第三方依赖）
+python3 prototype/test_acc.py                # 跑 v0.2–v0.7 回归测试（零第三方依赖）
+python3 prototype/demo_v07.py --root <空目录> --report <报告.md>  # 跑 v0.7 端到端接续演示并生成报告
 python3 -m pip install -r prototype/requirements.txt  # 仅 v0.3 MCP 壳需要
 python3 prototype/test_acc_mcp.py            # 跑 v0.3 MCP stdio 测试
 bash prototype/demo.sh                       # 跑完整演示（含 v0.2 片段）
@@ -195,6 +199,70 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 2026-12-21 用本机 `127.0.0.1:8765` + Supergateway + `acc_host.py` 走通了“节点心跳 → 创建工作项 → 发起审批 → 用户批准 → 远程读取状态/接手包”的闭环，并以 WorkBuddy 每日签到作为真实桌面任务；**用户实际检查确认两个 WorkBuddy 均未签到成功**，界面上的「今日已领取/已签到」文案不能当作到账凭证。详见 [`trials/workbuddy-checkin-2026-12-21/README.md`](../trials/workbuddy-checkin-2026-12-21/README.md)。
 
+## v0.7 新增：能力边界矩阵 + Agent 失效接续闭环 + 成本度量（议题 #2）
+
+对应 `docs/DECISIONS.md` DEC-028 与 `docs/ADAPTER_MATRIX.md`；实测报告见 [`trials/v07-continuity-2026-12-21/REPORT.md`](../trials/v07-continuity-2026-12-21/REPORT.md)。
+
+### 1. 四层能力边界矩阵（默认 unknown，supported 必须附证据）
+
+```bash
+acc adapter matrix [--agent claude-code] [--format json]
+acc adapter declare --agent <id> --layer session_control --capability start --state supported --evidence "真实调用日志/产物"
+acc adapter probe --agent claude-code --live --format json   # 只有真实成功并拿到 session_id 才声明 supported
+```
+
+- 四层：`node_remote`（Node 桌面白名单执行）、`agent_integration`、`session_control`、`handoff`。`adapter matrix` 另单独展示 ACC 交接内核与 Node 远程执行，避免把“远程能截屏”当成“能控制原生 Agent Session”。
+- Sora 实测：本机发现 14 个 Agent 应用；Claude Code `--live` 因未登录返回 `no_credential`、token=0、耗时 0.921s，所以仅 `agent_integration.discover=supported`，`session_control.start=unknown`，其余能力 unknown（证据 `native-probe.json` / `matrix-claude-code.json`）。
+- 受控测试适配器（仅演示 DB）：`worker-a`/`worker-b` 的 `session_control.start`、`worker-b` 的 `handoff.receive/continue`、`doubao` 的 `handoff.verify_handoff` 有真实执行证据；**不是原生商业 Agent**。
+
+### 2. Agent 失效检测与接续
+
+```bash
+acc attempt watch --attempt A-1 --pid <执行进程PID> --heartbeat-timeout 30
+acc attempt heartbeat --attempt A-1 --fence 1 [--note "..."]     # 或 attempt progress 自动刷新
+acc attempt monitor --work W-1 [--heartbeat-timeout 30] [--format json]  # 一次扫描 process_exit / session_closed / agent_unresponsive
+acc attempt diagnose --work W-1 --format json
+acc attempt fail --attempt A-1 --fence 1 --reason <agent 失效原因> --detail "..."
+acc incident record --kind network_unreachable|acc_service_fault --work W-1 --detail "..."  # 网络/ACC 故障不标记 Agent failed
+acc incident list [--work W-1]
+```
+
+- `monitor` 检出后把 Attempt 落为 failed/blocked，写 `failure.detected`（source=`process_probe|session_state|heartbeat_timeout`）；`diagnose` 给出分类与 `is_agent_failure`：网络断开/Node 离线/ACC 服务故障归为 `network`/`acc_service`，**不会**用 `attempt fail` 给 Agent 记失败。
+- 修复了 `diagnose` 在 running Attempt 且存在 open incident 时被误判为 healthy 的问题；`attempt fail` 对 `network_unreachable`/`acc_service_fault` 明确拒绝并提示改用 `incident`。
+
+### 3. 交接增强、证据门与连续性报告
+
+```bash
+acc handoff prepare --work W-1 --from-attempt A-1 --to-agent worker-b \
+  --constraint "不要重写 slugify" --decision "只追加 word_count" --snapshot-path <项目目录> \
+  --next-action "..." --verify-cmd "..."
+acc handoff question --id H-1 --question "接手方追问" --asker worker-b
+acc artifact verify --id ART-x --by <reviewer> --note "依据"
+acc work accept --work W-1 --agent <reviewer> --note "结论"   # 存在 handoff 时必须已有 ≥1 个 verified 产物
+acc continuity report --work W-1 [--format md|json]
+```
+
+- 交接 JSON/Markdown/resume 渲染 constraints / decisions / snapshot；目标 Agent `handoff.receive != supported` 时明确警告“不宣称目标 Agent 已能自动接续”。
+- `work accept` / `handoff verify` 强制证据门：有 handoff 时至少要有一个 `verification=verified` 产物，否则报错“交接确认 ≠ 完成”。
+- `continuity report` 输出失效/检测时间与延迟、交接准备/续接耗时、失败到验收总耗时、失败后人工介入数（工作项级 `actor=user` 且非审批事件）、handoff 追问数、重复劳动核验、产物/交接验证与最终结果。
+- 演示实测（`demo_v07.py`，受控执行器）`REPORT.json`：result=accepted、duplicate_work_avoided=true、manual_interventions_after_failure=0、handoff_questions=0、artifacts_verified=[ART-3,ART-4]、`VERIFY_OK slugify=3/3 word_count=3/3`；failure_to_handoff_prepare=1.0s、failure_to_resume=2.0s、handoff_delivery=1.0s、total_failure_to_accept=6.0s（秒级时间戳；未采真人对照样本）。
+
+### 4. 成本/流量度量（诚实边界）
+
+```bash
+acc metrics sample --component core|core-supervisor|node|node-supervisor --pid <PID> --note "..."
+acc metrics report [--format json]
+```
+
+- `metrics report` 报告 `model_calls_total=0`、`token_usage_total=0`（ACC 内核不调用模型 API；外部 Agent 的模型消耗不计入 ACC 内置成本）；资源样本为跨平台进程累计 CPU 平均值（非瞬时）与 RSS；Core `traffic_counters` 按 UTC 小时桶累计请求数与 JSON payload 字节（不含 HTTP/TLS 头），并保存 Node 上报的 `poll_interval_s`。
+- v0.7 实测（详见 `trials/v07-continuity-2026-12-21/RESOURCE_COST.md`）：vm Core 26.0 MB / 运行 354s 平均 CPU 0.61%（冷启 78s 为 0.82%）；Core supervisor 8.6 MB / 0.04%；Sora Node 42.6 MB / 运行 319s 平均 CPU 0.60%（冷启 11.9s 为 3.01%）；Node supervisor 17.5 MB / 0.01%；2s 轮询实测约 0.56 请求/s、payload ≈110 B/s（≈0.40 MB/h，不含 TLS/HTTP 头）。
+
+### 5. 真实/模拟/未验证（v0.7）
+
+- **真实**：`acc.py`/`acc_continuity.py` 全部命令；`demo_v07.py` 真实子进程执行、SIGKILL 终止 worker-a、PID 探针检出 process_exit、文件系统交接包/resume、独立验证脚本、数据库事件/耗时记录；Core↔Node v0.7 部署实测（Node 上报 `poll_interval_s=2.0`、Core traffic 增长）；Claude Code `--live` 真实探测得到 `no_credential`。
+- **受控模拟/测试替身**：`acc_worker.py` 是自写的确定性测试执行器（非商业 Agent、零 LLM）；演示中的 `worker-a/b` 与验收动作由 harness 驱动；没有真实原生商业 Agent Session 被控制或接续。
+- **未验证/未实现**：Claude Code/Codex/WorkBuddy 等原生 Session list/read/send/resume/cancel；真实 ACP adapter；真人对照交接样本；Tailscale/Headscale/frp 固定入口（仍是 Pinggy 临时隧道）；多 Node 执行器授权。
+
 ## v0.6 新增：常开部署架构（Core + Node 主动出站 + mTLS + 进程守护）
 
 对应路线图缺口 2 与 `docs/DECISIONS.md` DEC-027；部署操作见 [`deploy/README.md`](../deploy/README.md)。
@@ -296,9 +364,9 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 ## 哪些是真实的，哪些是模拟的
 
-- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）。
-- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；演示脚本里的 Node 心跳是手工命令，演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行（v0.6 的真实跨网络 Node 见上，不在此模拟范围内）；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成。
-- 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；跨公网与真实手机宿主装载仍需单独验证。
+- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）；v0.7 的真实子进程终止/PID 探针/文件交接/独立验证演示、Core 流量计数与 `poll_interval_s` 上报、Claude Code `--live` 未登录探测（不存在外部 Agent 或 LLM 调用）。
+- **模拟/受控替身**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；演示脚本里的 Node 心跳是手工命令，演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行（v0.6 的真实跨网络 Node 见上，不在此模拟范围内）；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成；v0.7 的 `acc_worker.py` 是确定性受控测试执行器，演示中的 worker-a/worker-b 不是原生商业 Agent，不能据此宣称已接管 Claude Code/Codex/WorkBuddy 等真实会话。
+- 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；v0.6 证明真实跨网络 Core↔Node mTLS 与受控桌面执行可行；v0.7 证明 ACC 自身的四层边界声明、失效检测、交接/续接/验收证据门与耗时/成本度量在受控执行器上闭环可行。跨公网固定入口、真实手机宿主装载、原生商业 Agent Session 控制/接续仍需单独验证。
 
 ## 对应哪些决策
 
@@ -317,6 +385,7 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 | DEC-026 v0.5.1 本机 Agent 盘点 | `LOCAL_AGENT_CATALOG` + `agent discover` 只读探测注册表/进程/PATH/配置目录并幂等登记；能力保持 unknown，不自动配置 wake |
 | DEC-027 v0.6 常开部署 | `acc_core.py`（HTTPS/mTLS Core）、`acc_node_agent.py`（Node 主动出站 pair/agent）、`acc_supervise.py`（守护）、`deploy/`；任务级审批/白名单不变，截图等实测见 `deploy/README.md` |
 | DEC-022 v0.4 移动审批桥 | `acc bridge serve` 本地 HTTP H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>`；只在本机 CLI 签发，不加入 MCP 工具；审批后仍需 `wake --execute` 消费；设备配对/TLS/公网 relay 后置 |
+| DEC-028 v0.7 能力矩阵与接续闭环 | `acc_continuity.py` + `acc.py` 包装：`adapter matrix/declare/probe`、`attempt watch/heartbeat/monitor/diagnose`、`incident`、handoff constraints/decisions/snapshot、verify 证据门、`continuity report`、metrics/traffic、`poll_interval_s`；`acc_worker.py` + `demo_v07.py` 真实受控闭环 |
 
 ## 设计细节：为什么用 `--fence` 而不是“最后写入获胜”
 
@@ -328,7 +397,9 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 - **设备身份已按 Node 证书落地，其他入口仍是共享 token/签名链接**：`/v1/node/*` 使用私有 CA 签发的 mTLS 客户端证书（可撤销），v0.3 MCP 远程入口仍是 Bearer token，v0.4 移动审批桥仍是签名链接；尚无移动端 UI/真实手机宿主 App，也无 HARP 式对等签名。
 - **单 PC 执行器授权与结果回传边界**：`executor_enrolled_node` 仍为单值，多 Node 需后续拆分；结果回传 at-most-once（回传连续失败时 Core 侧动作停留 `running`），截图等产物仍在 Node 本机。
 - **移动审批桥尚未公网化**：默认 127.0.0.1，局域网需显式 `--host 0.0.0.0` 且依赖可信 Wi-Fi；没有 TLS、自动推送、设备配对与撤销列表。
-- **没有真实 Agent Adapter**：`wake_command` 是通用无头命令，尚未对接 Codex CLI / ACP / 豆包 CLI；`wake` 能力需要真实验证后才声明。
+- **原生 Agent Session 控制仍未验证**：`wake_command` 只是通用无头命令；v0.7 `adapter matrix` 把原生 Agent 接入/Session 控制保持 unknown，Claude Code 实测未登录 `no_credential`，尚无真实 ACP adapter 或原生商业 Agent 自动接续。
+- **失效信号半自动**：v0.7 已有 PID 探针、心跳超时、session closed 与 incident 分类，但无磁盘级持久化轮询守护（`attempt monitor` 是一次性扫描），也未采真人对照交接样本；交接耗时是秒级精度。
+- **只验证受控测试执行器**：`acc_worker.py` 是确定性脚本（零 LLM），不是外部 Agent；不能把 `demo_v07.py` 的 accepted 当作原生商业 Agent 能力证据。
 - **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。
 - **还没有自动失效信号**：免费套餐下 WorkBuddy 是 External，失效信号靠用户粘贴或宿主 Agent 按 `SKILL.md` 主动调用。
 - **事件日志仍非完整事件溯源**：是“带事件日志的本地状态管理”，尚无全量重放重建投影。

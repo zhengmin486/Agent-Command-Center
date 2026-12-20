@@ -3,9 +3,9 @@ name: agent-command-center
 description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接，并在需要时通过 ACC 登记执行节点、发起一次性审批、在会话里向用户请求文字授权（回复「批准」或「拒绝」）、唤醒宿主机上的 Agent。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”“远程唤醒 Sora 上的 Agent / 帮我批准这次操作 / 向我请求授权”时使用本技能；本机用 `acc` CLI，远程宿主可改用 ACC 的 MCP 工具（acc_status / acc_resume / acc_approval_* / acc_wake 等）。不要凭空编造状态或用户的授权回复。
 ---
 
-# Agent Command Center（ACC v0.6）
+# Agent Command Center（ACC v0.7）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，桌面授权按**一次任务**申请（`desktop.task`，一次任务一次会话文字批准），任务内白名单动作由本机执行器自动执行（不依赖豆包宿主的设备授权弹窗）。v0.6 增加常开部署：云主机 `acc core serve`（HTTPS + mTLS 中继、配对码、客户端证书与撤销），PC 上 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），远程桌面动作仍走任务级会话批准与白名单，由 `acc_supervise.py` 守护进程。它不替你做规划、编码或审查。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，桌面授权按**一次任务**申请（`desktop.task`，一次任务一次会话文字批准），任务内白名单动作由本机执行器自动执行（不依赖豆包宿主的设备授权弹窗）。v0.6 增加常开部署：云主机 `acc core serve`（HTTPS + mTLS 中继、配对码、客户端证书与撤销），PC 上 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），远程桌面动作仍走任务级会话批准与白名单，由 `acc_supervise.py` 守护进程。v0.7 增加能力边界矩阵（`adapter matrix/declare/probe`，四层分开、默认 unknown、supported 必须有证据）、Agent 失效检测与接续（`attempt watch/heartbeat/monitor/diagnose`、`incident`、约束/决策/快照交接、verified 产物证据门、`continuity report`）和资源/流量/模型调用成本度量（`metrics sample/report`）。它不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令/工具、把结果用人话讲清楚。
 
 ## 本机入口、远程 MCP 入口与授权方式（会话审批 / 移动审批桥）
@@ -44,8 +44,10 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
    - v0.5：`desktop.task` 必须带策略 `--payload`（只含 `task / actions / max_actions`），且只能由 `user` 批准（Agent 不能代批高风险）；`executor enroll --confirm-pc` 只能由用户在 PC 本机执行；`executor act` 只排队、`executor serve` 只执行已批准、未关闭、未过期、`decided_by=user`、指纹匹配、作用域属于当前 Node 且在白名单与任务策略内的动作；不得给执行器加任意 shell 动作。
 7. **唤醒受控（v0.2）**：`acc wake` 默认只生成计划；`--execute` 必须同时满足：已批准且未消费的 `--approval`、Agent 声明 `wake` 能力、用户配置的 `wake_command`、Node 在线、配额可用。请求方不能内联传入命令；不要绕过审批直接启动其他 Agent。
 8. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
-9. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
-10. **不改写历史**：只追加事件，不直接改数据库，不删除记录。
+9. **能力不夸大（v0.7）**：`acc adapter matrix` 默认全部 `unknown`；只有真实接口验证成功并有证据时才 `adapter declare --state supported --evidence "..."`。Node 远程桌面执行（白名单截屏/点击）≠ 原生 Agent Session 控制；受控测试执行器 `acc_worker.py` ≠ 原生商业 Agent；`discover` 只代表发现应用，不代表能 `session.list/read/send/resume/cancel`。目标 Agent `handoff.receive != supported` 时必须明说降级，不得宣称自动接续。
+10. **失效分类与证据门（v0.7）**：Agent 失效（`quota_exhausted/rate_limited/process_exit/agent_unresponsive/session_closed/protocol_error/other`）走 `attempt fail` 或 `attempt monitor` 检出后落库；网络断开（`network_unreachable`）或 ACC 自身故障（`acc_service_fault`）只能用 `acc incident record`，**不得**用 `attempt fail` 给 Agent 记失败。存在 handoff 时，`work accept` / `handoff verify` 前必须至少有一个 `artifact verify` 为 `verified` 的产物（交接确认 ≠ 完成）；实测耗时/人工介入以 `acc continuity report` 为准。
+11. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
+12. **不改写历史**：只追加事件，不直接改数据库，不删除记录。
 
 ## 命令速查
 
@@ -83,10 +85,16 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 | 登记产物（事实，但仅登记） | `acc attempt artifact --attempt A-1 --fence 1 --kind file --locator <路径> --desc "..."` |
 | 核验产物 | `acc artifact verify --id ART-1 --by doubao --note "核对内容与依据"`（或 `--status rejected`） |
 | 被动快照工作区（协调层付费） | `acc snapshot --work W-1 --path <目录> --note "..."` |
-| 登记显式失效（如额度耗尽） | `acc attempt fail --attempt A-1 --fence 1 --reason quota_exhausted --detail "原文提示"` |
+| 登记显式失效（如额度耗尽） | `acc attempt fail --attempt A-1 --fence 1 --reason quota_exhausted --detail "原文提示"`；Agent 失效原因：`quota_exhausted/rate_limited/process_exit/agent_unresponsive/session_closed/protocol_error/other` |
+| 看护 Attempt 进程/心跳（v0.7） | `acc attempt watch --attempt A-1 --pid <PID> --heartbeat-timeout 30`；`acc attempt heartbeat --attempt A-1 --fence 1`（progress 也会刷新）；`acc attempt monitor --work W-1 [--heartbeat-timeout 30] [--format json]` 一次扫描 process_exit/session_closed/agent_unresponsive 并自动落失败 |
+| 诊断失效 / 记录基础设施故障（v0.7） | `acc attempt diagnose --work W-1 --format json`；`acc incident record --kind network_unreachable\|acc_service_fault --work W-1 --detail "..."`；`acc incident list [--work W-1]`（网络/ACC 故障不得用 attempt fail 归咎 Agent） |
+| 能力边界矩阵/声明/探测（v0.7） | `acc adapter matrix [--agent <id>] [--format json]`；`acc adapter declare --agent <id> --layer agent_integration\|session_control\|handoff --capability <cap> --state supported\|unsupported\|unknown --evidence "真实证据"`；`acc adapter probe --agent claude-code [--live] [--format json]`（只有真实成功拿到 session_id 才 supported） |
 | 路由建议（含配额可用性） | `acc route --work W-1` |
-| 生成交接包 | `acc handoff prepare --work W-1 --from-attempt A-1 --to-agent <接手者> [--entry-commit <sha>] [--next-action "..."] [--verify-cmd "..."] [--next ..] [--unknown ..] [--do-not-redo ..]` |
+| 生成交接包 | `acc handoff prepare --work W-1 --from-attempt A-1 --to-agent <接手者> [--entry-commit <sha>] [--next-action "..."] [--verify-cmd "..."] [--next ..] [--unknown ..] [--do-not-redo ..] [--constraint ..] [--decision ..] [--snapshot-path <项目目录>]` |
 | 查看完整交接包 | `acc handoff show --id H-1 --format md`（或 `--format json`） |
+| 交接追问（v0.7） | `acc handoff question --id H-1 --question "..." --asker <agent>` |
+| 连续性报告（v0.7） | `acc continuity report --work W-1 [--format md\|json]`（失效/检测延迟、各阶段耗时、失败后人工介入、追问、重复劳动、验证与结果） |
+| 资源/成本度量（v0.7） | `acc metrics sample --component core\|core-supervisor\|node\|node-supervisor --pid <PID> [--note "..."]`；`acc metrics report [--format json]`（model_calls_total=0/token=0 如实记录；CPU 为进程累计平均值；traffic 为 JSON payload 字节，不含 HTTP/TLS 头） |
 | **接手方精简入口** | `acc resume --work W-1`（默认 md；`--format json`；`--write <项目目录>` 写入 `<目录>/.acc/resume.md`） |
 | 接手者收件箱 | `acc inbox --agent workbuddy-2` |
 | 投递 / 确认 | `acc handoff deliver --id H-1 --to-attempt A-2` → `acc handoff ack --id H-1 --attempt A-2 --fence 2 --note "我理解：…"` |
@@ -97,7 +105,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 
 ### 失效原因（`--reason`）
 
-`quota_exhausted`（免费额度用完，最常见）· `rate_limited`（被限流）· `process_exit`（进程退出）· `session_closed`（会话被回收）· `protocol_error`（协议报错）· `other`
+`quota_exhausted`（免费额度用完，最常见）· `rate_limited`（被限流）· `process_exit`（进程退出，可由 `attempt monitor` 检测）· `agent_unresponsive`（心跳超时）· `session_closed`（会话被回收）· `protocol_error`（协议报错）· `other`。网络断开与 ACC 服务故障不是 Agent 失效，走 `acc incident record`。
 
 ## 四个典型流程
 

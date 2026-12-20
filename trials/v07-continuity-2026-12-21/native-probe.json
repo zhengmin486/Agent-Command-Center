@@ -1,0 +1,39 @@
+{
+  "agent": "claude-code",
+  "cli": "E:\\Program Files\\ClaudeCode\\claude.EXE",
+  "how": "discovered via agent discover: CLI=E:\\Program Files\\ClaudeCode\\claude.EXE；配置=C:\\Users\\<user>\\.claude；版本=2.1.349",
+  "version": "2.1.349 (Claude Code)",
+  "live": true,
+  "evidence": [
+    "executable=E:\\Program Files\\ClaudeCode\\claude.EXE; version=2.1.349 (Claude Code); discovered via agent discover: CLI=E:\\Program Files\\ClaudeCode\\claude.EXE；配置=C:\\Users\\<user>\\.claude；版本=2.1.349",
+    "live print probe blocked/failed: no_credential; model=haiku; session=redacted-session-02; returncode=1; elapsed=0.921s; usage={\"output_tokens_details\": {\"thinking_tokens\": 0}, \"input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"output_tokens\": 0, \"server_tool_use\": {\"web_search_requests\": 0, \"web_fetch_requests\": 0}, \"service_tier\": \"standard\", \"cache_creation\": {\"ephemeral_1h_input_tokens\": 0, \"ephemeral_5m_input_tokens\": 0}, \"inference_geo\": \"\", \"iterations\": [], \"speed\": \"standard\", \"fallback_credit\": null}"
+  ],
+  "usage": {
+    "output_tokens_details": {
+      "thinking_tokens": 0
+    },
+    "input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 0,
+    "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "",
+    "iterations": [],
+    "speed": "standard",
+    "fallback_credit": null
+  },
+  "cli_cmd": [
+    "E:\\Program Files\\ClaudeCode\\claude.EXE"
+  ],
+  "session_id": "redacted-session-02",
+  "returncode": 1,
+  "elapsed_s": 0.921
+}

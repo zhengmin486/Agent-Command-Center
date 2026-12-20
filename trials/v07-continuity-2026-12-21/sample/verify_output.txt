@@ -1,0 +1,1 @@
+VERIFY_OK slugify=3/3 word_count=3/3

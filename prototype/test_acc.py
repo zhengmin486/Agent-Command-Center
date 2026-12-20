@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.1 端到端回归测试（标准库 unittest，不依赖第三方包）。"""
+"""ACC v0.7 端到端回归测试（标准库 unittest，不依赖第三方包）。"""
 from __future__ import annotations
 
 import json
@@ -114,12 +114,18 @@ class TestHandoff(AccTestCase):
 
         self.run_acc("handoff", "prepare", "--work", "W-1", "--from-attempt", "A-1", "--to-agent", "workbuddy-2",
                      "--entry-commit", "abc1234", "--verify-cmd", "python3 -m json.tool draft.json",
-                     "--next", "补齐剩余 2 个工具", "--do-not-redo", "不要重写已有 6 个工具", "--unknown", "未自检")
+                     "--next", "补齐剩余 2 个工具", "--do-not-redo", "不要重写已有 6 个工具", "--unknown", "未自检",
+                     "--constraint", "只使用标准库", "--decision", "保留 draft.json 的 schema")
         payload = json.loads(self.run_acc("handoff", "show", "--id", "H-1", "--format", "json"))
         self.assertEqual(payload["entry_commit"], "abc1234")
         self.assertEqual(payload["next_action"], "补齐剩余 2 个工具")
         self.assertEqual(payload["facts"][0]["verification"], "registered")
+        self.assertEqual(payload["constraints"], ["只使用标准库"])
+        self.assertEqual(payload["decisions"], ["保留 draft.json 的 schema"])
         self.assertEqual(payload["self_reports"][0], "已完成：完成 6/8；下一步：补齐剩余 2 个工具；阻塞：需要上一版 schema 样例")
+        resume = self.run_acc("resume", "--work", "W-1")
+        self.assertIn("## 约束", resume)
+        self.assertIn("## 已做决策", resume)
 
         self.run_acc("session", "register", "--agent", "workbuddy-2", "--title", "wb2")
         self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-2")
@@ -156,7 +162,13 @@ class TestHandoff(AccTestCase):
 
     def test_work_accept_auto_verifies_handoff(self):
         self._to_in_review_with_handoff()
+        self.run_acc("attempt", "artifact", "--attempt", "A-2", "--fence", "2", "--kind", "file",
+                     "--locator", "final.json", "--desc", "接手方最终文件")
         self.run_acc("attempt", "complete", "--attempt", "A-2", "--fence", "2", "--summary", "完成")
+        # v0.7 证据门：有交接包时，未核验任何产物不能验收（交接确认 ≠ 完成）
+        err = self.run_acc("work", "accept", "--work", "W-1", "--agent", "doubao", "--note", "无证据", expect=1)
+        self.assertIn("已核验产物", err)
+        self.run_acc("artifact", "verify", "--id", "ART-2", "--by", "doubao", "--note", "核对 final.json")
         self.run_acc("work", "accept", "--work", "W-1", "--agent", "doubao", "--note", "通过")
         status = self.run_acc("status", "--work", "W-1")
         self.assertIn("[done]", status)
@@ -957,6 +969,16 @@ class TestAlwaysOnDeployment(AccTestCase):
             for t in ("node.paired", "executor.enrolled", "node.heartbeat",
                       "executor.queued", "executor.dispatched", "executor.executed", "approval.task_closed"):
                 self.assertIn(t, ev_types)
+            # v0.7：Core 记录轮询/心跳流量计数与 Node 上报的轮询间隔（资源成本度量）
+            tr = conn.execute(
+                "SELECT SUM(requests) AS reqs, SUM(bytes_in) AS bin, SUM(bytes_out) AS bout"
+                " FROM traffic_counters WHERE node_id='sora'"
+            ).fetchone()
+            self.assertGreaterEqual(tr["reqs"], 2)
+            self.assertGreater(tr["bin"], 0)
+            self.assertGreater(tr["bout"], 0)
+            node_row = conn.execute("SELECT poll_interval_s FROM nodes WHERE id='sora'").fetchone()
+            self.assertAlmostEqual(node_row["poll_interval_s"], 0.1, places=3)
             conn.close()
 
             # 撤销后 mTLS 证书立即失效
@@ -972,6 +994,219 @@ class TestAlwaysOnDeployment(AccTestCase):
                     proc.kill()
             if proc.stdout:
                 proc.stdout.close()
+
+
+class TestContinuity(AccTestCase):
+    def test_adapter_capability_matrix_defaults_and_required_evidence(self):
+        self.seed_agents()
+        m = json.loads(self.run_acc("adapter", "matrix", "--format", "json"))
+        self.assertEqual(m["version"], "0.7")
+        self.assertIn("node_remote", m)
+        self.assertIn("acc_kernel_handoff", m)
+        for aid in ("doubao", "workbuddy-1"):
+            for layer in ("agent_integration", "session_control", "handoff"):
+                for cell in m["agents"][aid]["layers"][layer].values():
+                    self.assertEqual(cell["state"], "unknown")
+        err = self.run_acc("adapter", "declare", "--agent", "workbuddy-1", "--layer", "handoff",
+                           "--capability", "receive", "--state", "supported", "--evidence", "", expect=1)
+        self.assertIn("必须提供 --evidence", err)
+        self.run_acc("adapter", "declare", "--agent", "workbuddy-1", "--layer", "handoff",
+                     "--capability", "receive", "--state", "supported",
+                     "--evidence", "测试夹具：脚本读取 resume 并确认接手", "--verified-by", "test")
+        m2 = json.loads(self.run_acc("adapter", "matrix", "--agent", "workbuddy-1", "--format", "json"))
+        cell = m2["agents"]["workbuddy-1"]["layers"]["handoff"]["receive"]
+        self.assertEqual(cell["state"], "supported")
+        self.assertIn("测试夹具", cell["evidence"])
+        self.assertEqual(m2["agents"]["workbuddy-1"]["layers"]["session_control"]["start"]["state"], "unknown")
+        text = self.run_acc("adapter", "matrix")
+        self.assertIn("层1 PC Node 远程执行", text)
+        self.assertIn("不宣称", text + m["warning"])
+
+    def test_adapter_probe_declares_only_on_real_success_and_keeps_unknown_on_credential_error(self):
+        self.seed_agents()
+        ok_script = Path(self.tmp.name) / "fake_agent_ok.py"
+        ok_script.write_text(
+            "import sys, json\n"
+            "if '--version' in sys.argv:\n    print('fake-agent 1.2.3'); sys.exit(0)\n"
+            "print(json.dumps({'is_error': False, 'session_id': 'fake-session-1', 'result': 'ACC_NATIVE_OK', "
+            "'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        out = self.run_acc("adapter", "probe", "--agent", "workbuddy-1", "--cli", str(ok_script),
+                           "--live", "--format", "json")
+        res = json.loads(out)
+        self.assertEqual(res["version"], "fake-agent 1.2.3")
+        self.assertTrue(res["live"])
+        m = json.loads(self.run_acc("adapter", "matrix", "--agent", "workbuddy-1", "--format", "json"))
+        layers = m["agents"]["workbuddy-1"]["layers"]
+        self.assertEqual(layers["agent_integration"]["discover"]["state"], "supported")
+        self.assertEqual(layers["session_control"]["start"]["state"], "supported")
+        self.assertEqual(layers["agent_integration"]["result.read"]["state"], "supported")
+        # 只验证了最小 print 启动；resume/list/send 等未实测保持 unknown
+        self.assertEqual(layers["session_control"]["resume"]["state"], "unknown")
+        self.assertEqual(layers["agent_integration"]["session.list"]["state"], "unknown")
+
+        bad_script = Path(self.tmp.name) / "fake_agent_no_cred.py"
+        bad_script.write_text(
+            "import sys, json\n"
+            "if '--version' in sys.argv:\n    print('fake-agent 1.2.3'); sys.exit(0)\n"
+            "print(json.dumps({'is_error': True, 'api_error': 'no_credential', 'result': 'Not logged in', "
+            "'session_id': 'fake-session-2', 'usage': {'input_tokens': 0, 'output_tokens': 0}}))\n",
+            encoding="utf-8",
+        )
+        out = self.run_acc("adapter", "probe", "--agent", "workbuddy-2", "--cli", str(bad_script),
+                           "--live", "--format", "json")
+        res = json.loads(out)
+        self.assertIn("no_credential", " ".join(res["evidence"]))
+        m = json.loads(self.run_acc("adapter", "matrix", "--agent", "workbuddy-2", "--format", "json"))
+        layers = m["agents"]["workbuddy-2"]["layers"]
+        self.assertEqual(layers["session_control"]["start"]["state"], "unknown")
+        self.assertIn("no_credential", layers["session_control"]["start"]["evidence"])
+
+    def test_agent_watchdog_process_exit_heartbeat_timeout_session_closed_and_incident(self):
+        self.seed_agents()
+        self.make_work(title="进程退出")
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1")
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-1")
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            self.run_acc("attempt", "watch", "--attempt", "A-1", "--fence", "1",
+                         "--pid", str(proc.pid), "--heartbeat-timeout", "5")
+            proc.kill()
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        mon = json.loads(self.run_acc("attempt", "monitor", "--work", "W-1", "--format", "json"))
+        self.assertEqual(mon["count"], 1)
+        self.assertEqual(mon["detected"][0]["reason"], "process_exit")
+        self.assertEqual(mon["detected"][0]["source"], "process_probe")
+        diag = json.loads(self.run_acc("attempt", "diagnose", "--work", "W-1", "--format", "json"))
+        self.assertEqual(diag["category"], "agent_process")
+        self.assertTrue(diag["is_agent_failure"])
+        self.assertIn("[blocked]", self.run_acc("status", "--work", "W-1"))
+        # 旧 Attempt 的迟到写入被 fence/status 校验拒绝
+        self.run_acc("attempt", "heartbeat", "--attempt", "A-1", "--fence", "1", expect=1)
+        self.run_acc("attempt", "progress", "--attempt", "A-1", "--fence", "1", "--note", "迟到", expect=1)
+
+        # 心跳超时（Agent 无响应）——看护的是 Agent Attempt 心跳，而非 Core/Node 服务
+        self.make_work(title="心跳超时")
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1b")
+        self.run_acc("attempt", "start", "--work", "W-2", "--session", "S-2")
+        self.run_acc("attempt", "watch", "--attempt", "A-2", "--fence", "1",
+                     "--pid", str(os.getpid()), "--heartbeat-timeout", "1")
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE attempts SET last_heartbeat_at='2000-01-01T00:00:00Z' WHERE id='A-2'")
+        conn.execute("UPDATE attempt_watches SET last_heartbeat_at='2000-01-01T00:00:00Z' WHERE attempt_id='A-2'")
+        conn.commit(); conn.close()
+        mon = json.loads(self.run_acc("attempt", "monitor", "--work", "W-2", "--heartbeat-timeout", "5", "--format", "json"))
+        self.assertEqual(mon["detected"][0]["reason"], "agent_unresponsive")
+        self.assertEqual(mon["detected"][0]["source"], "heartbeat_timeout")
+        diag = json.loads(self.run_acc("attempt", "diagnose", "--work", "W-2", "--format", "json"))
+        self.assertEqual(diag["category"], "agent_unresponsive")
+        self.assertTrue(diag["is_agent_failure"])
+
+        # Session 被关闭（仍 running 的 Attempt 被识别）
+        self.make_work(title="会话关闭")
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1c")
+        self.run_acc("attempt", "start", "--work", "W-3", "--session", "S-3")
+        self.run_acc("session", "close", "--id", "S-3")
+        mon = json.loads(self.run_acc("attempt", "monitor", "--work", "W-3", "--format", "json"))
+        self.assertEqual(mon["detected"][0]["reason"], "session_closed")
+        diag = json.loads(self.run_acc("attempt", "diagnose", "--work", "W-3", "--format", "json"))
+        self.assertEqual(diag["category"], "session_failure")
+        self.assertTrue(diag["is_agent_failure"])
+
+        # 网络中断属于环境 incident，不把 Agent 标记为 failed
+        self.make_work(title="网络中断")
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1d")
+        self.run_acc("attempt", "start", "--work", "W-4", "--session", "S-4")
+        self.run_acc("incident", "record", "--work", "W-4", "--attempt", "A-4",
+                     "--kind", "network_unreachable", "--detail", "隧道断开（测试夹具）")
+        diag = json.loads(self.run_acc("attempt", "diagnose", "--work", "W-4", "--format", "json"))
+        self.assertEqual(diag["category"], "network")
+        self.assertFalse(diag["is_agent_failure"])
+        self.assertIn("INC-1", self.run_acc("incident", "list", "--work", "W-4"))
+        self.assertIn("A-4", self.run_acc("status", "--work", "W-4"))  # Attempt 仍 running
+        self.run_acc("attempt", "fail", "--attempt", "A-4", "--fence", "1",
+                     "--reason", "network_unreachable", expect=1)
+
+    def test_handoff_question_and_continuity_report_metrics(self):
+        self.seed_agents()
+        self.make_work()
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1")
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-1")
+        self.run_acc("attempt", "progress", "--attempt", "A-1", "--fence", "1", "--done", "部分", "--next", "剩余")
+        self.run_acc("attempt", "artifact", "--attempt", "A-1", "--fence", "1", "--kind", "file",
+                     "--locator", "draft.json", "--desc", "草稿")
+        self.run_acc("attempt", "fail", "--attempt", "A-1", "--fence", "1", "--reason", "process_exit",
+                     "--detail", "测试夹具模拟进程退出")
+        self.run_acc("handoff", "prepare", "--work", "W-1", "--from-attempt", "A-1", "--to-agent", "workbuddy-2",
+                     "--verify-cmd", "python3 -m json.tool draft.json", "--do-not-redo", "不要重写 draft.json",
+                     "--constraint", "只用标准库", "--decision", "保留 draft schema")
+        self.run_acc("session", "register", "--agent", "workbuddy-2", "--title", "wb2")
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-2")
+        self.run_acc("handoff", "deliver", "--id", "H-1", "--to-attempt", "A-2")
+        self.run_acc("handoff", "ack", "--id", "H-1", "--attempt", "A-2", "--fence", "2", "--note", "接手")
+        self.run_acc("handoff", "question", "--id", "H-1", "--note", "剩余项是否有 schema 版本要求？", "--by", "workbuddy-2")
+        self.run_acc("attempt", "artifact", "--attempt", "A-2", "--fence", "2", "--kind", "file",
+                     "--locator", "final.json", "--desc", "最终文件")
+        self.run_acc("artifact", "verify", "--id", "ART-2", "--by", "doubao", "--note", "json.tool 通过")
+        self.run_acc("attempt", "complete", "--attempt", "A-2", "--fence", "2", "--summary", "完成")
+        self.run_acc("work", "accept", "--work", "W-1", "--agent", "doubao", "--note", "验收通过")
+        rep = json.loads(self.run_acc("continuity", "report", "--work", "W-1", "--format", "json"))
+        self.assertEqual(rep["result"], "accepted")
+        self.assertEqual(rep["handoff"]["id"], "H-1")
+        self.assertEqual(rep["handoff_questions"], 1)
+        self.assertTrue(rep["handoff_verified"])
+        self.assertEqual(len(rep["artifacts_verified"]), 1)
+        self.assertIsNotNone(rep["timings_s"]["total_failure_to_accept"])
+        self.assertGreaterEqual(rep["timings_s"]["total_failure_to_accept"], 0)
+
+    def test_metrics_sample_and_report_zero_model_calls(self):
+        out = json.loads(self.run_acc("metrics", "sample", "--component", "test-harness",
+                                      "--pid", str(os.getpid()), "--format", "json"))
+        self.assertGreater(out["rss_kb"], 0)
+        self.assertGreaterEqual(out["cpu_percent"], 0)
+        self.assertIn("elapsed_s", out)
+        conn = sqlite3.connect(self.db)
+        conn.execute(
+            "INSERT INTO traffic_counters(bucket, node_id, requests, bytes_in, bytes_out) VALUES (?,?,?,?,?)",
+            ("2026-12-21T00", "sora", 10, 1000, 2000),
+        )
+        conn.commit(); conn.close()
+        rep = json.loads(self.run_acc("metrics", "report", "--format", "json"))
+        self.assertEqual(rep["model_calls_total"], 0)
+        self.assertEqual(rep["token_usage_total"], 0)
+        self.assertIn("test-harness", rep["resource_samples"])
+        self.assertEqual(rep["traffic"][0]["requests"], 10)
+        self.assertEqual(rep["traffic"][0]["bytes_in"], 1000)
+
+    def test_v07_demo_end_to_end_handoff_cycle(self):
+        root = Path(self.tmp.name) / "demo"
+        report = Path(self.tmp.name) / "report.md"
+        p = subprocess.run(
+            [sys.executable, str(HERE / "demo_v07.py"), "--root", str(root), "--report", str(report)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+        self.assertEqual(p.returncode, 0, msg=f"demo 失败：\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}")
+        data = json.loads(p.stdout)
+        self.assertEqual(data["result"], "accepted")
+        self.assertTrue(data["duplicate_work_avoided"])
+        self.assertEqual(data["handoff_questions"], 0)
+        self.assertEqual(data["manual_interventions_after_failure"], 0)
+        self.assertIn("VERIFY_OK", data["verify"])
+        self.assertGreaterEqual(len(data["artifacts_verified"]), 1)
+        for k in ("failure_to_handoff_prepare", "failure_to_resume", "handoff_delivery", "total_failure_to_accept"):
+            self.assertIsNotNone(data["timings_s"][k])
+        self.assertTrue((root / "workspace" / "text_tools.py").exists())
+        txt = (root / "workspace" / "text_tools.py").read_text(encoding="utf-8")
+        self.assertEqual(txt.count("def slugify"), 1)
+        self.assertEqual(txt.count("def word_count"), 1)
+        self.assertTrue(report.exists())
+        md = report.read_text(encoding="utf-8")
+        self.assertIn("人工对照样本", md)
+        self.assertIn("重复劳动检查", md)
 
 
 class TestMigration(AccTestCase):

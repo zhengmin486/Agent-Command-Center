@@ -15,7 +15,9 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.6：常开部署（云主机 Core + Sora Node 主动出站 mTLS）+ PC 本地桌面执行器 + 移动审批桥 + MCP 壳 + Node / 审批 / 唤醒薄片](prototype/README.md)
+- [原型 ACC v0.7：能力边界矩阵 + Agent 失效接续闭环 + 旧 Attempt 栅栏 + 资源/流量度量（叠加 v0.6 常开部署、桌面执行器、会话审批与 MCP 壳）](prototype/README.md)
+- [v0.7 能力边界与 Adapter 矩阵（四层分开、默认 unknown、证据规则）](docs/ADAPTER_MATRIX.md)
+- [v0.7 实测与交付报告（2026-12-21，受控测试执行器端到端闭环 + 原生 CLI 探测 + 资源流量）](trials/v07-continuity-2026-12-21/REPORT.md)
 - [v0.6 常开部署指南（云主机 Core / Sora Node / TLS 与配对 / 进程守护）](deploy/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
 - [首次真实试用（2026-12-20）：demo-project 多平台改造试用与总结](trials/demo-project-2026-12-20/README.md)（ACC v0 协调豆包 + 两个 WorkBuddy 的离线验收；含发现的问题与 v0 缺口）
 - [v0.3 试运行（2026-12-21）：远程 MCP 链路 + WorkBuddy 每日签到](trials/workbuddy-checkin-2026-12-21/README.md)（本机回环 Supergateway + `acc_host.py` 走通创建工作项/审批/验收；**WorkBuddy 实际未签到成功**，界面文案不代表到账）
@@ -43,6 +45,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v0.4 移动审批桥（DEC-022）**：`acc bridge serve` 提供本机 H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>` 链接。GET 只展示，POST 才由本人批准/拒绝，复用 CLI 同一审批内核；链接只在本机 CLI 签发、不加入 MCP 工具。默认 127.0.0.1，局域网需显式 `--host 0.0.0.0`；设备配对、TLS、公网 relay 仍后置。
 - **v0.5 PC 本地桌面执行器（DEC-023 / DEC-024 / DEC-025）**：不模拟、不绕过豆包宿主设备权限弹窗；改为 PC 上一次性 `executor enroll --confirm-pc` 授权 ACC 本地执行器。桌面授权按**一次任务**申请（`approval request --action desktop.task --payload '{"task":"...","actions":[...],"max_actions":N}'`），默认用**会话审批**：Agent 发 `approval ask` 的授权请求，用户文字回复「批准/拒绝」，Agent 用 `approval reply` 记账（via=chat）。批准后任务内白名单动作由 `acc executor act --approval AP-x --action desktop.* --payload ...` 排队，`executor serve` 自动执行，任务授权不因单个动作被消费；任务可 `approval close` 提前关闭、默认 30 分钟过期、达到动作上限自动关闭。白名单仅 screenshot/click/type_text/press_key，不执行任意 shell，复用 pywinauto/Pillow/pywin32。
 - **v0.6 常开部署架构（DEC-027）**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继，私有 CA、一次性配对码、客户端证书指纹与撤销，SQLite 仍是唯一真相源）；Sora Node 运行 `acc node agent` 主动出站心跳/轮询/回传，不监听入站端口；远程桌面动作仍受 `desktop.task` 任务级批准、白名单、上限与有效期约束；`acc_supervise.py` 负责崩溃重启。已通过 Pinggy raw TCP 临时隧道完成跨云主机↔Sora 实测（配对、心跳、远程截图、自动关闭、杀进程自动重启重连、撤销 401）；生产固定入口建议 Tailscale/Headscale 或 frp，移动端 UI 仍待后续。
+- **v0.7 能力边界与失效接续（DEC-028，议题 #2）**：新增 `adapter matrix/declare/probe` 把 Node 远程执行、原生 Agent 接入、Session 控制、跨 Agent 交接四层分开（默认 unknown，supported 必须附证据）；`attempt watch/heartbeat/monitor/diagnose` 基于 PID/心跳/session/Node 在线度检出 Agent 失效并分类，网络/ACC 自身故障只记 `incident` 不归咎 Agent；`handoff prepare` 支持约束/决策/快照，`work accept`/`handoff verify` 要求至少一个 verified 产物，`continuity report` 汇总失效到验收的耗时/人工介入/追问/重复劳动；Core 记录 `poll_interval_s` 与请求/流量计数，`metrics sample/report` 跨平台采样资源并报告零模型调用；受控测试执行器 `acc_worker.py` + `demo_v07.py` 真实跑通闭环（明确不是原生商业 Agent）；Sora 本机 Claude Code `--live` 探测因未登录 `no_credential`，原生 Session 控制能力仍标 unknown。详见 `docs/ADAPTER_MATRIX.md` 与 `trials/v07-continuity-2026-12-21/`。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。

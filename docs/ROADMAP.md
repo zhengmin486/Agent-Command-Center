@@ -1,6 +1,6 @@
 # 项目路线图
 
-> 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027 修订）。阶段以可验证能力为准，不预设日历日期。
+> 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027、DEC-028 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
 
 ## Phase 0：产品定义与架构验证
@@ -78,6 +78,7 @@
 - [x] v0.5 会话审批（默认授权流程）：`acc approval ask --id AP-6` 生成给用户看的【ACC 授权请求】，用户在会话中文字回复「批准」或「拒绝」，Agent 用 `acc approval reply --reply <原话> --fingerprint <fp>` 记账（`decided_by=user`、`via=chat`、用户原话写入 decision_note）；只接受明确批准/拒绝，含糊回复保持 pending；不再依赖手机点链接或公网隧道。
 - [x] v0.5 PC 本地桌面执行器原型：`acc executor enroll --confirm-pc`（PC 一次授权）+ `acc approval request --action desktop.task --payload`（任务策略绑定指纹）+ `acc executor act`（任务内白名单动作排队）+ `acc executor serve`（自动执行白名单 `desktop.screenshot/click/type_text/press_key`）；任务授权需 user 批准、默认 30 分钟过期、可 `approval close` 提前关闭、达到 `max_actions` 自动关闭；在 SORA 本机验证截图/点击/中文输入/操作后截图；不绕过豆包宿主权限弹窗，改为 ACC 自己的受控执行通道。
 - [x] v0.5.1 本机 Agent 应用盘点：`acc agent discover` 参考 CC Switch / OpenAgents registry / ACP Registry，只读探测 Windows 注册表、进程、PATH 与配置目录，并在 Sora `trial.db` 幂等登记 14 个本地 Agent 应用（豆包、WorkBuddy、WorkBuddy AI、TRAE CN、Cursor、Qoder、Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot）；能力保持 unknown，不自动配置 wake，后续逐项接真实 Adapter。
+- [x] v0.7 能力边界与失效接续闭环（DEC-028，对应议题 #2）：`adapter matrix/declare/probe` 分开 Node 远程执行 / 原生 Agent 接入 / Session 控制 / 跨 Agent 交接四层，默认 unknown，supported 必须附真实证据；`attempt watch/heartbeat/monitor/diagnose` 基于 PID/心跳/session/Node 在线度检测 Agent 失效，网络/ACC 自身故障只记 `incident` 不归咎 Agent；`handoff prepare` 支持约束/决策/快照，验收要求至少一个 verified 产物，`continuity report` 汇总失效→交接→验收耗时/人工介入/追问/重复劳动；Core 记录 `poll_interval_s` 与请求/流量计数，`metrics sample/report` 跨平台采样资源并如实报告零模型调用；受控测试适配器 `acc_worker.py` + `demo_v07.py` 真实跑通闭环（并明确不是原生商业 Agent）；Sora 本机 Claude Code `--live` 因未登录 no_credential，原生 Session 控制保持 unknown。证据：`trials/v07-continuity-2026-12-21/`、`docs/ADAPTER_MATRIX.md`。
 - [ ] 云主机 Agent 作为值守控制方：定时巡检、日志汇总；受同一套审批/fence/actor 审计约束，不能自批高风险审批或自验。
 - [ ] 真实审批/适配桥接：优先接 ACP `session/request_permission`（Codex CLI 等）与 OpenCode permission reply；再评估 MCP elicitation/审批扩展。
 

@@ -212,6 +212,18 @@
 - 验证：2026-12-21 在云主机部署 Core + Pinggy TCP 隧道、在 Sora 部署 Node，实测 mTLS 配对、一次性配对码、心跳、远程白名单截图（`desktop.screenshot` → 1920×1080 截图回传路径）、任务授权达到上限自动关闭、Core/Node 进程被杀后 supervisor 自动重启并自动重连、`core revoke` 后 401；回归测试 `TestAlwaysOnDeployment` 覆盖无证书 401、配对、心跳、poll/result、幂等与撤销。
 - 边界：Pinggy 免费隧道不是生产入口（60 分钟、端口会变）；未在真实 Tailscale/Headscale/frp 账号上部署；桌面执行器授权仍是单 Node 模型（`executor_enrolled_node`）；结果回传为 at-most-once；移动端 UI 与真实 ACP adapter 仍属后续缺口。
 
+### DEC-028：v0.7 能力边界矩阵、失效接续闭环、旧 Attempt 防迟到写入与成本度量（议题 #2）
+- 状态：Accepted（2026-12-21）
+- 背景：v0.6 审查（GitHub issue #2）指出远程执行基础设施已成形，但“原生商业 Agent Session 能力”“Agent 失效接续闭环”“旧 Attempt 迟到写入与降级/故障边界”“资源/轮询/模型调用成本度量”仍缺证据或验证。用户要求按 2 号议题迭代 v0.7。
+- 决定：
+  1. **P0 四层能力边界矩阵**：新增 `adapter_capabilities` 表与 `acc adapter matrix|declare|probe`，把 `node_remote`（Node 桌面白名单执行）、`agent_integration`（发现/会话列举/读取/发消息/恢复/取消/结果读取）、`session_control`（启动/恢复/取消/读状态/发消息）、`handoff`（接收/续接/验收）四层分开；所有能力默认 `unknown`。`adapter declare --state supported` 必须附非空 `--evidence` 并记事件；`adapter probe` 只有在真实调用成功并拿到 session_id 时才声明 supported，凭据不足只保持 unknown 并记录失败证据。`adapter matrix` 单独展示 Node 远程执行与 ACC 交接内核（不得与原生商业 Agent 能力混写）。
+  2. **Agent 失效检测与接续**：新增 `attempt_watches` 表与 `acc attempt watch|heartbeat|monitor`；`watch` 绑定执行进程 PID 与心跳阈值（默认 30s，可配），`heartbeat`/`attempt progress` 更新 `last_heartbeat_at`；`monitor` 扫描 `process_exit`（跨平台 PID 存活探测）、`session_closed`、`agent_unresponsive`，自动把 Attempt 落为 failed/blocked 并写 `failure.detected` 事件（source=`process_probe|session_state|heartbeat_timeout`）。`attempt diagnose` 给出失效分类与证据：Agent 类失效（quota/rate-limit/process/heartbeat/session/protocol/other）映射为 `agent_*`/`session_failure`/`unknown` 并 `is_agent_failure=true`；`network_unreachable`、`acc_service_fault` 映射为 `network`/`acc_service` 且明确 **不标记 Agent failed**。新增 `incidents` 表与 `acc incident record|list` 记录网络/ACC 故障；`attempt fail` 拒绝用基础设施原因给 Agent 记失败。
+  3. **交接与验收证据门**：`handoff prepare` 增加 `--constraint`、`--decision`、`--snapshot-path`（由协调层调用 `acc snapshot` 并登记快照产物）；交接 JSON/Markdown/resume 渲染约束、已做决策与未知；若目标 Agent `handoff.receive != supported`，输出明确降级警告，不宣称其能自动接续。`handoff question` 记录接手方追问；`work accept` 与 `handoff verify` 若存在交接包则要求至少一个 `verification=verified` 的产物，错误提示“交接确认 ≠ 完成”；`continuity report` 输出从失效到验收各阶段时间差、失败后人工介入数（工作项级 `actor=user` 且非审批事件）、追问数、重复劳动核验与最终结果。
+  4. **成本/流量度量与旧尝试栅栏**：新增 `resource_samples` 表与 `acc metrics sample|report`（跨平台读取进程累计 CPU/RSS/运行时长；`model_calls_total=0`、`token_usage_total=0` 如实反映 ACC 内核不调用模型）；Core 增加 `traffic_counters` 按 UTC 小时桶累计请求数与 JSON payload 字节（不含 HTTP/TLS 头），并保存 Node 上报的 `poll_interval_s`。继续沿用 Attempt `fence` 拒绝旧执行者迟到写入，并新增回归覆盖。
+  5. **端到端演示与诚实边界**：新增 `prototype/acc_worker.py` 受控测试执行器（纯本地脚本，零 LLM）与 `prototype/demo_v07.py`，真实跑通“worker-a 写 slugify → 被终止 → monitor 检出 process_exit → route → handoff prepare（含约束/决策/快照）→ worker-b 读 `.acc/resume.md`/`.acc/resume.json` ack 后只补 word_count → 独立验证脚本 `VERIFY_OK slugify=3/3 word_count=3/3` → 产物核验 → work accept → continuity report”。演示报告必须标注“受控测试执行器，不是原生商业 Agent”；Sora 本机 Claude Code `--live` 探测因未登录返回 `no_credential`、token=0，相关能力保持 unknown，不得宣称已接入原生商业 Agent Session。
+- 验证：`prototype/test_acc.py` 新增 `TestContinuity` 6 个用例；全量 25 用例在 Sora 实跑 **25 OK / 1 skip（131.6s，skip 为需系统 openssl 的 v0.6 用例）**，在云主机实跑 **25 OK / 1 skip（96.5s，skip 为仅 Windows 的桌面截图用例）**；真实端到端见 `trials/v07-continuity-2026-12-21/REPORT.md`（受控执行器，result=accepted，duplicate_work_avoided=true，manual_interventions_after_failure=0，handoff_questions=0）；能力矩阵与实测见 `docs/ADAPTER_MATRIX.md`；资源/流量见 `trials/v07-continuity-2026-12-21/RESOURCE_COST.md`。
+- 边界：原生商业 Agent Session 控制、session.list/read/send/resume/cancel、真实 ACP adapter 仍未知/未实现；人工交接对照样本未采集；固定入口 Tailscale/Headscale/frp 未真实部署，仍是 Pinggy 临时隧道；多 Node 执行器授权与 at-most-once 回传边界未变。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

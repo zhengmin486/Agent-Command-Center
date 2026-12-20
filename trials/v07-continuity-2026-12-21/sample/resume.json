@@ -1,0 +1,94 @@
+{
+  "work": {
+    "id": "W-1",
+    "title": "文本工具 slugify 与 word_count（受控接续演示）",
+    "status": "done",
+    "goal": "在 text_tools.py 实现 slugify 与 word_count，不安装第三方依赖",
+    "acceptance": "verify_text_tools.py 全部断言通过；text_tools.py 中 slugify 实现只保留一份且由 B 续接时未重写",
+    "reviewer": "doubao"
+  },
+  "latest_attempt": {
+    "id": "A-2",
+    "agent": "worker-b",
+    "status": "delivered",
+    "fence": 2,
+    "note": "已基于交接包保留 slugify 并补全 word_count，等待独立验收",
+    "progress": {
+      "note": "B 已读取交接入口（.acc/resume.md），按 do_not_redo 跳过 slugify 重写",
+      "done": "核对 slugify 已存在且实现有效（只读检查，未改写）",
+      "next": "在 text_tools.py 追加 word_count，登记最终产物"
+    }
+  },
+  "handoff": {
+    "id": "H-1",
+    "status": "verified",
+    "from_attempt": "A-1",
+    "to_agent": "worker-b",
+    "to_attempt": "A-2",
+    "entry_commit": "workspace-no-git",
+    "next_action": "在保留已有 slugify 的前提下补全 word_count，然后运行 verify_text_tools.py",
+    "verify_cmd": "python verify_text_tools.py",
+    "next_steps": [
+      "只读核对已有 slugify 有效（禁止重写）",
+      "在 text_tools.py 追加 word_count"
+    ],
+    "do_not_redo": [
+      "不要重写或删除 text_tools.py 中已有的 slugify 实现"
+    ],
+    "constraints": [
+      "只使用 Python 标准库；不安装第三方依赖",
+      "只修改 text_tools.py，不改变验收脚本 verify_text_tools.py"
+    ],
+    "decisions": [
+      "slugify 采用小写化 + 非字母数字转空格 + 连字符连接"
+    ],
+    "unknowns": [
+      "verify_text_tools.py 尚未由独立验收人运行"
+    ],
+    "self_reports": [
+      "已完成：已实现 slugify 于 text_tools.py（基础用例人工核对）；下一步：实现 word_count 并运行 verify_text_tools.py"
+    ]
+  },
+  "artifacts": [
+    {
+      "id": "ART-3",
+      "kind": "file",
+      "locator": "D:\\Temp\\acc-v07-trial-run\\workspace\\text_tools.py",
+      "description": "B 最终成果：保留 A 的 slugify 并追加 word_count",
+      "verification": "verified",
+      "verified_by": "doubao",
+      "attempt": "A-2"
+    },
+    {
+      "id": "ART-4",
+      "kind": "snapshot",
+      "locator": "snapshot:D:\\Temp\\acc-v07-trial-run\\workspace@nogit",
+      "description": "非 git 目录：4 个文件 / 986 字节；独立验收：verify_text_tools.py rc=0；VERIFY_OK slugify=3/3 word_count=3/3",
+      "verification": "verified",
+      "verified_by": "doubao",
+      "attempt": null
+    },
+    {
+      "id": "ART-1",
+      "kind": "file",
+      "locator": "D:\\Temp\\acc-v07-trial-run\\workspace\\text_tools.py",
+      "description": "A 部分成果：text_tools.py 仅含 slugify（待 B 补全 word_count）",
+      "verification": "registered",
+      "verified_by": null,
+      "attempt": "A-1"
+    },
+    {
+      "id": "ART-2",
+      "kind": "snapshot",
+      "locator": "snapshot:D:\\Temp\\acc-v07-trial-run\\workspace@nogit",
+      "description": "非 git 目录：3 个文件 / 764 字节",
+      "verification": "registered",
+      "verified_by": null,
+      "attempt": "A-1"
+    }
+  ],
+  "pending_approvals": [],
+  "pending_approvals_total": 0,
+  "artifacts_total": 4,
+  "pending": "已完成，无需接手。"
+}

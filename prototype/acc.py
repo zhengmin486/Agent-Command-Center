@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.6 —— 常开部署版：在 v0.5 内核上增加云主机 Core 常驻中继 + Sora Node 主动出站连接。
+"""ACC v0.7 —— 连续性与能力边界版：v0.6 常开部署之上，正视 Agent 失效接续闭环（议题 #2）。
 
 设计要点（对应 docs/DECISIONS.md）：
 - 确定性内核 + 零 LLM：不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017）。
@@ -16,6 +16,11 @@
 - v0.6 常开部署：`acc core serve` 在云主机常驻 HTTPS + mTLS 中继；Sora Node 用一次性配对码
   换客户端证书后主动出站连接（不监听入站端口），通过心跳/轮询拉取 Core 上已批准的白名单动作并回传结果。
   Core 仍是唯一真相源；`acc_supervise.py` 提供跨平台进程守护，部署脚本见 deploy/。
+- v0.7 接续闭环（DEC-028）：`adapter` 四层能力矩阵（PC Node 远程执行 / 原生 Agent 接入 / Session 控制 /
+  跨 Agent 交接）默认 unknown，只有真实接口证据才能声明 supported；`attempt watch/heartbeat/monitor`
+  看护的是 Agent 执行进程与心跳（不是只守 Core/Node 服务进程）；`incident` 记录网络/ACC 服务故障，
+  不归咎 Agent；有交接包时验收必须至少有一个 `verified` 产物；`metrics` / `continuity report`
+  量化资源、流量、人工介入与接续耗时。受限测试执行器见 acc_worker.py + demo_v07.py（不冒充原生商业 Agent）。
 """
 from __future__ import annotations
 
@@ -100,7 +105,11 @@ CREATE TABLE IF NOT EXISTS attempts (
   status TEXT DEFAULT 'running',          -- running / delivered / failed / cancelled
   note TEXT,
   started_at TEXT,
-  ended_at TEXT
+  ended_at TEXT,
+  last_heartbeat_at TEXT,
+  failure_reason TEXT,
+  failure_detail TEXT,
+  summary TEXT
 );
 CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY,
@@ -156,7 +165,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   capabilities TEXT DEFAULT '',
   last_seen_at TEXT,
   note TEXT,
-  created_at TEXT
+  created_at TEXT,
+  poll_interval_s REAL
 );
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY,
@@ -245,6 +255,56 @@ CREATE TABLE IF NOT EXISTS node_credentials (
   last_ip TEXT,
   note TEXT
 );
+CREATE TABLE IF NOT EXISTS adapter_capabilities (
+  agent_id TEXT NOT NULL,
+  layer TEXT NOT NULL,                     -- agent_integration / session_control / handoff
+  capability TEXT NOT NULL,
+  state TEXT DEFAULT 'unknown',            -- unknown / supported / unsupported
+  evidence TEXT,
+  verified_by TEXT,
+  verified_at TEXT,
+  note TEXT,
+  PRIMARY KEY(agent_id, layer, capability)
+);
+CREATE TABLE IF NOT EXISTS attempt_watches (
+  attempt_id TEXT PRIMARY KEY,
+  work_id TEXT NOT NULL,
+  pid INTEGER,
+  heartbeat_timeout REAL DEFAULT 90,
+  recorded_at TEXT,
+  last_check_at TEXT,
+  last_heartbeat_at TEXT,
+  status TEXT DEFAULT 'watching'           -- watching / detected
+);
+CREATE TABLE IF NOT EXISTS incidents (
+  id TEXT PRIMARY KEY,
+  work_id TEXT,
+  attempt_id TEXT,
+  node_id TEXT,
+  kind TEXT NOT NULL,                      -- network_unreachable / acc_service_fault / other
+  detail TEXT,
+  status TEXT DEFAULT 'open',              -- open / resolved
+  created_at TEXT,
+  resolved_at TEXT
+);
+CREATE TABLE IF NOT EXISTS resource_samples (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT,
+  component TEXT,
+  pid INTEGER,
+  rss_kb REAL,
+  cpu_percent REAL,
+  interval_sec REAL,
+  note TEXT
+);
+CREATE TABLE IF NOT EXISTS traffic_counters (
+  bucket TEXT NOT NULL,                    -- UTC 小时桶 YYYY-MM-DDTHH
+  node_id TEXT NOT NULL,
+  requests INTEGER DEFAULT 0,
+  bytes_in INTEGER DEFAULT 0,
+  bytes_out INTEGER DEFAULT 0,
+  PRIMARY KEY(bucket, node_id)
+);
 """
 
 
@@ -298,6 +358,15 @@ def ensure_columns(conn: sqlite3.Connection):
             ("consumed_by", "TEXT"),
             ("task_closed_at", "TEXT"),
             ("task_close_reason", "TEXT"),
+        ],
+        "attempts": [
+            ("last_heartbeat_at", "TEXT"),
+            ("failure_reason", "TEXT"),
+            ("failure_detail", "TEXT"),
+            ("summary", "TEXT"),
+        ],
+        "nodes": [
+            ("poll_interval_s", "REAL"),
         ],
     }
     for table, cols in wanted.items():
@@ -693,6 +762,10 @@ def render_handoff_md(h: sqlite3.Row) -> str:
     lines += [f"{i}. {s}" for i, s in enumerate(p["next_steps"], 1)] if p["next_steps"] else ["- （无）"]
     lines += ["", "## 不要重复做"]
     lines += [f"- {s}" for s in p["do_not_redo"]] if p["do_not_redo"] else ["- （无）"]
+    if p.get("constraints"):
+        lines += ["", "## 约束"] + [f"- {s}" for s in p["constraints"]]
+    if p.get("decisions"):
+        lines += ["", "## 已做决策"] + [f"- {s}" for s in p["decisions"]]
     lines += [
         "",
         "---",
@@ -2342,6 +2415,13 @@ def cmd_work_accept(args):
     if latest is None or latest["status"] != "delivered":
         die(f"工作项 {w['id']} 最新的 Attempt 尚未 delivered，不能验收。")
     _validate_reviewer(conn, w, args.agent, latest)
+    has_handoff = conn.execute("SELECT id FROM handoffs WHERE work_id=? LIMIT 1", (w["id"],)).fetchone()
+    verified_art = conn.execute(
+        "SELECT id FROM artifacts WHERE work_id=? AND verification='verified' LIMIT 1", (w["id"],)
+    ).fetchone()
+    if has_handoff and not verified_art:
+        die(f"工作项 {w['id']} 存在交接包，但尚无已核验产物（verification=verified）；"
+            "交接确认 ≠ 完成，不能仅凭接手方 complete 验收。先用 acc artifact verify 核验至少一个产物。")
     conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
     hs = conn.execute(
         "SELECT id FROM handoffs WHERE work_id=? AND to_attempt=? AND status='acknowledged'",
@@ -2418,9 +2498,9 @@ def cmd_attempt_start(args):
     n = conn.execute("SELECT COALESCE(MAX(attempt_no), 0) FROM attempts WHERE work_id=?", (w["id"],)).fetchone()[0] + 1
     aid = next_id(conn, "attempts", "A")
     conn.execute(
-        "INSERT INTO attempts(id, work_id, session_id, agent_id, attempt_no, fence, status, note, started_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (aid, w["id"], s["id"], s["agent_id"], n, n, "running", args.note, now()),
+        "INSERT INTO attempts(id, work_id, session_id, agent_id, attempt_no, fence, status, note, started_at, last_heartbeat_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (aid, w["id"], s["id"], s["agent_id"], n, n, "running", args.note, now(), now()),
     )
     conn.execute("UPDATE work_items SET status='in_progress', updated_at=? WHERE id=?", (now(), w["id"]))
     log(conn, "attempt.started", s["agent_id"], work_id=w["id"], attempt_id=aid, agent_id=s["agent_id"],
@@ -2436,6 +2516,8 @@ def cmd_attempt_progress(args):
         die("至少提供 --note / --done / --next / --blocked 之一。")
     payload = {"note": args.note or "", "done": args.done, "next": args.next, "blocked": args.blocked,
                "source": "agent_self_report"}
+    conn.execute("UPDATE attempts SET last_heartbeat_at=? WHERE id=?", (now(), a["id"]))
+    conn.execute("UPDATE attempt_watches SET last_heartbeat_at=?, last_check_at=? WHERE attempt_id=?", (now(), now(), a["id"]))
     log(conn, "attempt.progress", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
         payload=payload)
     conn.commit()
@@ -2508,27 +2590,45 @@ def cmd_artifact_list(args):
     )
 
 
+AGENT_FAILURE_REASONS = ("quota_exhausted", "rate_limited", "process_exit", "session_closed",
+                         "protocol_error", "agent_unresponsive", "other")
+INFRA_FAILURE_REASONS = ("network_unreachable", "acc_service_fault")
+
+
 def cmd_attempt_fail(args):
     conn = connect()
     a = check_fence(conn, args.attempt, args.fence)
-    conn.execute("UPDATE attempts SET status='failed', ended_at=?, note=? WHERE id=?",
-                 (now(), f"{args.reason}: {args.detail}" if args.detail else args.reason, a["id"]))
-    conn.execute("UPDATE work_items SET status='blocked', updated_at=? WHERE id=?", (now(), a["work_id"]))
+    if args.reason in INFRA_FAILURE_REASONS:
+        die(f"{args.reason} 属于网络/ACC 服务故障，不应把 Agent 标记为 failed；"
+            f"请改用 acc incident record --kind {args.reason} --work {a['work_id']} --detail \"...\" 记录环境事件。")
+    if args.reason not in AGENT_FAILURE_REASONS:
+        die(f"未知失效原因 {args.reason}；可选：{', '.join(AGENT_FAILURE_REASONS)}")
+    ts = now()
+    conn.execute(
+        "UPDATE attempts SET status='failed', ended_at=?, note=?, failure_reason=?, failure_detail=? WHERE id=?",
+        (ts, f"{args.reason}: {args.detail}" if args.detail else args.reason,
+         args.reason, args.detail or f"failure_reason={args.reason}", a["id"]),
+    )
+    conn.execute("UPDATE work_items SET status='blocked', updated_at=? WHERE id=?", (ts, a["work_id"]))
+    conn.execute("UPDATE attempt_watches SET status='detected', last_check_at=? WHERE attempt_id=?", (ts, a["id"]))
     log(conn, "attempt.failed", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
-        payload={"reason": args.reason, "detail": args.detail})
+        payload={"reason": args.reason, "detail": args.detail, "source": "explicit_report"})
+    log(conn, "failure.detected", "agent", work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
+        payload={"reason": args.reason, "detail": args.detail, "source": "explicit_report", "detected_at": ts})
     if args.reason == "quota_exhausted":
         log(conn, "quota.exhausted", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
             payload={"detail": args.detail})
     conn.commit()
     print(f"已记录失效：{a['id']}（{args.reason}）。工作项 {a['work_id']} → blocked。")
     print(f"下一步：acc route --work {a['work_id']}；然后 acc handoff prepare --work {a['work_id']} --from-attempt {a['id']} --to-agent <接手 Agent>")
+    print("提示：网络中断/ACC 服务故障不是 Agent 失效，请用 acc incident record 记录；Agent 进程/心跳由 acc attempt monitor 检测。")
 
 
 def cmd_attempt_complete(args):
     conn = connect()
     a = check_fence(conn, args.attempt, args.fence)
-    conn.execute("UPDATE attempts SET status='delivered', ended_at=?, note=? WHERE id=?",
-                 (now(), args.summary, a["id"]))
+    conn.execute("UPDATE attempts SET status='delivered', ended_at=?, note=?, summary=? WHERE id=?",
+                 (now(), args.summary, args.summary, a["id"]))
     conn.execute("UPDATE work_items SET status='in_review', updated_at=? WHERE id=?", (now(), a["work_id"]))
     log(conn, "attempt.completed", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
         payload={"summary": args.summary, "source": "agent_self_report"})
@@ -2603,6 +2703,25 @@ def cmd_handoff_prepare(args):
         die(f"接手 Agent {to_agent['id']} 当前 quota_state={to_agent['quota_state']}，不可派单；"
             "请先用 `acc agent quota` 更新额度状态，或改选其他 Agent / wait_for_reset。")
 
+    if args.snapshot_path:
+        snap = _workspace_snapshot(args.snapshot_path)
+        locator = f"snapshot:{snap['path']}@{snap['head'] or 'nogit'}"
+        snap_bits = []
+        if snap["head"]:
+            snap_bits.append(f"git HEAD {snap['head']}")
+            snap_bits.append(f"dirty {len(snap['dirty'])} 个文件")
+            if snap["diffstat"]:
+                snap_bits.append(snap["diffstat"])
+        else:
+            snap_bits.append(f"非 git 目录：{snap['file_count']} 个文件 / {snap['bytes']} 字节")
+        art_snap = next_id(conn, "artifacts", "ART")
+        conn.execute(
+            "INSERT INTO artifacts(id, work_id, attempt_id, kind, locator, description, created_at) VALUES (?,?,?,?,?,?,?)",
+            (art_snap, w["id"], a["id"], "snapshot", locator, _short("；".join(snap_bits), 240), now()),
+        )
+        log(conn, "workspace.snapshot", "acc", work_id=w["id"], attempt_id=a["id"],
+            payload={**snap, "artifact": art_snap, "note": "handoff.prepare snapshot"})
+
     arts = conn.execute("SELECT * FROM artifacts WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
     facts = [{"kind": x["kind"], "locator": x["locator"], "description": x["description"], "attempt": x["attempt_id"],
               "verification": x["verification"] or "registered", "verified_by": x["verified_by"],
@@ -2634,15 +2753,22 @@ def cmd_handoff_prepare(args):
     next_steps = args.next or (["按“下一步动作 / 建议下一步”继续未完成部分。"]
                                + (["完成后运行验收命令（若已提供），再回报结果。"] if args.verify_cmd else []))
     do_not_redo = args.do_not_redo or []
+    constraints = args.constraint or []
+    decisions = args.decision or []
     next_action = args.next_action or last_progress_next or (next_steps[0] if next_steps else None)
     fence = conn.execute("SELECT COALESCE(MAX(fence),0) FROM attempts WHERE work_id=?", (w["id"],)).fetchone()[0] + 1
+    target_cap = {"state": "unknown", "evidence": ""}
+    try:
+        target_cap = _import_v06("acc_continuity").get_capability(conn, to_agent["id"], "handoff", "receive")
+    except Exception:
+        pass
 
     hid = next_id(conn, "handoffs", "H")
     payload = {
         "handoff_id": hid,
         "work": {"id": w["id"], "title": w["title"], "goal": w["goal"], "acceptance": w["acceptance"]},
         "from": {"agent": a["agent_id"], "attempt": a["id"], "session": a["session_id"], "failure": reason},
-        "to": {"agent": to_agent["id"]},
+        "to": {"agent": to_agent["id"], "handoff_receive_capability": target_cap.get("state", "unknown")},
         "fence": fence,
         "entry_commit": args.entry_commit,
         "next_action": next_action,
@@ -2653,6 +2779,8 @@ def cmd_handoff_prepare(args):
         "unknowns": unknowns,
         "next_steps": next_steps,
         "do_not_redo": do_not_redo,
+        "constraints": constraints,
+        "decisions": decisions,
     }
     t = now()
     conn.execute(
@@ -2663,6 +2791,11 @@ def cmd_handoff_prepare(args):
         payload={"handoff": hid, "to_agent": to_agent["id"], "fence": fence})
     conn.commit()
     print(f"已生成交接包 {hid}（draft，目标 {to_agent['id']}，fence={fence}）")
+    if target_cap.get("state") != "supported":
+        print(f"注意：目标 {to_agent['id']} 的 handoff.receive 能力为 {target_cap.get('state', 'unknown')}；"
+              "本交接需脚本/人工驱动接手方读取 resume，不宣称目标 Agent 已能自动接续。")
+        print(f"      能力声明参考：acc adapter declare --agent {to_agent['id']} --layer handoff --capability receive "
+              "--state supported --evidence \"<实测依据>\"")
     print(f"查看完整包：acc handoff show --id {hid} --format md")
     print(f"接手方精简入口：acc resume --work {w['id']}；或写入项目：acc resume --work {w['id']} --write <项目目录>")
     print(f"接手者 {to_agent['id']} 开好新会话后：acc attempt start --work {w['id']} --session <S-id>，再 acc handoff deliver --id {hid} --to-attempt <A-id>")
@@ -2726,6 +2859,12 @@ def cmd_handoff_verify(args):
     if latest is None or latest["id"] != to_attempt["id"]:
         die(f"交接包 {h['id']} 的接手 Attempt {to_attempt['id']} 不是工作项 {w['id']} 的最新 Attempt，不能据此验收。")
     _validate_reviewer(conn, w, args.agent, to_attempt)
+    verified_art = conn.execute(
+        "SELECT id FROM artifacts WHERE work_id=? AND verification='verified' LIMIT 1", (w["id"],)
+    ).fetchone()
+    if not verified_art:
+        die(f"交接包 {h['id']} 验收前必须至少有一个已核验产物（verification=verified）；"
+            "请先运行 acc artifact verify --id <ART-id> --by <验收人> --note \"核验证据\"。")
     conn.execute("UPDATE handoffs SET status='verified', updated_at=? WHERE id=?", (now(), h["id"]))
     conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
     log(conn, "handoff.verified", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
@@ -2818,6 +2957,8 @@ def build_resume(conn, w) -> dict:
             "next_action": _short(hp.get("next_action"), 160), "verify_cmd": _short(hp.get("verify_cmd"), 160),
             "next_steps": [_short(x, 160) for x in hp.get("next_steps", [])[:5]],
             "do_not_redo": [_short(x, 160) for x in hp.get("do_not_redo", [])[:5]],
+            "constraints": [_short(x, 160) for x in hp.get("constraints", [])[:4]],
+            "decisions": [_short(x, 160) for x in hp.get("decisions", [])[:4]],
             "unknowns": [_short(x, 160) for x in hp.get("unknowns", [])[:4]],
             "self_reports": [_short(x, 140) for x in hp.get("self_reports", [])[-3:]],
         },
@@ -2881,6 +3022,10 @@ def render_resume_md(d: dict) -> str:
     if h:
         if h["do_not_redo"]:
             lines += ["", "## 不要重复做"] + [f"- {x}" for x in h["do_not_redo"]]
+        if h.get("constraints"):
+            lines += ["", "## 约束"] + [f"- {x}" for x in h["constraints"]]
+        if h.get("decisions"):
+            lines += ["", "## 已做决策"] + [f"- {x}" for x in h["decisions"]]
         if h["unknowns"]:
             lines += ["", "## 未知 / 待核实"] + [f"- {x}" for x in h["unknowns"]]
         if h["next_steps"]:
@@ -3112,11 +3257,68 @@ def cmd_node_remote_status(args):
 
 
 # --------------------------------------------------------------------------- #
+# v0.7 连续性/能力边界命令入口（实现分别在 acc_continuity.py / acc_worker.py）
+# --------------------------------------------------------------------------- #
+
+
+def cmd_adapter_matrix(args):
+    _import_v06("acc_continuity").cmd_adapter_matrix(args)
+
+
+def cmd_adapter_declare(args):
+    _import_v06("acc_continuity").cmd_adapter_declare(args)
+
+
+def cmd_adapter_probe(args):
+    _import_v06("acc_continuity").cmd_adapter_probe(args)
+
+
+def cmd_attempt_heartbeat(args):
+    _import_v06("acc_continuity").cmd_attempt_heartbeat(args)
+
+
+def cmd_attempt_watch(args):
+    _import_v06("acc_continuity").cmd_attempt_watch(args)
+
+
+def cmd_attempt_monitor(args):
+    _import_v06("acc_continuity").cmd_attempt_monitor(args)
+
+
+def cmd_attempt_diagnose(args):
+    _import_v06("acc_continuity").cmd_attempt_diagnose(args)
+
+
+def cmd_incident_record(args):
+    _import_v06("acc_continuity").cmd_incident_record(args)
+
+
+def cmd_incident_list(args):
+    _import_v06("acc_continuity").cmd_incident_list(args)
+
+
+def cmd_metrics_sample(args):
+    _import_v06("acc_continuity").cmd_metrics_sample(args)
+
+
+def cmd_metrics_report(args):
+    _import_v06("acc_continuity").cmd_metrics_report(args)
+
+
+def cmd_continuity_report(args):
+    _import_v06("acc_continuity").cmd_continuity_report(args)
+
+
+def cmd_handoff_question(args):
+    _import_v06("acc_continuity").cmd_handoff_question(args)
+
+
+# --------------------------------------------------------------------------- #
 # 参数解析
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.6 — 常开部署版（云主机 Core 中继 + Sora Node 主动出站 + 审批/唤醒/白名单桌面执行器；确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.7 — 连续性与能力边界版（v0.6 云主机 Core 中继 + Sora Node 主动出站 + 四层能力矩阵 / Agent 失效看护 / 交接验收证据门 / 资源与流量度量；确定性 / 零 LLM / 本地 SQLite）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
@@ -3326,10 +3528,59 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--kind", default="file"); x.add_argument("--locator", required=True); x.add_argument("--desc", default="")
     x.set_defaults(func=cmd_attempt_artifact)
     x = pt.add_parser("fail"); x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
-    x.add_argument("--reason", required=True, choices=["quota_exhausted", "process_exit", "session_closed", "rate_limited", "protocol_error", "other"])
+    x.add_argument("--reason", required=True, choices=list(AGENT_FAILURE_REASONS))
     x.add_argument("--detail", default=None); x.set_defaults(func=cmd_attempt_fail)
     x = pt.add_parser("complete"); x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
     x.add_argument("--summary", default=""); x.set_defaults(func=cmd_attempt_complete)
+    x = pt.add_parser("heartbeat", help="记录运行中 Agent Attempt 的心跳（v0.7）")
+    x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
+    x.add_argument("--note", default=""); x.set_defaults(func=cmd_attempt_heartbeat)
+    x = pt.add_parser("watch", help="绑定 Agent 执行进程 PID 与心跳阈值，供尝试级失效看护（v0.7）")
+    x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
+    x.add_argument("--pid", type=int, required=True); x.add_argument("--heartbeat-timeout", type=float, default=90.0)
+    x.set_defaults(func=cmd_attempt_watch)
+    x = pt.add_parser("monitor", help="一次看护扫描：检测 Agent 进程退出/会话关闭/心跳超时并落库（v0.7）")
+    x.add_argument("--work", default=None); x.add_argument("--heartbeat-timeout", type=float, default=90.0)
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_attempt_monitor)
+    x = pt.add_parser("diagnose", help="诊断工作项最新 Attempt 的失效分类（Agent/会话/额度/网络/ACC 服务）")
+    x.add_argument("--work", required=True); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_attempt_diagnose)
+
+    # adapter：四层能力边界（v0.7 议题 #2 P0）
+    pad = sub.add_parser("adapter", help="Agent 接入能力边界：四层矩阵 / 显式声明 / 真实接口探测（默认 unknown）").add_subparsers(dest="sub", required=True)
+    x = pad.add_parser("matrix", help="查看四层能力矩阵（Node 远程执行 / 原生 Agent 接入 / Session 控制 / 跨 Agent 交接）")
+    x.add_argument("--agent", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_adapter_matrix)
+    x = pad.add_parser("declare", help="显式声明某 Agent 某层能力（supported 必须带真实证据）")
+    x.add_argument("--agent", required=True); x.add_argument("--layer", required=True, choices=["agent_integration", "session_control", "handoff"])
+    x.add_argument("--capability", required=True); x.add_argument("--state", required=True, choices=["supported", "unsupported", "unknown"])
+    x.add_argument("--evidence", default=""); x.add_argument("--verified-by", default=""); x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_adapter_declare)
+    x = pad.add_parser("probe", help="探测本机 Agent CLI；--live 会发起一次最小真实调用并据结果声明/保持 unknown")
+    x.add_argument("--agent", required=True); x.add_argument("--cli", default=""); x.add_argument("--live", action="store_true")
+    x.add_argument("--model", default="haiku"); x.add_argument("--timeout", type=int, default=60)
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_adapter_probe)
+
+    # incident：环境/ACC 服务故障，区别于 Agent 失效（v0.7）
+    pinc = sub.add_parser("incident", help="记录/查看环境或 ACC 服务事件（网络中断/ACC 自身故障，不标记 Agent 失效）").add_subparsers(dest="sub", required=True)
+    x = pinc.add_parser("record"); x.add_argument("--work", default=None); x.add_argument("--attempt", default=None)
+    x.add_argument("--node", default=None); x.add_argument("--kind", required=True, choices=["network_unreachable", "acc_service_fault", "other"])
+    x.add_argument("--detail", default=""); x.set_defaults(func=cmd_incident_record)
+    x = pinc.add_parser("list"); x.add_argument("--work", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_incident_list)
+
+    # metrics / continuity report（v0.7）
+    x = sub.add_parser("metrics", help="资源/流量/模型调用成本度量（v0.7）").add_subparsers(dest="sub", required=True)
+    xm = x.add_parser("sample"); xm.add_argument("--component", required=True); xm.add_argument("--pid", type=int, required=True)
+    xm.add_argument("--interval", type=float, default=0); xm.add_argument("--note", default="")
+    xm.add_argument("--format", default="text", choices=["text", "json"]); xm.set_defaults(func=cmd_metrics_sample)
+    xm = x.add_parser("report"); xm.add_argument("--format", default="text", choices=["text", "json"]); xm.set_defaults(func=cmd_metrics_report)
+
+    x = sub.add_parser("continuity", help="连续性报告（故障、交接、人工介入、耗时、验收证据；v0.7）").add_subparsers(dest="sub", required=True)
+    xc = x.add_parser("report"); xc.add_argument("--work", required=True); xc.add_argument("--format", default="text", choices=["text", "json"])
+    xc.set_defaults(func=cmd_continuity_report)
 
     # artifact verification
     par = sub.add_parser("artifact", help="产物登记后的核验（登记 ≠ 已核验）").add_subparsers(dest="sub", required=True)
@@ -3351,6 +3602,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--next", action="append", default=None, help="建议下一步（可多次）")
     x.add_argument("--unknown", action="append", default=None, help="未知/待核实（可多次）")
     x.add_argument("--do-not-redo", action="append", default=None, help="不要重复做（可多次）")
+    x.add_argument("--constraint", action="append", default=None, help="约束（可多次，v0.7）")
+    x.add_argument("--decision", action="append", default=None, help="已做决策（可多次，v0.7）")
+    x.add_argument("--snapshot-path", default=None, help="项目目录：生成接管前工作区快照并登记为 snapshot 产物（v0.7）")
     x.set_defaults(func=cmd_handoff_prepare)
     x = ph.add_parser("show"); x.add_argument("--id", required=True); x.add_argument("--format", default="md", choices=["md", "json"])
     x.set_defaults(func=cmd_handoff_show)
@@ -3361,6 +3615,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.set_defaults(func=cmd_handoff_ack)
     x = ph.add_parser("verify"); x.add_argument("--id", required=True); x.add_argument("--agent", required=True)
     x.add_argument("--note", default=""); x.set_defaults(func=cmd_handoff_verify)
+    x = ph.add_parser("question", help="记录接手方对交接包的追问次数（v0.7 连续性指标）")
+    x.add_argument("--id", required=True); x.add_argument("--note", required=True); x.add_argument("--by", default="agent")
+    x.set_defaults(func=cmd_handoff_question)
 
     x = sub.add_parser("inbox", help="查看某 Agent 待处理的交接包"); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_inbox)
