@@ -899,35 +899,27 @@ def _bridge_page(title: str, body: str) -> bytes:
 <style>
 :root {{ color-scheme: light dark; }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; padding: 20px; font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+body {{ margin: 0; min-height: 100vh; padding: 20px; display: flex; align-items: center; justify-content: center;
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background: #f5f5f7; color: #1d1d1f; }}
-main {{ max-width: 560px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 20px;
+main {{ width: 100%; max-width: 560px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 20px;
   box-shadow: 0 2px 16px rgba(0,0,0,.08); }}
 h1 {{ font-size: 20px; margin: 0 0 14px; }}
 h2 {{ font-size: 16px; margin: 18px 0 8px; }}
 p {{ margin: 8px 0; }}
-.meta {{ background: #f7f7f9; border-radius: 10px; padding: 12px 14px; }}
-.meta div {{ display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid #ececf0; }}
-.meta div:last-child {{ border-bottom: 0; }}
-.meta b {{ min-width: 86px; color: #6e6e73; font-weight: 600; }}
-.meta code {{ word-break: break-all; font: 14px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }}
-.warn {{ margin: 14px 0; padding: 10px 12px; border-radius: 10px; background: #fff4e5; color: #7a4b00; font-size: 14px; }}
-textarea {{ width: 100%; min-height: 68px; margin-top: 12px; padding: 10px; border-radius: 10px;
-  border: 1px solid #c7c7cc; font: inherit; }}
 button {{ width: 100%; padding: 14px; margin-top: 12px; border: 0; border-radius: 12px; font: 600 16px/1.2 inherit;
   color: #fff; cursor: pointer; }}
-.approve {{ background: #1677ff; }}
-.reject {{ background: #fff; color: #c62828; border: 1px solid #e0a0a0; }}
+form.decision {{ display: flex; gap: 16px; }}
+form.decision button {{ flex: 1; margin-top: 0; padding: 24px 12px; font-size: 20px; border-radius: 16px; }}
+.approve {{ background: #16a34a; }}
+.reject {{ background: #dc2626; }}
 .status {{ padding: 10px 12px; border-radius: 10px; margin: 10px 0; background: #e8f5e9; color: #1b5e20; }}
 .status.err {{ background: #ffebee; color: #b71c1c; }}
 @media (prefers-color-scheme: dark) {{
   body {{ background: #111; color: #f2f2f7; }}
   main {{ background: #1c1c1e; box-shadow: none; }}
-  .meta {{ background: #2c2c2e; }}
-  .meta div {{ border-color: #3a3a3c; }}
-  .meta b {{ color: #98989d; }}
-  textarea {{ background: #2c2c2e; color: #f2f2f7; border-color: #48484a; }}
-  .reject {{ background: #1c1c1e; border-color: #7f3a3a; color: #ff8a80; }}
+  .approve {{ background: #16a34a; }}
+  .reject {{ background: #dc2626; }}
 }}
 </style>
 </head>
@@ -943,27 +935,10 @@ def _render_approval_get(token: str):
     except ValueError as e:
         body = f"<h1>审批链接不可用</h1><div class=\"status err\">{html.escape(str(e))}</div>"
         return 400, _bridge_page("审批链接不可用", body)
-    meta = f"""<div><b>审批</b><code>{html.escape(ap['id'])}</code></div>
-<div><b>请求宿主</b><code>{html.escape(str(ap['requested_by'] or '-'))}</code></div>
-<div><b>被授权 Agent</b><code>{html.escape(str(ap['agent_id']))}</code></div>
-<div><b>工作项</b><code>{html.escape(str(ap['work_id'] or '（无）'))}</code></div>
-<div><b>动作</b><code>{html.escape(str(ap['action']))}</code></div>
-<div><b>作用域</b><code>{html.escape(str(ap['scope']))}</code></div>
-{"<div><b>动作参数</b><code>" + html.escape(str(ap['payload'])) + "</code></div>" if ap['payload'] else ""}
-<div><b>风险</b><code>{html.escape(str(ap['risk']))}</code></div>
-<div><b>动作指纹</b><code>{html.escape(str(ap['fingerprint']))}</code></div>
-<div><b>审批链接过期</b><code>{html.escape(row['expires_at'])}</code></div>
-<div><b>审批过期</b><code>{html.escape(str(ap['expires_at'] or '（不过期）'))}</code></div>
-<div><b>说明</b><code>{html.escape(str(ap['note'] or '（无）'))}</code></div>"""
-    body = f"""<h1>ACC 移动审批</h1>
-<p>你正在以<strong>本人（user）</strong>身份决定以下动作。批准只对本次动作有效，且只能使用一次。</p>
-<div class="meta">{meta}</div>
-<div class="warn">请核对动作、作用域和指纹。批准后，ACC 才允许执行器运行该动作；拒绝/过期则保持不可执行。此链接不要转发。</div>
-<form method="post" action="">
+    body = f"""<form method="post" action="" class="decision">
   <input type="hidden" name="fingerprint" value="{html.escape(str(ap['fingerprint']))}">
-  <textarea name="note" maxlength="500" placeholder="可选备注：为什么批准 / 拒绝"></textarea>
-  <button class="approve" type="submit" name="decision" value="approve">批准本次动作</button>
   <button class="reject" type="submit" name="decision" value="reject">拒绝</button>
+  <button class="approve" type="submit" name="decision" value="approve">批准</button>
 </form>"""
     return 200, _bridge_page("ACC 移动审批", body)
 

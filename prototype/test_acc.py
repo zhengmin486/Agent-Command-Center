@@ -408,9 +408,14 @@ class TestMobileApprovalBridge(AccTestCase):
             url = data["url"]
             status, body = self._http(url)
             self.assertEqual(status, 200)
-            self.assertIn("gui:workbuddy:checkin", body)
-            self.assertIn("批准本次动作", body)
-            self.assertIn(data["fingerprint"], body)
+            self.assertIn('class="decision"', body)
+            self.assertIn('>拒绝</button>', body)
+            self.assertIn('>批准</button>', body)
+            self.assertIn('class="reject"', body)
+            self.assertIn('class="approve"', body)
+            self.assertNotIn("gui:workbuddy:checkin", body)
+            self.assertNotIn("textarea", body)
+            self.assertNotIn('class="meta"', body)
 
             status, body = self._http(url, {
                 "decision": "approve", "fingerprint": data["fingerprint"], "note": "手机确认",

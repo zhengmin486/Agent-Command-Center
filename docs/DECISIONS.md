@@ -158,6 +158,7 @@
   3. **参数绑定指纹**：`approval request --payload` 的规范化 JSON 参与 `approval_fingerprint`；`desktop.*` 必须提供 payload；修改 payload 会导致指纹失配，不能把批准套到另一组坐标/文本上。
   4. **执行器只认 user 的一次性批准**：`executor serve` 只执行 `approved`、未过期、未消费、`decided_by=user`、指纹与当前字段一致且在白名单内的审批；执行前原子消费并写 `consumed_by=EX-n` 与 `executor_runs` / 事件；失败不自动重试。
   5. **边界声明**：ACC 本地执行器不改变、不模拟、不绕过豆包宿主权限弹窗；它是 ACC 自己的 PC 执行通道。PC 授权记录目前在本机 SQLite，同一 Windows 用户下不是强隔离；独立服务账号、设备配对证书、TLS/mTLS、窗口白名单/前台校验后置。
+6. **移动审批页极简**：待批准页面只保留两个大按钮——左红「拒绝」、右绿「批准」，不展示元数据、说明或备注框；动作/参数/指纹仍存库并通过 CLI 审计。手机外链优先使用短链承载签名 token，便于在聊天中点击。
 - 原因：把“授权难题”从请求宿主开放权限，转化为用户对自己 PC 上一次授权 + 按动作逐次批准的最小委托；执行面窄、可审计、可撤销，且复用成熟开源库，不引入重型运行时。
 - 试运行：`trials/acc-local-executor-2026-12-21/README.md`（SORA 本机：截图/点击/中文输入/操作后截图均经移动审批桥批准后由 `executor serve` 执行）。
 

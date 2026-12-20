@@ -59,7 +59,7 @@ acc approval request ... --payload '{"x":470,"y":279}' --risk high
 - 白名单仅四个：`desktop.screenshot`（可带 `region`）、`desktop.click`（`x/y/button/double`）、`desktop.type_text`（`text`，剪贴板粘贴）、`desktop.press_key`（`keys`）。不执行任意 shell / 可执行文件。
 - `desktop.*` 审批必须带 `--payload`（JSON 对象）；规范化后的 payload 参与动作指纹（修改 payload 会导致指纹失配）。
 - 执行器只执行 `status=approved`、`consumed_at IS NULL`、`decided_by=user`、未过期、指纹与当前字段一致且动作在白名单内的审批；只消费一次，记录 `executor_runs`（`EX-n`）与事件 `executor.executed/failed`。
-- `executor enroll` 必须在 PC 本机显式 `--confirm-pc`；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页会展示动作参数，便于本人在批准前核对。
+- `executor enroll` 必须在 PC 本机显式 `--confirm-pc`；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页简化为两个按钮：左红「拒绝」、右绿「批准」；动作与参数仍写入数据库和事件，供 CLI/审计核对。
 - 依赖：`python -m pip install -r prototype/requirements-desktop.txt`（pywinauto / Pillow / pywin32；核心 `acc.py` 仍只依赖标准库）。运行 `executor serve` 的进程需要处于可访问交互式桌面的 Windows 用户会话。
 
 ### 安全边界（v0.5 仍然很薄）
