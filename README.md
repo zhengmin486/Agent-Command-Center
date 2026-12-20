@@ -17,6 +17,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 - [原型 ACC v0：协调「豆包」与两个「WorkBuddy」](prototype/README.md)（`bash prototype/demo.sh` 可直接跑）
 - [首次真实试用（2026-12-20）：demo-project 多平台改造试用与总结](trials/demo-project-2026-12-20/README.md)（ACC v0 协调豆包 + 两个 WorkBuddy 的离线验收；含发现的问题与 v0 缺口）
+- [ACC v0 首次试用评估报告](docs/ACC_V0_TRIAL_ASSESSMENT_2026-12-20.md)（评估 ACC 是否真正发挥跨 Agent 协调与接续作用）
 - [调研：ACC 的双面——协调系统与 Agent](docs/RESEARCH_DUAL_ASPECTS.md)
 - [代码复用与移植清单](docs/CODE_REUSE_PLAN.md)
 - [讨论归档：ACC 的职责边界与核心价值](docs/DISCUSSION_LOG.md)
