@@ -1,6 +1,6 @@
 # 项目路线图
 
-> 状态：初稿（2026-12-20 按 DEC-009～DEC-012、DEC-016～DEC-019 修订）。阶段以可验证能力为准，不预设日历日期。
+> 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
 
 ## Phase 0：产品定义与架构验证
@@ -23,6 +23,8 @@
 ## Phase 1：协调闭环纵向薄片 + Agent 面最小入口（V0.1，免费套餐基线）
 
 目标：在**所有 Agent 都是免费套餐**的前提下，一到两个真实场景里证明“交接包让接手者少干活、且 ACC 全流程净开销更低”。不做任务拆解，不追求全自动控制所有外部 Agent。
+
+> v0.2 原型已覆盖（2026-12-21，`prototype/`，13 个端到端测试）：Node 登记/心跳/绑定（本地记录）、Approval 动作指纹审批（风险/角色/过期/一次性消费）、Wake 计划与用户配置命令的本地唤醒、resume/status 集成待审批；真实网络传输/中继/手机配对/ACP 适配仍待 v0.3。
 
 > v0.1 原型已覆盖的确定性部分（`prototype/`，Python 标准库 + SQLite）：工作项/Agent/Session/Attempt 登记（能力默认 unknown）、fence、Handoff 包（含 entry_commit/next_action/verify_cmd）、`work accept/reject`、`artifact verify`、结构化小步进度、配额感知 route、`acc resume` 与 `.acc/resume.md`、被动 `acc snapshot`、Intent 幂等账本，10 个端到端测试。尚未覆盖：真实宿主 Adapter、MCP 壳、自动失效信号、工作台 UI、完整事件溯源。
 
@@ -67,6 +69,11 @@
 - [ ] 失败检测与受控重试（含幂等键）。
 - [ ] 预留：获得 TRAE 企业旗舰版权限后再启用 `traecli acp serve` 的 ACP 适配。
 - [ ] Agent 面对等协议：A2A Server（Agent Card）评估与实现（预留）。
+- [x] v0.2 远程薄片（本地）：`node` 登记/心跳/绑定；`approval` 请求/决定（动作指纹、角色/风险/过期约束、一次性消费）；`wake` 计划与用户配置命令的本地执行；`resume`/`status` 展示待审批。
+- [ ] Sora Node 主动出站连接与 ACC Core / 自建 relay（无入站端口；TLS/mTLS 与设备配对）。
+- [ ] 手机宿主远程入口：remote MCP/HTTPS 暴露少量工具（`resume/status/approval/wake`）；优先验证“切 Sora 宿主”路径，不能切时走 ACC 远程入口兜底。
+- [ ] 云主机 Agent 作为值守控制方：定时巡检、日志汇总；受同一套审批/fence/actor 审计约束，不能自批高风险审批或自验。
+- [ ] 真实审批/适配桥接：优先接 ACP `session/request_permission`（Codex CLI 等）与 OpenCode permission reply；再评估 MCP elicitation/审批扩展。
 
 退出条件：多个异构执行者可以在系统调度下协作完成有依赖关系的工作，中途切换不需要人手动搬运上下文。
 

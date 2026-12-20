@@ -111,6 +111,27 @@
   5. 正常验收路径补齐为 `work accept / work reject`，验收人必须合格且不得自验；`handoff verify` 是等价路径但同样受约束。
 - 原因：额度耗尽可能毫无预兆，优雅退出不可依赖；把成本压给最便宜的协调层，并让知情的接手方一次拉取到位，才符合 DEC-018 的净收益约束。
 
+### DEC-020：v0.2 远程薄片——Node / Approval / Wake 的边界与安全约束
+- 状态：Accepted（2026-12-21）
+- 背景：用户出门期间需要手机宿主（豆包移动版或其他可切到 Sora 的 Agent）通过 ACC 远程操控 Sora 上的 Agent；云主机 Agent 也应能作为控制方。开源参考（Omnara / Happy / TaroBird / Termopus）收敛出的共同模式是：执行机常驻 daemon 主动出站连接控制面、设备配对、工具级审批、一次性授权。ACC 不应等传输层完备才定义这些对象，也不应在未验证真实宿主前引入重型基础设施。
+- 决定：
+  1. **v0.2 只做本地可验证薄片**：`node`（register / heartbeat / bind / list / show）、`approval`（request / list / show / decide）、`wake`（配置命令、计划、执行、记录）。不实现网络传输、设备配对、中继、E2E、MCP 壳；这些留给 v0.3。
+  2. **Node 是执行节点**（Sora / 云主机等），`heartbeat` 只更新状态与 `last_seen_at`，不凭时间阈值自动判离线；Agent 通过 `agents.node_id` 绑定宿主，`wake` 前校验 Node 不是 `offline/disabled`。
+  3. **Approval 是独立一等对象**：默认指纹为 `work/attempt/agent/action/scope/risk/expires_at` 的规范化 SHA-256 前 16 位；支持 `--fingerprint` 校验，防止批准被套到另一个动作；过期自动落 `expired`。`--by user` 为本人；Agent 审批人须 role=reviewer/both，且不能是目标 Agent 或 `requested_by`；`risk=high` 只能由 `user` 决定；批准一次性消费，`wake --execute` 时写入 `consumed_at/consumed_by`，重复使用被拒绝。`resume`/`status` 展示待审批。
+  4. **Wake 受控**：`wake` 默认只生成 `planned` 计划，不启动进程；`--execute` 必须同时满足已批准且未过期的 `--approval`（目标 Agent/work 匹配）、Agent 能力声明包含 `wake`、用户通过 `agent wake-config` 预先配置 `wake_command`、Node 在线、配额可用。请求方不能内联传入命令。失败/超时不自动重试，写入 `wakes` 与事件日志。
+  5. **部署方向不变**：ACC Core 常开（优先云主机/常开主机）+ Sora Node 主动出站连接 + 多 Host（手机宿主 / 云主机 Agent 作为控制方）；云 Agent 只是另一个 Host，不能自批高风险审批、不能自验；具体传输与托管拓扑见 DEC-021（Proposed）。
+- 原因：先把最危险的三件事——远程入口、授权、执行——以确定性对象和可回归测试的约束固定下来，后续替换传输层即可；不引入 Omnara 的完整 agent loop/Postgres+worker 栈、不照搬 TaroBird/Termopus 的 AGPL 代码，符合 DEC-018 的净收益约束与 DEC-019 的低配合前提。
+
+### DEC-021：远程传输与部署拓扑（候选）
+- 状态：Proposed
+- 候选：
+  - **Node 出站连接**：Sora Node 主动 WebSocket/mTLS 连接 ACC Core 或自建 relay，无入站端口、无 SSH key；Core 常开（云主机或常开设备），Sora 休眠/关机时无法唤醒。
+  - **Host 入口**：手机宿主优先通过 remote MCP/HTTPS 调用少量 ACC 工具（`resume / status / approval / wake`）；能切到 Sora 宿主的 App 可复用 Sora 上已装的 Skill/CLI。
+  - **网络与配对**：个人自用可先走 Tailscale/Headscale；备选自建 frp/Cloudflare Tunnel；应用层再做 QR + 短码配对、设备 token、TLS，E2E 与 HARP 式动作签名后置。
+  - **Agent 审批桥接**：优先接 ACP `session/request_permission`（Codex/其他 ACP CLI）或 OpenCode permission reply；MCP elicitation 仅用于结构化询问，不当作完整审批系统。
+- 尚未决定：first relay 落在 Sora 本机还是云主机；豆包移动版能否作为宿主装载 ACC Skill/MCP 或切到 Sora 控制设备；是否在 v0.3 先做 Tailscale/Headscale 还是直接做 outbound WebSocket；是否采用 Happy/Termopus 式的端到端加密。
+- 参考：`docs/RESEARCH_OPEN_SOURCE.md` §6。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

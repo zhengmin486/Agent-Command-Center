@@ -242,6 +242,110 @@ class TestResumeAndSnapshot(AccTestCase):
         self.assertIn("禁止自动重试", out3)
 
 
+class TestRemoteControl(AccTestCase):
+    def _setup_node_and_wake(self):
+        self.seed_agents()
+        self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
+        self.run_acc("node", "heartbeat", "--id", "sora")
+        self.run_acc("node", "bind", "--node", "sora", "--agent", "workbuddy-2")
+        self.run_acc("agent", "capabilities", "--id", "workbuddy-2", "--capabilities", "observe,wake")
+        cmd = f'"{sys.executable}" -c "print(\'woke\')"'
+        self.run_acc("agent", "wake-config", "--id", "workbuddy-2", "--command", cmd)
+
+    def test_node_register_heartbeat_bind_and_plan(self):
+        self._setup_node_and_wake()
+        self.make_work()
+        self.run_acc("node", "register", "--id", "sora", "--name", "重复节点", expect=1)
+        out = self.run_acc("node", "show", "--id", "sora")
+        self.assertIn("workbuddy-2", out)
+        self.assertIn("online", out)
+        plan = self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1")
+        self.assertIn("唤醒计划", plan)
+        self.assertIn("未启动任何进程", plan)
+        self.assertIn("尚无已批准审批", plan)
+        listing = self.run_acc("wake", "--list", "--work", "W-1")
+        self.assertIn("WK-1", listing)
+        self.assertIn("planned", listing)
+
+    def test_approval_fingerprint_reviewer_highrisk_and_expiry(self):
+        self.seed_agents()
+        self.make_work()
+        self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1")
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-1")
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
+                     "--attempt", "A-1", "--fence", "1", "--action", "run_shell",
+                     "--scope", "repo:demo-project", "--risk", "medium",
+                     "--expires-at", "2099-01-01T00:00:00+08:00", "--note", "跑验收命令")
+        pending = self.run_acc("approval", "list", "--work", "W-1", "--status", "pending")
+        self.assertIn("AP-1", pending)
+        resume = json.loads(self.run_acc("resume", "--work", "W-1", "--format", "json"))
+        self.assertEqual(resume["pending_approvals"][0]["id"], "AP-1")
+        self.assertIn("AP-1", self.run_acc("resume", "--work", "W-1"))
+        self.assertIn("待审批 1 项", resume["pending"])
+
+        # 指纹不匹配、自批、非 reviewer 都不能决定
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "approve",
+                     "--by", "user", "--fingerprint", "deadbeef", expect=1)
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "approve", "--by", "workbuddy-1", expect=1)
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "approve", "--by", "workbuddy-2", expect=1)
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "approve", "--by", "doubao", "--note", "允许")
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "reject", "--by", "user", expect=1)
+        self.assertIn("approved", self.run_acc("approval", "show", "--id", "AP-1"))
+
+        # 高风险只能由 user 决定
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-2",
+                     "--action", "deploy", "--scope", "prod", "--risk", "high")
+        self.run_acc("approval", "decide", "--id", "AP-2", "--decision", "approve", "--by", "doubao", expect=1)
+        self.run_acc("approval", "decide", "--id", "AP-2", "--decision", "approve", "--by", "user")
+
+        # 过期审批落为 expired，不能再决定
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-2",
+                     "--action", "push", "--scope", "repo", "--risk", "low",
+                     "--expires-at", "2099-01-01T00:00:00+00:00")
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE approvals SET expires_at='2000-01-01T00:00:00+00:00' WHERE id='AP-3'")
+        conn.commit()
+        conn.close()
+        self.run_acc("approval", "list", "--work", "W-1", "--status", "pending")
+        self.assertIn("expired", self.run_acc("approval", "show", "--id", "AP-3"))
+        self.run_acc("approval", "decide", "--id", "AP-3", "--decision", "approve", "--by", "user", expect=1)
+
+    def test_wake_execute_gates_and_one_time_approval(self):
+        self._setup_node_and_wake()
+        self.make_work()
+        # 没有审批不能执行
+        self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1", "--execute", expect=1)
+
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-2",
+                     "--requested-by", "doubao",
+                     "--action", "wake:workbuddy-2", "--scope", "work:W-1", "--risk", "medium")
+        # 请求发起方 doubao 不能自己批准（虽然它是 reviewer）
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "approve", "--by", "doubao", expect=1)
+        self.run_acc("approval", "decide", "--id", "AP-1", "--decision", "approve", "--by", "user")
+        out = self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1",
+                           "--approval", "AP-1", "--execute")
+        self.assertIn("已唤醒 workbuddy-2", out)
+        self.assertIn("woke", out)
+        self.assertIn("WK-1", self.run_acc("wake", "--list", "--work", "W-1"))
+        # 一次性批准：同一审批不能再次执行
+        self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1",
+                     "--approval", "AP-1", "--execute", expect=1)
+
+        # 目标 Agent 与审批目标不一致
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "doubao",
+                     "--action", "wake:doubao", "--scope", "work:W-1", "--risk", "low")
+        self.run_acc("approval", "decide", "--id", "AP-2", "--decision", "approve", "--by", "user")
+        self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1",
+                     "--approval", "AP-2", "--execute", expect=1)
+
+        # 节点离线 / Agent 额度耗尽时拒绝唤醒
+        self.run_acc("node", "heartbeat", "--id", "sora", "--status", "offline")
+        self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1", expect=1)
+        self.run_acc("node", "heartbeat", "--id", "sora", "--status", "online")
+        self.run_acc("agent", "quota", "--id", "workbuddy-2", "--state", "exhausted")
+        self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1", expect=1)
+
+
 class TestMigration(AccTestCase):
     def test_old_v0_database_is_migrated(self):
         conn = sqlite3.connect(self.db)

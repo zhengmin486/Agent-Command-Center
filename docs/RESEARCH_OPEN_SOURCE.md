@@ -45,3 +45,37 @@
 | 配额感知路由 | OmniRoute、LiteLLM | `agent quota` + `route` 过滤不可用执行者 + 拒派不可用接手者 |
 | 主动拉取与仓库指路 | AGENTS.md | 接手方 `acc resume` 拉取；目标项目 AGENTS.md 指向 `.acc/resume.md` |
 | 协议对象对齐 | A2A、ACP | 保留 Work / Attempt / Artifact / Handoff 语义，协议实现后置 |
+## 6. 增补（2026-12-21）：远程宿主 / 审批中介 / 唤醒
+
+目的：为 v0.2 的 Node / Approval / Wake 薄片与后续远程拓扑找实现参考。查到的项目可分为三层；结论是“执行机常驻 connector + 主动出站连接 + 控制面/中继 + 工具级审批 + 设备配对”已经成为常见模式，ACC 不需要自创。
+
+### 6.1 直接可参考的远控 / 宿主项目
+
+| 项目 | 许可证 | 实现思路 | ACC 可借鉴 | 注意 |
+|---|---|---|---|---|
+| [Omnara](https://github.com/omnara-ai/omnara) | Apache-2.0 | API + Postgres 事件日志 + 无状态 workers；每台机器运行 `omnarad` daemon，**只主动出站连接**，不需要入站端口或 SSH key；工具权限 run/ask/block，ask 时暂停等批准；提供 MCP server 让其他 Agent 启停/管理 Agent。 | 与“ACC Core 常开 + Sora Node 出站”拓扑几乎同构；审批/配额入状态机；机器作为工具。 | 不照搬其完整 agent loop、模型调用与 Postgres+Redis+worker 重栈。 |
+| [Happy](https://github.com/slopus/happy) | MIT | 手机/Web + CLI + relay + 常驻 daemon；QR 配对、密钥对认证、E2E relay；手机推送并从锁屏批准权限；daemon 支持无终端时从手机 spawn/manage 会话；支持 Codex/Gemini/ACP CLI，带 OS 沙箱与多档权限模式。 | 移动端远控 UX、配对/加密/daemon 模式；可研究 `happy-cli` / `happy-server`。 | 它是 coding agent 远控，不是多 Agent 协调器。 |
+| [TaroBird](https://github.com/cloveric/tarobird) | AGPL-3.0-only | 自托管聊天式 ADE；官方 CLI 作为 Bots；桌面/手机/无头 host；连接支持 LAN、Tailscale、VPS relay、Cloudflare Tunnel；跨主机 Bot 消息按方向授权；Team work 工作流；QR + 8 位码配对；应用层无 E2E（仅 TLS）。 | 最接近“多 Agent + 多主机 + 手机”的完整产品；验证 VPS 也可当 host；跨主机按方向授权。 | AGPL，建议只看设计，不直接复制代码。 |
+| [Termopus](https://github.com/Termopus/termopus) | AGPL-3.0 | Rust bridge + Cloudflare Durable Object relay + provisioning API + Flutter app；bridge 主动出站 WebSocket；AES-256-GCM E2E；mTLS 设备证书；QR 配对；手机硬件密钥/生物识别；Allow/Deny/Edit 审批。 | 最小远程链路、配对、设备证书、一次性审批与移动 UI 参考。 | 强绑定 Cloudflare；项目较小，AGPL 不复制代码。 |
+| [AgentAPI](https://github.com/coder/agentapi)（已归档） / [OpenCode](https://github.com/anomalyco/opencode) | MIT / MIT | AgentAPI 用统一 HTTP API 包装 Claude Code、Codex、Goose、Aider、Gemini 等，并可作 MCP server 后端让一个 Agent 控制另一个；OpenCode 是单 headless server，`opencode serve` 暴露 OpenAPI 3.1，各端为 client，权限 reply 支持 once/always/reject。 | Sora Node 应做薄适配层；优先 ACP / OpenAPI / MCP / HTTP 包装。 | AgentAPI 已归档，不宜作为长期依赖；OpenCode 本身是 coding agent。 |
+| [HumanLayer](https://github.com/humanlayer/humanlayer) / [Agent Control Plane](https://github.com/humanlayer/agentcontrolplane) | Apache-2.0 | HumanLayer 当前是桌面/Web + 每主机 daemon + API + 插件镜像会话；早期 HITL `require_approval()` 阻塞工具调用直到人批准，多渠道。Agent Control Plane 把 Task/ToolCall 持久化，支持人工审批、把人当工具、子 Agent 委派、MCP。 | 审批中介、任务—工具调用—人工审批对象模型。 | Control Plane 为 alpha 且 Kubernetes 化；只借语义。 |
+
+### 6.2 协议与安全模式
+
+- **ACP（Agent Client Protocol）**：`session/request_permission` 在工具调用前发权限请求（允许一次/总是/拒绝；工具类型 read/edit/execute/fetch/other）。可作为 coding agent 审批钩子的统一协议，避免每家自造。参考：<https://agentclientprotocol.com/protocol/overview>。
+- **MCP elicitation**：`elicitation/create`（form / URL 模式，accept / decline / cancel）用于服务端向用户要输入或确认；是请求—应答协议，不是完整审批策略/审计系统。参考：<https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation>。
+- **HARP**：桌面端规范化 artifact 并哈希 → E2E 到手机 → 展示原文 → 用户用 Ed25519 签名批准（绑定 artifact hash、scope、expiry）→ 桌面端验签/哈希/过期/防重放，失败即 fail closed。v0.2 借鉴其“批准绑定具体动作 + 一次性 + 过期”，不实现完整密码学。参考：<https://harp-protocol.github.io/>。
+- **网络层**：[Tailscale](https://github.com/tailscale/tailscale) / [Headscale](https://github.com/juanfont/headscale)（WireGuard mesh + ACL）、[frp](https://github.com/fatedier/frp) / [Cloudflare Tunnel](https://github.com/cloudflare/cloudflared)（反向隧道）、[Supergateway](https://github.com/supercorp-ai/supergateway) / [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy)（stdio MCP ↔ Streamable HTTP/SSE/WebSocket）。v0.2 先不接；v0.3 优先复用。
+
+### 6.3 落到 v0.2 的取舍（已实现）
+
+| 借鉴点 | 来源 | v0.2 落法 |
+|---|---|---|
+| 执行机常驻 connector、主动出站 | Omnara、Termopus、Happy | 先建 `nodes` 表与 `node heartbeat / bind`；出站连接留给 v0.3 |
+| 手机审批与工具级暂停 | Happy、Omnara、HumanLayer | `approval request/list/decide`，待审批进入 `resume` 与 `status` |
+| 批准绑定具体动作、过期、一次性 | HARP、Termopus | 动作指纹（规范化 SHA-256）、`--fingerprint` 校验、`expires_at`、`consumed_at/consumed_by` 一次性消费 |
+| 审批人分离 | HumanLayer、ACC 既有验收约束 | 请求方/目标 Agent 不得自批；Agent 审批人需 reviewer/both；高风险只能 `--by user` |
+| Agent 薄适配与受控唤醒 | AgentAPI、OpenCode、Omnara | 用户 `wake-config` 预设命令；`wake` 默认计划，`--execute` 需已批准审批 + `wake` 能力 + 在线 Node + 可用配额 |
+| 许可合规 | — | MIT/Apache-2.0/BSD-3 可学习复用；TaroBird/Termopus 为 AGPL，只看思路 |
+
+**未在 v0.2 实现（v0.3 候选）**：Sora Node 真实出站连接与 relay、设备配对与 TLS/mTLS、端到端加密、remote MCP/HTTPS 入口、手机宿主（豆包移动版）实际装载验证、ACP `session/request_permission` 适配、云主机 Agent 值班 Host。

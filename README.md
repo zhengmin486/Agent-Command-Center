@@ -15,7 +15,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.1：协调「豆包」与两个「WorkBuddy」](prototype/README.md)（`python3 prototype/test_acc.py`、`bash prototype/demo.sh` 可直接跑）
+- [原型 ACC v0.2：协调「豆包」与两个「WorkBuddy」+ Node / 审批 / 唤醒薄片](prototype/README.md)（`python3 prototype/test_acc.py`、`bash prototype/demo.sh` 可直接跑）
 - [首次真实试用（2026-12-20）：demo-project 多平台改造试用与总结](trials/demo-project-2026-12-20/README.md)（ACC v0 协调豆包 + 两个 WorkBuddy 的离线验收；含发现的问题与 v0 缺口）
 - [ACC v0 首次试用评估报告](docs/ACC_V0_TRIAL_ASSESSMENT_2026-12-20.md)（评估 ACC 是否真正发挥跨 Agent 协调与接续作用）
 - [调研：ACC 的双面——协调系统与 Agent](docs/RESEARCH_DUAL_ASPECTS.md)
@@ -25,7 +25,7 @@ ACC 具有**双重身份**（DEC-010）：
 - [架构设计草案](docs/ARCHITECTURE.md)
 - [路线图](docs/ROADMAP.md)
 - [技术与产品决策记录](docs/DECISIONS.md)
-- [开源参考调研（2026-12-20）](docs/RESEARCH_OPEN_SOURCE.md)
+- [开源参考调研（2026-12-20，含 v0.2 远程/审批增补）](docs/RESEARCH_OPEN_SOURCE.md)
 
 ## 当前讨论基线
 
@@ -36,6 +36,7 @@ ACC 具有**双重身份**（DEC-010）：
 - ACC 同时按“协调系统 + Agent”两个方面建设（DEC-010）。
 - **协调净收益约束（DEC-018）**：协调开销必须低于它避免的返工与人工搬运；默认由协调层被动快照/拼装交接包，执行方只在里程碑留痕，不搬运全量 transcript；以“首次有效修改成本”检验交接质量。
 - **交接语义（DEC-019）**：失效方知情但额度不可知，不负责临终交接；接手方知情并主动 `acc resume` 拉取；交接包由协调方从可核验产物事后拼装；验收路径为 `work accept / work reject`。
+- **v0.2 远程薄片（DEC-020）**：新增 Node / Approval / Wake 三个本地可验证对象——节点登记与心跳、动作指纹审批（角色/风险/过期约束、一次性消费）、受控唤醒（默认只计划，执行需已批准审批 + `wake` 能力 + 用户配置命令 + 在线 Node）；真实网络传输/中继/手机配对留待 v0.3。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。

@@ -1,11 +1,11 @@
 ---
 name: agent-command-center
-description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”时使用本技能，通过本地 `acc` CLI 读写状态。不要凭空编造状态。
+description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接，并在需要时通过 ACC 登记执行节点、发起一次性审批、唤醒宿主机上的 Agent。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”“远程唤醒 Sora 上的 Agent / 帮我批准这次操作”时使用本技能，通过本地 `acc` CLI 读写状态。不要凭空编造状态。
 ---
 
-# Agent Command Center（ACC v0.1）
+# Agent Command Center（ACC v0.2）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收；不替你做规划、编码或审查。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令、把结果用人话讲清楚。
 
 ## 位置与数据库
@@ -23,18 +23,30 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 3. **接手先拿精简入口**：接手方第一步只运行 `acc resume --work <W>`（或读仓库里的 `.acc/resume.md`），不要先通读事件日志或整个仓库；需要细节再 `handoff show`。
 4. **不越级接管**：只有 `acc route` 给出路径、用户确认后，才 `handoff prepare → deliver`。不要自行假设某会话可以恢复。
 5. **验收有权限**：`work accept` / `work reject` / `handoff verify` 只能由工作项登记的 reviewer（或未指定 reviewer 时 role=reviewer/both 的 Agent）执行，且不能由交付该 Attempt 的执行者自验。
-6. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
-7. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
-8. **不改写历史**：只追加事件，不直接改数据库，不删除记录。
+6. **审批不越权（v0.2）**：
+   - `acc approval request` 只**发起**审批，不代表已批准；
+   - `acc approval decide` 只能由 `user` 或 role=reviewer/both 的 Agent 执行；请求方 `requested_by` 与目标 Agent 不能自批；`risk=high` 只能由 `user` 决定；
+   - 审批绑定动作指纹（work/attempt/agent/action/scope/risk/expires_at），批准**一次性消费**，不能复用到别的动作或下一次唤醒。
+7. **唤醒受控（v0.2）**：`acc wake` 默认只生成计划；`--execute` 必须同时满足：已批准且未消费的 `--approval`、Agent 声明 `wake` 能力、用户配置的 `wake_command`、Node 在线、配额可用。请求方不能内联传入命令；不要绕过审批直接启动其他 Agent。
+8. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
+9. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
+10. **不改写历史**：只追加事件，不直接改数据库，不删除记录。
 
 ## 命令速查
 
 | 场景 | 命令 |
 |---|---|
 | 总览 / 单个工作项 | `acc status` / `acc status --work W-1` |
-| 登记 Agent（能力默认 unknown） | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both` |
-| 验证后声明能力 | `acc agent capabilities --id <id> --capabilities observe,resume --note "经…验证"` |
+| 登记 Agent（能力默认 unknown） | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both [--node sora]` |
+| 验证后声明能力 | `acc agent capabilities --id <id> --capabilities observe,resume,wake --note "经…验证"` |
 | 更新配额状态 | `acc agent quota --id <id> --state available\|exhausted\|wait_for_reset\|disabled --reset-at "2026-12-21T00:00:00+08:00"` |
+| 配置/清除唤醒命令（仅用户） | `acc agent wake-config --id <id> --command "codex exec ..."` / `--clear` |
+| 登记执行节点（Sora / 云主机） | `acc node register --id sora --name "Sora" --platform windows [--endpoint ...]` |
+| 节点心跳 / 绑定 Agent | `acc node heartbeat --id sora [--status online\|offline\|disabled]`；`acc node bind --node sora --agent <id>` |
+| 查看节点 | `acc node list` / `acc node show --id sora` |
+| 发起审批（绑定动作指纹） | `acc approval request --work W-1 --agent <被授权 Agent> [--requested-by <请求宿主>] --action "wake:workbuddy-2" --scope "work:W-1" [--risk low\|medium\|high] [--expires-at ISO] [--attempt A-1 --fence 1]` |
+| 查看/决定审批 | `acc approval list --work W-1 --status pending`；`acc approval show --id AP-1`；`acc approval decide --id AP-1 --decision approve\|reject --by user [--fingerprint <fp>]` |
+| 唤醒计划 / 执行 | `acc wake --agent <id> [--work W-1]`（只计划）；`acc wake --agent <id> --work W-1 --approval AP-1 --execute`；`acc wake --list [--work W-1]` |
 | 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao` |
 | 登记会话（用户自开的 External） | `acc session register --agent <id> --title "..." --managed-by user` |
 | 开始一次尝试（拿到 Attempt 与 fence） | `acc attempt start --work W-1 --session S-1` |
@@ -58,7 +70,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 
 `quota_exhausted`（免费额度用完，最常见）· `rate_limited`（被限流）· `process_exit`（进程退出）· `session_closed`（会话被回收）· `protocol_error`（协议报错）· `other`
 
-## 三个典型流程
+## 四个典型流程
 
 ### A. 用户说“WorkBuddy-1 额度用完了 / 它那边提示今日额度已用完”
 
@@ -71,7 +83,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 
 ### B. 你是接手者（知道 ACC，主动来拉取）
 
-1. `acc resume --work <W>`（一条命令；若仓库已有 `.acc/resume.md` 也可直接读它）→ 按 `next_action` / `verify_cmd` 开工。
+1. `acc resume --work <W>`（一条命令；若仓库已有 `.acc/resume.md` 也可直接读它）→ 按 `next_action` / `verify_cmd` 开工。若有待审批，resume 会列在最前面。
 2. `acc session register --agent <你> ...` → `acc attempt start --work <W> --session <S>`。
 3. 若已有交接包：`acc handoff ack --id <H> --attempt <A> --fence <f> --note "我理解：<一句话复述>"`。
 4. 每个小里程碑后顺手记录：`acc attempt progress --attempt <A> --fence <f> --done "..." --next "..."`，新产物用 `acc attempt artifact` 登记。
@@ -82,6 +94,16 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 1. 对关键产物运行 `acc artifact verify --id <ART> --by doubao --note "核对依据"`（不是每个产物都必须核验，挑关键项）。
 2. 通过：`acc work accept --work <W> --agent doubao --note "核对结论"`（若该工作项有已确认的交接包，会自动置 verified）。
 3. 不通过：`acc work reject --work <W> --agent doubao --note "缺什么/哪里不符"`，工作项回到 open，由下一 Attempt 补齐。
+
+### D. 远程宿主请求唤醒 / 需要审批（v0.2）
+
+1. 宿主或 Agent 发起：`acc approval request --work <W> --agent <被授权 Agent> --requested-by <请求宿主> --action "wake:<agent>" --scope "work:<W>" --risk medium`（拿到 `AP-id` 与 `fingerprint`）。
+2. 向用户展示：谁请求、精确动作、作用域、风险、指纹、过期时间；不要让用户“稀里糊涂点同意”。
+3. 用户（`--by user`）或合格 reviewer 决定：`acc approval decide --id <AP-id> --decision approve|reject --by user --fingerprint <fp> --note "..."`。
+4. 只有已批准且未消费的审批才能执行：`acc wake --agent <A> --work <W> --approval <AP-id> --execute`；否则只运行 `acc wake --agent <A> --work <W>` 生成计划。
+5. 执行后看 `acc wake --list` / `acc status --work <W>`；失败或超时不会自动重试，需重新审批。
+
+> v0.2 的 Node / 心跳 / 唤醒执行都在**本机数据库与本地子进程**上验证，没有网络传输、没有手机 App 配对、没有远程中继；不要向用户宣称已经能远程控制 Sora，除非后续版本接入真实 Node 传输。
 
 ## 免费套餐下的约定（DEC-016）
 

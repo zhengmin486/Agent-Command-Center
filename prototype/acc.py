@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0 —— 最小可用的 Agent 协调内核。
+"""ACC v0.2 —— 最小可用的 Agent 协调内核（含远程宿主/审批/唤醒的本地薄片）。
 
 设计要点（对应 docs/DECISIONS.md）：
 - 确定性内核 + 零 LLM：不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017）。
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -25,6 +26,9 @@ DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
 ARTIFACT_VERIFICATION = ("verified", "rejected")
+NODE_STATUS = ("unknown", "online", "offline", "disabled")
+APPROVAL_RISK = ("low", "medium", "high")
+APPROVAL_STATUS = ("pending", "approved", "rejected", "expired")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents (
@@ -39,6 +43,8 @@ CREATE TABLE IF NOT EXISTS agents (
   quota_state TEXT DEFAULT 'unknown',       -- unknown / available / exhausted / wait_for_reset / disabled
   quota_reset_at TEXT,
   note TEXT,
+  node_id TEXT,                           -- 绑定到哪个执行节点（Sora / 云主机）
+  wake_command TEXT,                      -- 该 Agent 被唤醒时运行的无头命令（由用户配置，不由请求方传入）
   created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS work_items (
@@ -118,6 +124,52 @@ CREATE TABLE IF NOT EXISTS events (
   actor TEXT,
   payload TEXT
 );
+CREATE TABLE IF NOT EXISTS nodes (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  platform TEXT,
+  endpoint TEXT,
+  status TEXT DEFAULT 'unknown',           -- unknown / online / offline / disabled
+  capabilities TEXT DEFAULT '',
+  last_seen_at TEXT,
+  note TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  work_id TEXT,
+  attempt_id TEXT,
+  agent_id TEXT NOT NULL,                  -- 请求/被授权执行的 Agent
+  action TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  risk TEXT DEFAULT 'medium',              -- low / medium / high
+  fingerprint TEXT NOT NULL,               -- 绑定到具体动作；决定时可校验
+  status TEXT DEFAULT 'pending',           -- pending / approved / rejected / expired
+  expires_at TEXT,
+  decided_by TEXT,
+  decided_at TEXT,
+  decision_note TEXT,
+  consumed_at TEXT,                        -- 被一次 wake 消费的时间（一次性批准，防重放）
+  consumed_by TEXT,                        -- 消费它的 wake id
+  note TEXT,
+  requested_by TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS wakes (
+  id TEXT PRIMARY KEY,
+  node_id TEXT,
+  agent_id TEXT NOT NULL,
+  work_id TEXT,
+  approval_id TEXT,
+  status TEXT DEFAULT 'planned',           -- planned / succeeded / failed
+  command TEXT,
+  exit_code INTEGER,
+  output TEXT,
+  note TEXT,
+  created_at TEXT,
+  started_at TEXT,
+  ended_at TEXT
+);
 """
 
 
@@ -127,6 +179,17 @@ CREATE TABLE IF NOT EXISTS events (
 
 def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_dt(value: str):
+    """解析 ISO 8601 时间；无时区按 UTC 处理，统一返回 aware UTC datetime。"""
+    try:
+        d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        die(f"时间格式无效：{value}（请用 ISO 8601，例如 2026-12-21T23:00:00+08:00）")
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc)
 
 
 def die(msg: str, code: int = 1) -> "NoReturn":
@@ -145,12 +208,18 @@ def ensure_columns(conn: sqlite3.Connection):
         "agents": [
             ("quota_state", "TEXT DEFAULT 'unknown'"),
             ("quota_reset_at", "TEXT"),
+            ("node_id", "TEXT"),
+            ("wake_command", "TEXT"),
         ],
         "artifacts": [
             ("verification", "TEXT DEFAULT 'registered'"),
             ("verified_by", "TEXT"),
             ("verified_at", "TEXT"),
             ("verification_note", "TEXT"),
+        ],
+        "approvals": [
+            ("consumed_at", "TEXT"),
+            ("consumed_by", "TEXT"),
         ],
     }
     for table, cols in wanted.items():
@@ -181,6 +250,39 @@ def log(conn, type_: str, actor: str, work_id=None, attempt_id=None, agent_id=No
         "INSERT INTO events(ts, type, work_id, attempt_id, agent_id, actor, payload) VALUES (?,?,?,?,?,?,?)",
         (now(), type_, work_id, attempt_id, agent_id, actor, json.dumps(payload or {}, ensure_ascii=False)),
     )
+
+
+def approval_fingerprint(work_id, attempt_id, agent_id, action, scope, risk, expires_at=None) -> str:
+    """把审批绑定到具体动作：同一组字段得到同一指纹，改动任一项都会失配。"""
+    data = {
+        "work_id": work_id or "",
+        "attempt_id": attempt_id or "",
+        "agent_id": agent_id or "",
+        "action": action or "",
+        "scope": scope or "",
+        "risk": risk or "",
+        "expires_at": expires_at or "",
+    }
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def expire_approvals(conn) -> int:
+    """把已过期的 pending 审批落为 expired（调用方负责 commit）。"""
+    rows = conn.execute(
+        "SELECT * FROM approvals WHERE status='pending' AND expires_at IS NOT NULL"
+    ).fetchall()
+    n = 0
+    for r in rows:
+        if parse_iso_dt(r["expires_at"]) <= datetime.now(timezone.utc):
+            conn.execute(
+                "UPDATE approvals SET status='expired', decided_by='acc', decided_at=?, decision_note=? WHERE id=?",
+                (now(), "expired automatically", r["id"]),
+            )
+            log(conn, "approval.expired", "acc", work_id=r["work_id"], attempt_id=r["attempt_id"],
+                agent_id=r["agent_id"], payload={"approval": r["id"], "expires_at": r["expires_at"]})
+            n += 1
+    return n
 
 
 def get_row(conn, table: str, key: str, what: str) -> sqlite3.Row:
@@ -294,15 +396,18 @@ def cmd_agent_add(args):
     conn = connect()
     if conn.execute("SELECT 1 FROM agents WHERE id=?", (args.id,)).fetchone():
         die(f"Agent 已存在：{args.id}")
+    if args.node:
+        get_row(conn, "nodes", args.node, "Node")
     conn.execute(
-        "INSERT INTO agents(id, name, product, plan, managed_by, formats, role, capabilities, note, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agents(id, name, product, plan, managed_by, formats, role, capabilities, note, node_id, wake_command, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (args.id, args.name, args.product, args.plan, args.managed_by, args.formats, args.role,
-         args.capabilities, args.note, now()),
+         args.capabilities, args.note, args.node, args.wake_command, now()),
     )
     log(conn, "agent.registered", "user", agent_id=args.id,
         payload={"name": args.name, "plan": args.plan, "formats": args.formats, "role": args.role,
-                 "capabilities": args.capabilities, "capabilities_source": "declared"})
+                 "capabilities": args.capabilities, "capabilities_source": "declared",
+                 "node_id": args.node, "wake_configured": bool(args.wake_command)})
     conn.commit()
     print(f"已登记 Agent {args.id}（{args.name}，plan={args.plan}，formats={args.formats}，role={args.role}，capabilities={args.capabilities}）")
     if args.capabilities == "unknown":
@@ -314,8 +419,9 @@ def cmd_agent_list(args):
     rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
     print_table(
         [[r["id"], r["name"], r["product"], r["plan"], r["managed_by"], r["formats"], r["role"],
-          r["capabilities"], r["quota_state"], r["quota_reset_at"] or ""] for r in rows],
-        ["id", "name", "product", "plan", "managed_by", "formats", "role", "capabilities", "quota_state", "quota_reset_at"],
+          r["capabilities"], r["quota_state"], r["quota_reset_at"] or "", r["node_id"] or "",
+          "yes" if r["wake_command"] else ""] for r in rows],
+        ["id", "name", "product", "plan", "managed_by", "formats", "role", "capabilities", "quota_state", "quota_reset_at", "node", "wake_cfg"],
     )
 
 
@@ -342,6 +448,374 @@ def cmd_agent_quota(args):
         payload={"state": args.state, "reset_at": args.reset_at, "note": args.note})
     conn.commit()
     print(f"Agent {args.id} 配额状态 → {args.state}" + (f"（重置时间：{args.reset_at}）" if args.reset_at else ""))
+
+
+def cmd_agent_wake_config(args):
+    conn = connect()
+    ag = get_row(conn, "agents", args.id, "Agent")
+    if args.clear:
+        cmd = None
+    elif args.command:
+        cmd = args.command
+    else:
+        die("需要 --command \"...\" 或 --clear。")
+    conn.execute("UPDATE agents SET wake_command=? WHERE id=?", (cmd, ag["id"]))
+    log(conn, "agent.wake_configured", "user", agent_id=ag["id"],
+        payload={"command": cmd, "cleared": bool(args.clear)})
+    conn.commit()
+    if cmd:
+        print(f"Agent {ag['id']} 唤醒命令已配置（仅由用户配置；wake 请求方不能内联传入命令）。")
+    else:
+        print(f"Agent {ag['id']} 唤醒命令已清除。")
+
+
+# --------------------------------------------------------------------------- #
+# v0.2：Node / Approval / Wake（远程宿主、审批中介、唤醒适配器）
+# --------------------------------------------------------------------------- #
+
+def cmd_node_register(args):
+    conn = connect()
+    if conn.execute("SELECT 1 FROM nodes WHERE id=?", (args.id,)).fetchone():
+        die(f"Node 已存在：{args.id}")
+    conn.execute(
+        "INSERT INTO nodes(id, name, platform, endpoint, status, capabilities, note, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (args.id, args.name, args.platform, args.endpoint, "unknown", args.capabilities, args.note, now()),
+    )
+    log(conn, "node.registered", "user", payload={"node": args.id, "name": args.name,
+        "platform": args.platform, "endpoint": args.endpoint, "capabilities": args.capabilities})
+    conn.commit()
+    print(f"已登记 Node {args.id}（{args.name}，platform={args.platform or '未指定'}，status=unknown）")
+    print(f"下一步：acc node heartbeat --id {args.id} 标记在线并刷新 last_seen_at；acc node bind --node {args.id} --agent <A> 绑定宿主 Agent。")
+
+
+def cmd_node_list(args):
+    conn = connect()
+    rows = conn.execute(
+        "SELECT n.*, (SELECT COUNT(*) FROM agents a WHERE a.node_id = n.id) AS agent_count"
+        " FROM nodes n ORDER BY n.id"
+    ).fetchall()
+    print_table(
+        [[r["id"], r["name"], r["platform"] or "", r["status"], r["last_seen_at"] or "",
+          r["agent_count"], r["endpoint"] or ""] for r in rows],
+        ["id", "name", "platform", "status", "last_seen_at", "agents", "endpoint"],
+    )
+
+
+def cmd_node_show(args):
+    conn = connect()
+    n = get_row(conn, "nodes", args.id, "Node")
+    print(f"Node {n['id']}  {n['name']}  [{n['status']}]")
+    print(f"  platform：{n['platform'] or '（未指定）'}")
+    print(f"  endpoint：{n['endpoint'] or '（未指定）'}")
+    print(f"  capabilities：{n['capabilities'] or '（未指定）'}")
+    print(f"  last_seen_at：{n['last_seen_at'] or '（尚未心跳）'}")
+    if n["note"]:
+        print(f"  note：{n['note']}")
+    agents = conn.execute("SELECT id, name, role, capabilities, quota_state FROM agents WHERE node_id=? ORDER BY id", (n["id"],)).fetchall()
+    print("  绑定 Agent：" + ("（无）" if not agents else ""))
+    for a in agents:
+        print(f"    {a['id']}  {a['name']}  role={a['role']}  capabilities={a['capabilities']}  quota={a['quota_state']}")
+    wakes = conn.execute("SELECT * FROM wakes WHERE node_id=? ORDER BY id DESC LIMIT 5", (n["id"],)).fetchall()
+    print("  最近唤醒：" + ("（无）" if not wakes else ""))
+    for w in wakes:
+        print(f"    {w['id']}  [{w['status']}]  agent={w['agent_id']}  work={w['work_id'] or '-'}  approval={w['approval_id'] or '-'}")
+
+
+def cmd_node_heartbeat(args):
+    conn = connect()
+    n = get_row(conn, "nodes", args.id, "Node")
+    status = args.status or "online"
+    conn.execute(
+        "UPDATE nodes SET status=?, last_seen_at=?, note=COALESCE(?, note) WHERE id=?",
+        (status, now(), args.note, n["id"]),
+    )
+    log(conn, "node.heartbeat", args.actor, agent_id=args.actor if args.actor != "user" else None,
+        payload={"node": n["id"], "status": status, "note": args.note})
+    conn.commit()
+    print(f"Node {n['id']} 心跳已记录：status={status}，last_seen_at={now()}")
+
+
+def cmd_node_bind(args):
+    conn = connect()
+    n = get_row(conn, "nodes", args.node, "Node")
+    a = get_row(conn, "agents", args.agent, "Agent")
+    conn.execute("UPDATE agents SET node_id=? WHERE id=?", (n["id"], a["id"]))
+    log(conn, "node.agent_bound", "user", agent_id=a["id"], payload={"node": n["id"], "agent": a["id"]})
+    conn.commit()
+    print(f"Agent {a['id']} 已绑定到 Node {n['id']}（{n['name']}）。")
+
+
+def _approval_expired(ap) -> bool:
+    return bool(ap["expires_at"] and parse_iso_dt(ap["expires_at"]) <= datetime.now(timezone.utc))
+
+
+def cmd_approval_request(args):
+    conn = connect()
+    w = get_row(conn, "work_items", args.work, "工作项")
+    ag = get_row(conn, "agents", args.agent, "Agent")
+    attempt_id = None
+    if args.attempt:
+        if args.fence is None:
+            die("--attempt 需要同时提供 --fence，确保是当前运行中的 Attempt 在请求审批。")
+        a = check_fence(conn, args.attempt, args.fence)
+        if a["work_id"] != w["id"]:
+            die(f"Attempt {a['id']} 不属于工作项 {w['id']}。")
+        if a["agent_id"] != ag["id"]:
+            die(f"Attempt {a['id']} 的 agent 是 {a['agent_id']}，与 --agent {ag['id']} 不一致。")
+        attempt_id = a["id"]
+    elif args.fence is not None:
+        die("--fence 只能与 --attempt 一起使用。")
+    if args.expires_at:
+        if parse_iso_dt(args.expires_at) <= datetime.now(timezone.utc):
+            die("--expires-at 必须晚于当前时间。")
+    requested_by = args.requested_by or ag["id"]
+    if args.requested_by:
+        get_row(conn, "agents", args.requested_by, "请求 Agent")
+    fp = args.fingerprint or approval_fingerprint(
+        w["id"], attempt_id, ag["id"], args.action, args.scope, args.risk, args.expires_at
+    )
+    apid = next_id(conn, "approvals", "AP")
+    conn.execute(
+        "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, risk, fingerprint,"
+        " status, expires_at, note, requested_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (apid, w["id"], attempt_id, ag["id"], args.action, args.scope, args.risk, fp,
+         "pending", args.expires_at, args.note, requested_by, now()),
+    )
+    log(conn, "approval.requested", requested_by, work_id=w["id"], attempt_id=attempt_id, agent_id=ag["id"],
+        payload={"approval": apid, "action": args.action, "scope": args.scope, "risk": args.risk,
+                 "fingerprint": fp, "expires_at": args.expires_at, "note": args.note})
+    conn.commit()
+    print(f"已提交审批 {apid}：{ag['id']} 请求 [{args.risk}] {args.action}（scope={args.scope}）")
+    print(f"  fingerprint={fp}；状态=pending" + (f"；过期时间={args.expires_at}" if args.expires_at else "（不过期）"))
+    if args.risk == "high":
+        print("  高风险审批只能由 user 决定。")
+    print(f"  决定：acc approval decide --id {apid} --decision approve|reject --by user --fingerprint {fp}")
+
+
+def cmd_approval_list(args):
+    conn = connect()
+    expire_approvals(conn)
+    conn.commit()
+    sql = "SELECT * FROM approvals WHERE 1=1"
+    params = []
+    if args.work:
+        sql += " AND work_id=?"
+        params.append(args.work)
+    if args.status and args.status != "all":
+        sql += " AND status=?"
+        params.append(args.status)
+    sql += " ORDER BY id"
+    rows = conn.execute(sql, params).fetchall()
+    print_table(
+        [[r["id"], r["work_id"], r["agent_id"], r["risk"], r["status"], r["action"], r["scope"],
+          r["expires_at"] or "", r["fingerprint"]] for r in rows],
+        ["id", "work", "agent", "risk", "status", "action", "scope", "expires_at", "fingerprint"],
+    )
+
+
+def cmd_approval_show(args):
+    conn = connect()
+    expire_approvals(conn)
+    conn.commit()
+    ap = get_row(conn, "approvals", args.id, "Approval")
+    print(f"Approval {ap['id']}  [{ap['status']}]")
+    print(f"  work：{ap['work_id'] or '（无）'}；attempt：{ap['attempt_id'] or '（无）'}；agent：{ap['agent_id']}")
+    print(f"  action：{ap['action']}")
+    print(f"  scope：{ap['scope']}")
+    print(f"  risk：{ap['risk']}；fingerprint：{ap['fingerprint']}")
+    print(f"  expires_at：{ap['expires_at'] or '（不过期）'}")
+    print(f"  requested_by：{ap['requested_by']}；created_at：{ap['created_at']}")
+    if ap["note"]:
+        print(f"  note：{ap['note']}")
+    if ap["decided_by"]:
+        print(f"  decided_by：{ap['decided_by']}；decided_at：{ap['decided_at']}；decision_note：{ap['decision_note'] or ''}")
+    if ap["consumed_at"]:
+        print(f"  consumed_at：{ap['consumed_at']}；consumed_by：{ap['consumed_by'] or '-'}（一次性批准已使用）")
+
+
+def cmd_approval_decide(args):
+    conn = connect()
+    expire_approvals(conn)
+    conn.commit()
+    ap = get_row(conn, "approvals", args.id, "Approval")
+    if ap["status"] != "pending":
+        die(f"审批 {ap['id']} 当前状态为 {ap['status']}，只有 pending 才能决定。")
+    if args.fingerprint and args.fingerprint != ap["fingerprint"]:
+        die(f"指纹不匹配：审批 {ap['id']} 绑定 {ap['fingerprint']}，收到 {args.fingerprint}；拒绝把这个决定套到另一个动作上。")
+    by = args.by or "user"
+    if by != "user":
+        ag = get_row(conn, "agents", by, "审批 Agent")
+        if by == ap["agent_id"] or by == ap["requested_by"]:
+            die(f"请求者/目标 Agent {by} 不能自己批准/拒绝自己的审批。")
+        if ag["role"] not in ("reviewer", "both"):
+            die(f"审批人 {by} 的角色为 {ag['role']}，不是 reviewer/both。")
+        if ap["risk"] == "high":
+            die("高风险审批只能由 user（手机/本人）决定，Agent 不能代批。")
+    status = "approved" if args.decision == "approve" else "rejected"
+    conn.execute(
+        "UPDATE approvals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
+        (status, by, now(), args.note, ap["id"]),
+    )
+    log(conn, f"approval.{status}", by, work_id=ap["work_id"], attempt_id=ap["attempt_id"], agent_id=ap["agent_id"],
+        payload={"approval": ap["id"], "decision": args.decision, "note": args.note, "fingerprint": ap["fingerprint"]})
+    conn.commit()
+    label = "已批准" if status == "approved" else "已拒绝"
+    print(f"审批 {ap['id']} → {status}（by {by}）{label}：{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
+    if status == "approved":
+        print("仅对本次动作有效；唤醒时使用：acc wake --agent <A> --work <W> --approval " + ap["id"] + " --execute")
+
+
+def _caps_set(ag) -> set:
+    return {x.strip() for x in (ag["capabilities"] or "").split(",") if x.strip()}
+
+
+def cmd_wake(args):
+    conn = connect()
+    if args.list_wakes:
+        sql = ("SELECT w.*, a.name AS agent_name, n.name AS node_name, ww.title AS work_title"
+               " FROM wakes w LEFT JOIN agents a ON a.id=w.agent_id"
+               " LEFT JOIN nodes n ON n.id=w.node_id"
+               " LEFT JOIN work_items ww ON ww.id=w.work_id WHERE 1=1")
+        params = []
+        if args.work:
+            sql += " AND w.work_id=?"
+            params.append(args.work)
+        if args.agent:
+            sql += " AND w.agent_id=?"
+            params.append(args.agent)
+        sql += " ORDER BY w.id"
+        rows = conn.execute(sql, params).fetchall()
+        print_table(
+            [[r["id"], r["agent_id"], r["node_id"] or "-", r["work_id"] or "-", r["approval_id"] or "-",
+              r["status"], r["exit_code"] if r["exit_code"] is not None else "", r["created_at"] or ""] for r in rows],
+            ["id", "agent", "node", "work", "approval", "status", "exit", "created_at"],
+        )
+        return
+    if not args.agent:
+        die("wake 需要 --agent <id>，或用 acc wake --list 查看唤醒记录。")
+    ag = get_row(conn, "agents", args.agent, "Agent")
+    w = get_row(conn, "work_items", args.work, "工作项") if args.work else None
+    if ag["quota_state"] in UNAVAILABLE_QUOTA:
+        die(f"Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不可唤醒；先更新配额或 wait_for_reset。")
+    node = None
+    node_id = args.node or ag["node_id"]
+    if node_id:
+        node = get_row(conn, "nodes", node_id, "Node")
+        if node["status"] in ("offline", "disabled"):
+            die(f"Node {node_id} 状态为 {node['status']}，无法唤醒 {ag['id']}。")
+        if args.execute and node["status"] != "online":
+            die(f"Node {node_id} 状态为 {node['status']}，尚未 online；--execute 需要在线 Node。")
+    ap = None
+    if args.approval:
+        expire_approvals(conn)
+        conn.commit()
+        ap = get_row(conn, "approvals", args.approval, "Approval")
+        if ap["status"] != "approved":
+            die(f"审批 {ap['id']} 状态为 {ap['status']}，不是 approved，不能用于唤醒。")
+        if _approval_expired(ap):
+            conn.execute("UPDATE approvals SET status='expired', decided_by='acc', decided_at=?, decision_note=? WHERE id=?",
+                         (now(), "expired at wake", ap["id"]))
+            log(conn, "approval.expired", "acc", work_id=ap["work_id"], attempt_id=ap["attempt_id"],
+                agent_id=ap["agent_id"], payload={"approval": ap["id"], "expires_at": ap["expires_at"], "via": "wake"})
+            conn.commit()
+            die(f"审批 {ap['id']} 已过期，不能用于唤醒。")
+        if ap["agent_id"] != ag["id"]:
+            die(f"审批 {ap['id']} 的目标 Agent 是 {ap['agent_id']}，不是 {ag['id']}。")
+        if ap["consumed_at"]:
+            die(f"审批 {ap['id']} 已在 {ap['consumed_at']} 被 {ap['consumed_by'] or '一次唤醒'} 使用；批准是一次性的，请重新申请。")
+        if ap["work_id"]:
+            if w is None:
+                w = get_row(conn, "work_items", ap["work_id"], "工作项")
+            elif w["id"] != ap["work_id"]:
+                die(f"审批 {ap['id']} 属于工作项 {ap['work_id']}，与 --work {w['id']} 不一致。")
+    caps = _caps_set(ag)
+    capable = "wake" in caps
+    has_cmd = bool(ag["wake_command"])
+    work_id = w["id"] if w else None
+
+    if args.execute:
+        if ap is None:
+            die("--execute 必须提供已批准的 --approval；默认不带 --execute 只生成唤醒计划。")
+        if ap["consumed_at"]:
+            die(f"审批 {ap['id']} 已在 {ap['consumed_at']} 被 {ap['consumed_by'] or '一次唤醒'} 使用；批准是一次性的，请重新申请。")
+        if not capable:
+            die(f"Agent {ag['id']} 未声明 wake 能力；请先经真实 Adapter 验证并 acc agent capabilities --id {ag['id']} --capabilities ...,wake")
+        if not has_cmd:
+            die(f"Agent {ag['id']} 未配置 wake_command；请由用户运行 acc agent wake-config --id {ag['id']} --command \"...\"")
+        wid = next_id(conn, "wakes", "WK")
+        t = now()
+        conn.execute(
+            "INSERT INTO wakes(id, node_id, agent_id, work_id, approval_id, status, command, note, created_at, started_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (wid, node_id, ag["id"], work_id, ap["id"], "running", ag["wake_command"], args.note, t, t),
+        )
+        conn.execute("UPDATE approvals SET consumed_at=?, consumed_by=? WHERE id=?", (t, wid, ap["id"]))
+        log(conn, "wake.started", args.actor if hasattr(args, "actor") else "user",
+            work_id=work_id, agent_id=ag["id"],
+            payload={"wake": wid, "node": node_id, "approval": ap["id"], "command": ag["wake_command"]})
+        conn.commit()
+        try:
+            proc = subprocess.run(ag["wake_command"], shell=True, capture_output=True, text=True, timeout=args.timeout)
+            raw_out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+            out = _short(raw_out, 500)
+            if proc.returncode == 0:
+                conn.execute("UPDATE wakes SET status='succeeded', exit_code=?, output=?, ended_at=? WHERE id=?",
+                             (proc.returncode, out, now(), wid))
+                log(conn, "wake.succeeded", "acc", work_id=work_id, agent_id=ag["id"],
+                    payload={"wake": wid, "node": node_id, "approval": ap["id"], "exit_code": proc.returncode,
+                             "output": out})
+                conn.commit()
+                print(f"已唤醒 {ag['id']}（{wid}，node={node_id or '-'}，approval={ap['id']}，exit=0）。")
+                if out:
+                    print(f"  输出：{out}")
+                print(f"记录：acc wake --list --work {work_id}" if work_id else "记录：acc wake --list")
+                return
+            conn.execute("UPDATE wakes SET status='failed', exit_code=?, output=?, ended_at=? WHERE id=?",
+                         (proc.returncode, out, now(), wid))
+            log(conn, "wake.failed", "acc", work_id=work_id, agent_id=ag["id"],
+                payload={"wake": wid, "node": node_id, "approval": ap["id"], "exit_code": proc.returncode, "output": out})
+            conn.commit()
+            die(f"唤醒 {wid} 失败（exit={proc.returncode}）：{out}")
+        except subprocess.TimeoutExpired:
+            out = f"timeout after {args.timeout}s"
+            conn.execute("UPDATE wakes SET status='failed', exit_code=NULL, output=?, ended_at=? WHERE id=?", (out, now(), wid))
+            log(conn, "wake.failed", "acc", work_id=work_id, agent_id=ag["id"],
+                payload={"wake": wid, "node": node_id, "approval": ap["id"], "timeout": args.timeout})
+            conn.commit()
+            die(f"唤醒 {wid} 超时（{args.timeout}s）。")
+        except OSError as e:
+            out = _short(str(e), 500)
+            conn.execute("UPDATE wakes SET status='failed', exit_code=NULL, output=?, ended_at=? WHERE id=?", (out, now(), wid))
+            log(conn, "wake.failed", "acc", work_id=work_id, agent_id=ag["id"],
+                payload={"wake": wid, "node": node_id, "approval": ap["id"], "error": out})
+            conn.commit()
+            die(f"唤醒 {wid} 启动失败：{out}")
+
+    # 默认：只生成唤醒计划，不执行任何进程
+    warnings = []
+    if not capable:
+        warnings.append("未声明 wake 能力")
+    if not has_cmd:
+        warnings.append("未配置 wake_command")
+    if not node_id:
+        warnings.append("未绑定 Node")
+    if ap is None:
+        warnings.append("尚无已批准审批（--execute 时必须提供）")
+    wid = next_id(conn, "wakes", "WK")
+    conn.execute(
+        "INSERT INTO wakes(id, node_id, agent_id, work_id, approval_id, status, command, note, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (wid, node_id, ag["id"], work_id, ap["id"] if ap else None, "planned", ag["wake_command"], args.note, now()),
+    )
+    log(conn, "wake.planned", "user", work_id=work_id, agent_id=ag["id"],
+        payload={"wake": wid, "node": node_id, "approval": ap["id"] if ap else None, "warnings": warnings})
+    conn.commit()
+    print(f"已生成唤醒计划 {wid}：agent={ag['id']}，node={node_id or '（未绑定）'}，work={work_id or '（未指定）'}，approval={ap['id'] if ap else '（无）'}")
+    if warnings:
+        print("  注意：" + "；".join(warnings))
+    print("  仅生成计划，未启动任何进程。真正执行需要：已批准审批 + wake 能力 + 用户配置的 wake_command + 在线 Node。")
+    print(f"  执行：acc wake --agent {ag['id']}" + (f" --work {work_id}" if work_id else "") + " --approval <AP-id> --execute")
 
 
 def cmd_work_create(args):
@@ -817,6 +1291,7 @@ def _latest_progress(conn, attempt_id=None):
 
 def build_resume(conn, w) -> dict:
     """接手方的精简入口：一次查询拿到定位所需的最小充分信息（目标受控，约 1–2 KB）。"""
+    expire_approvals(conn)
     latest = _latest_attempt(conn, w["id"])
     progress = _latest_progress(conn, latest["id"]) if latest else {}
     h = conn.execute(
@@ -828,6 +1303,12 @@ def build_resume(conn, w) -> dict:
         "CASE verification WHEN 'verified' THEN 0 WHEN 'registered' THEN 1 ELSE 2 END, id",
         (w["id"],),
     ).fetchall()
+    pending_approvals = conn.execute(
+        "SELECT * FROM approvals WHERE work_id=? AND status='pending' ORDER BY id LIMIT 5", (w["id"],)
+    ).fetchall()
+    pending_approvals_total = conn.execute(
+        "SELECT COUNT(*) FROM approvals WHERE work_id=? AND status='pending'", (w["id"],)
+    ).fetchone()[0]
     if w["status"] == "in_review":
         pending = f"等待验收：由 {w['reviewer'] or 'reviewer/both 角色 Agent'} 运行 acc work accept/reject --work {w['id']} --agent <验收人> --note \"...\""
     elif w["status"] == "done":
@@ -843,6 +1324,9 @@ def build_resume(conn, w) -> dict:
         pending = f"Attempt {latest['id']} 正在运行（agent={latest['agent_id']}）；接手前先确认其已失效并执行 acc attempt fail。"
     else:
         pending = f"未开始或已退回：登记/复用 Session 后 acc attempt start --work {w['id']} --session <S-id>。"
+    if pending_approvals_total:
+        pending = (f"待审批 {pending_approvals_total} 项：先 acc approval decide --id <AP-id> --decision approve|reject --by user；"
+                   + pending)
     return {
         "work": {"id": w["id"], "title": w["title"], "status": w["status"], "goal": w["goal"],
                  "acceptance": w["acceptance"], "reviewer": w["reviewer"]},
@@ -865,6 +1349,12 @@ def build_resume(conn, w) -> dict:
             "verification": a["verification"] or "registered", "verified_by": a["verified_by"],
             "attempt": a["attempt_id"],
         } for a in arts[:8]],
+        "pending_approvals": [{
+            "id": ap["id"], "agent": ap["agent_id"], "action": _short(ap["action"], 120),
+            "scope": _short(ap["scope"], 120), "risk": ap["risk"],
+            "expires_at": ap["expires_at"], "fingerprint": ap["fingerprint"],
+        } for ap in pending_approvals],
+        "pending_approvals_total": pending_approvals_total,
         "artifacts_total": len(arts),
         "pending": pending,
     }
@@ -894,6 +1384,13 @@ def render_resume_md(d: dict) -> str:
         lines.append(f"- 验收命令：{h['verify_cmd'] or '（未指定）'}")
     else:
         lines.append("- 交接包：（无）")
+    if d.get("pending_approvals"):
+        lines += ["", "## 待审批（需 user 或 reviewer 决定）"]
+        for ap in d["pending_approvals"]:
+            lines.append(f"- {ap['id']} [{ap['risk']}] {ap['agent']}：{ap['action']}（scope={ap['scope']}，fingerprint={ap['fingerprint']}，expires={ap['expires_at'] or '不过期'}）")
+        if d.get("pending_approvals_total", 0) > len(d["pending_approvals"]):
+            lines.append(f"- …另有 {d['pending_approvals_total'] - len(d['pending_approvals'])} 项，见 acc approval list --work {w['id']} --status pending")
+        lines.append("- 决定：acc approval decide --id <AP-id> --decision approve|reject --by user --fingerprint <指纹>")
     lines += ["", "## 产物（优先级：已核验 → 仅登记）"]
     if d["artifacts"]:
         for a in d["artifacts"]:
@@ -923,6 +1420,7 @@ def cmd_resume(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
     d = build_resume(conn, w)
+    conn.commit()
     text = json.dumps(d, ensure_ascii=False, indent=2) if args.format == "json" else render_resume_md(d)
     if args.write:
         out = Path(args.write).expanduser().resolve() / ".acc" / "resume.md"
@@ -1039,6 +1537,8 @@ def cmd_intent_settle(args):
 
 def cmd_status(args):
     conn = connect()
+    expire_approvals(conn)
+    conn.commit()
     if args.work:
         w = get_row(conn, "work_items", args.work, "工作项")
         print(f"{w['id']}  {w['title']}   [{w['status']}]")
@@ -1052,6 +1552,14 @@ def cmd_status(args):
         print("  交接：" + ("（无）" if not hs else ""))
         for h in hs:
             print(f"    {h['id']}  [{h['status']}]  {h['from_attempt']} → {h['to_agent']} / {h['to_attempt'] or '（待接手）'}")
+        aps = conn.execute("SELECT * FROM approvals WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
+        print("  审批：" + ("（无）" if not aps else ""))
+        for ap in aps:
+            print(f"    {ap['id']}  [{ap['status']}]  {ap['agent_id']}  request={ap['action']}  risk={ap['risk']}  fp={ap['fingerprint']}")
+        ws = conn.execute("SELECT * FROM wakes WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
+        print("  唤醒：" + ("（无）" if not ws else ""))
+        for wk in ws:
+            print(f"    {wk['id']}  [{wk['status']}]  agent={wk['agent_id']}  node={wk['node_id'] or '-'}  approval={wk['approval_id'] or '-'}")
         arts = conn.execute("SELECT * FROM artifacts WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
         print("  产物：" + ("（无）" if not arts else ""))
         for x in arts:
@@ -1072,6 +1580,14 @@ def cmd_status(args):
         print("Work items：")
         rows = conn.execute("SELECT * FROM work_items ORDER BY id").fetchall()
         print_table([[r["id"], r["status"], r["title"]] for r in rows], ["id", "status", "title"])
+        print("Nodes：")
+        rows = conn.execute("SELECT * FROM nodes ORDER BY id").fetchall()
+        print_table([[r["id"], r["name"], r["platform"] or "", r["status"], r["last_seen_at"] or ""] for r in rows],
+                    ["id", "name", "platform", "status", "last_seen_at"])
+        print("Pending approvals：")
+        rows = conn.execute("SELECT * FROM approvals WHERE status='pending' ORDER BY id").fetchall()
+        print_table([[r["id"], r["work_id"], r["agent_id"], r["risk"], r["action"], r["expires_at"] or ""] for r in rows],
+                    ["id", "work", "agent", "risk", "action", "expires_at"])
 
 
 # --------------------------------------------------------------------------- #
@@ -1079,7 +1595,7 @@ def cmd_status(args):
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.1 — 最小 Agent 协调内核（确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.2 — 最小 Agent 协调内核（Node / 审批 / 唤醒薄片；确定性 / 零 LLM / 本地 SQLite）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
@@ -1090,7 +1606,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--product", default=""); x.add_argument("--plan", default="free")
     x.add_argument("--managed-by", default="host", choices=["host", "user"])
     x.add_argument("--formats", default="skill"); x.add_argument("--role", default="executor", choices=["executor", "reviewer", "both"])
-    x.add_argument("--capabilities", default="unknown", help="默认 unknown；验证后再声明，如 observe,resume") 
+    x.add_argument("--capabilities", default="unknown", help="默认 unknown；验证后再声明，如 observe,resume,wake")
+    x.add_argument("--node", default=None, help="绑定执行节点（先 acc node register）")
+    x.add_argument("--wake-command", default=None, help="唤醒时运行的无头命令（仅用户配置）")
     x.add_argument("--note", default=None)
     x.set_defaults(func=cmd_agent_add)
     x = pa.add_parser("list"); x.set_defaults(func=cmd_agent_list)
@@ -1101,6 +1619,53 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--id", required=True); x.add_argument("--state", required=True, choices=list(QUOTA_STATES))
     x.add_argument("--reset-at", default=None); x.add_argument("--note", default=None)
     x.set_defaults(func=cmd_agent_quota)
+    x = pa.add_parser("wake-config", help="由用户配置/清除 Agent 的唤醒命令（wake 请求不能内联传入命令）")
+    x.add_argument("--id", required=True); x.add_argument("--command", default=None); x.add_argument("--clear", action="store_true")
+    x.set_defaults(func=cmd_agent_wake_config)
+
+    # node
+    pn = sub.add_parser("node", help="执行节点（Sora / 云主机，主动出站连接的宿主）").add_subparsers(dest="sub", required=True)
+    x = pn.add_parser("register"); x.add_argument("--id", required=True); x.add_argument("--name", required=True)
+    x.add_argument("--platform", default=""); x.add_argument("--endpoint", default=None)
+    x.add_argument("--capabilities", default=""); x.add_argument("--note", default=None)
+    x.set_defaults(func=cmd_node_register)
+    x = pn.add_parser("list"); x.set_defaults(func=cmd_node_list)
+    x = pn.add_parser("show"); x.add_argument("--id", required=True); x.set_defaults(func=cmd_node_show)
+    x = pn.add_parser("heartbeat"); x.add_argument("--id", required=True)
+    x.add_argument("--status", default="online", choices=list(NODE_STATUS)); x.add_argument("--note", default=None)
+    x.add_argument("--actor", default="user")
+    x.set_defaults(func=cmd_node_heartbeat)
+    x = pn.add_parser("bind"); x.add_argument("--node", required=True); x.add_argument("--agent", required=True)
+    x.set_defaults(func=cmd_node_bind)
+
+    # approval
+    pap = sub.add_parser("approval", help="审批中介（绑定动作指纹 / 风险 / 过期 / 审批人）").add_subparsers(dest="sub", required=True)
+    x = pap.add_parser("request")
+    x.add_argument("--work", required=True); x.add_argument("--agent", required=True)
+    x.add_argument("--requested-by", default=None, help="发起请求的宿主 Agent（默认同被授权 Agent）")
+    x.add_argument("--action", required=True); x.add_argument("--scope", required=True)
+    x.add_argument("--attempt", default=None); x.add_argument("--fence", type=int, default=None)
+    x.add_argument("--risk", default="medium", choices=list(APPROVAL_RISK))
+    x.add_argument("--expires-at", default=None); x.add_argument("--fingerprint", default=None)
+    x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_approval_request)
+    x = pap.add_parser("list"); x.add_argument("--work", default=None)
+    x.add_argument("--status", default=None, choices=list(APPROVAL_STATUS) + ["all"])
+    x.set_defaults(func=cmd_approval_list)
+    x = pap.add_parser("show"); x.add_argument("--id", required=True); x.set_defaults(func=cmd_approval_show)
+    x = pap.add_parser("decide")
+    x.add_argument("--id", required=True); x.add_argument("--decision", required=True, choices=["approve", "reject"])
+    x.add_argument("--by", default="user"); x.add_argument("--note", default="")
+    x.add_argument("--fingerprint", default=None)
+    x.set_defaults(func=cmd_approval_decide)
+
+    # wake
+    x = sub.add_parser("wake", help="唤醒计划/执行（默认只计划；--execute 需已批准审批）")
+    x.add_argument("--agent", default=None); x.add_argument("--work", default=None); x.add_argument("--node", default=None)
+    x.add_argument("--approval", default=None); x.add_argument("--execute", action="store_true")
+    x.add_argument("--timeout", type=int, default=60); x.add_argument("--note", default="")
+    x.add_argument("--list", action="store_true", dest="list_wakes")
+    x.set_defaults(func=cmd_wake)
 
     # work
     pw = sub.add_parser("work", help="工作项").add_subparsers(dest="sub", required=True)

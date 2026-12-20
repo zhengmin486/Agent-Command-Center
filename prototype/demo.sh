@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ACC v0 演示：协调「豆包」与两个「WorkBuddy」实例。
+# ACC v0.2 演示：协调「豆包」与两个「WorkBuddy」实例，并演示 Node / 审批 / 唤醒薄片。
 # 场景：WorkBuddy-1 接了工作项，做到一半免费额度耗尽 → ACC 生成交接包 → WorkBuddy-2 接手完成 → 豆包验收。
 # 说明：豆包侧的命令是真实执行的；WorkBuddy-1/2 在演示中以「用户代为登记显式信号」的方式模拟（本机未安装 WorkBuddy）。
 set -u
@@ -92,3 +92,38 @@ $ACC status --work W-1
 
 hr "12. 事件日志（唯一真相源）"
 $ACC events --work W-1
+
+hr "13. v0.2：登记 Sora 执行节点，绑定 WorkBuddy-2，并配置唤醒命令"
+$ACC node register --id sora --name "Sora（Windows 常开 PC）" --platform windows --endpoint "relay://sora" --note "执行节点；v0.2 只做本地记录，真实出站连接后续接入"
+$ACC node heartbeat --id sora --note "在线"
+$ACC node bind --node sora --agent workbuddy-2
+$ACC agent capabilities --id workbuddy-2 --capabilities observe,wake --note "demo: 验证无头唤醒命令可运行"
+$ACC agent wake-config --id workbuddy-2 --command "python3 -c \"print('workbuddy-2 woken on Sora')\""
+$ACC node show --id sora
+
+hr "14. 新建远程值守工作项：手机上的宿主请求 ACC 唤醒 WorkBuddy-2"
+$ACC work create \
+  --title "夜间远程值守：唤醒 WorkBuddy-2 整理次日待办" \
+  --goal "由手机端通过 ACC 发起唤醒请求，经人工审批后，在 Sora 上唤醒 WorkBuddy-2 执行" \
+  --acceptance "审批已批准且只消费一次；唤醒命令退出码为 0；事件日志可追溯" \
+  --reviewer doubao
+$ACC wake --agent workbuddy-2 --work W-2 --note "先看计划，不启动进程"
+$ACC approval request --work W-2 --agent workbuddy-2 --requested-by doubao \
+  --action "wake:workbuddy-2" --scope "work:W-2" --risk medium \
+  --expires-at "2026-12-31T00:00:00+08:00" \
+  --note "手机端值守请求：夜间唤醒 WorkBuddy-2 一次"
+$ACC approval list --work W-2 --status pending
+echo "-- 接手方/宿主通过 resume 看到待审批："
+$ACC resume --work W-2
+
+hr "15. 用户在手机上批准（一次性），ACC 才执行唤醒"
+$ACC approval decide --id AP-1 --decision approve --by user --note "手机上确认：只允许本次唤醒"
+$ACC approval show --id AP-1
+$ACC wake --agent workbuddy-2 --work W-2 --approval AP-1 --execute --timeout 30
+echo "-- 同一审批再次执行会被拒绝（防重放）："
+$ACC wake --agent workbuddy-2 --work W-2 --approval AP-1 --execute 2>&1 || true
+
+hr "16. v0.2 状态与唤醒记录"
+$ACC status --work W-2
+$ACC wake --list --work W-2
+$ACC events --work W-2
