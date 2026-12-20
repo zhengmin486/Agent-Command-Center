@@ -9,6 +9,7 @@
 - 交接包区分：已验证事实 / 上一执行者自述 / ACC 推断 / 未知（DEC-014）。
 - 额度耗尽（quota_exhausted）是一等失效原因；路由含 wait_for_reset（DEC-016）。
 - v0.4 移动审批桥：HMAC 签名、单次、短时、绑定动作指纹的审批链接；GET 只展示，POST 才由本人决定。
+- 会话审批（默认）：`approval ask` 输出授权请求，用户文字回复「批准/拒绝」后由 `approval reply` 记账（via=chat）。
 """
 from __future__ import annotations
 
@@ -839,7 +840,7 @@ def cmd_approval_show(args):
             "SELECT COUNT(*) FROM approval_tokens WHERE approval_id=? AND used_at IS NULL AND expires_at > ?",
             (ap["id"], now()),
         ).fetchone()[0]
-        print(f"  有效移动审批链接：{active_links} 条（用 acc approval link --id {ap['id']} 签发）")
+        print(f"  会话审批：运行 acc approval ask --id {ap['id']} 生成给用户的文字授权请求；有效移动审批链接：{active_links} 条（备选）")
 
 
 def cmd_approval_decide(args):
@@ -853,6 +854,74 @@ def cmd_approval_decide(args):
     print(f"审批 {ap['id']} → {ap['status']}（by {ap['decided_by']}）{label}：{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
     if ap["status"] == "approved":
         print("仅对本次动作有效；唤醒时使用：acc wake --agent <A> --work <W> --approval " + ap["id"] + " --execute")
+
+
+CHAT_APPROVE_WORDS = {"批准", "同意", "通过", "approve", "approved", "yes"}
+CHAT_REJECT_WORDS = {"拒绝", "不同意", "驳回", "reject", "rejected", "no"}
+
+
+def _parse_chat_reply(reply: str) -> str:
+    text = (reply or "").strip().strip("。.!！,，;；:： ").lower()
+    if not text:
+        raise ValueError("缺少用户文字回复（--reply）。")
+    if text in CHAT_APPROVE_WORDS:
+        return "approve"
+    if text in CHAT_REJECT_WORDS:
+        return "reject"
+    raise ValueError("用户回复不是明确的「批准」或「拒绝」；不要代替用户决定，请继续向用户确认。")
+
+
+def cmd_approval_ask(args):
+    conn = connect()
+    expire_approvals(conn)
+    conn.commit()
+    ap = get_row(conn, "approvals", args.id, "Approval")
+    if ap["status"] != "pending":
+        die(f"审批 {ap['id']} 当前状态为 {ap['status']}，只有 pending 才能发起会话授权请求。")
+    payload = ap["payload"] or "{}"
+    prompt = (
+        "【ACC 授权请求】\n"
+        f"审批：{ap['id']}\n"
+        f"动作：{ap['action']}\n"
+        f"作用域：{ap['scope']}\n"
+        f"参数：{payload}\n"
+        f"风险：{ap['risk']}\n"
+        f"指纹：{ap['fingerprint']}\n"
+        f"有效期至：{ap['expires_at'] or '（不过期）'}\n"
+        "请直接回复「批准」或「拒绝」。"
+    )
+    log(conn, "approval.asked", "assistant", work_id=ap["work_id"], attempt_id=ap["attempt_id"],
+        agent_id=ap["agent_id"],
+        payload={"approval": ap["id"], "channel": "chat", "action": ap["action"],
+                 "fingerprint": ap["fingerprint"]})
+    conn.commit()
+    if args.format == "json":
+        print(json.dumps({"approval_id": ap["id"], "action": ap["action"], "scope": ap["scope"],
+                          "payload": payload, "risk": ap["risk"], "fingerprint": ap["fingerprint"],
+                          "expires_at": ap["expires_at"], "prompt": prompt}, ensure_ascii=False))
+    else:
+        print(prompt)
+
+
+def cmd_approval_reply(args):
+    conn = connect()
+    try:
+        decision = _parse_chat_reply(args.reply)
+        raw = (args.reply or "").strip()
+        ap = decide_approval(
+            conn, args.id, decision, "user", f"会话审批；用户文字回复：{raw[:400]}",
+            args.fingerprint, via="chat",
+        )
+    except ValueError as e:
+        conn.rollback()
+        die(str(e))
+    conn.commit()
+    label = "已批准" if ap["status"] == "approved" else "已拒绝"
+    print(f"审批 {ap['id']} → {ap['status']}（by {ap['decided_by']}，via chat）{label}："
+          f"{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
+    print(f"  用户文字回复：{(args.reply or '').strip()[:400]}")
+    if ap["status"] == "approved":
+        print("仅对本次动作有效；本地执行器会自动消费该一次性批准。")
 
 
 def _bridge_base_url(args_or_base=None, port: int = 8766) -> str:
@@ -2235,6 +2304,16 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--by", default="user"); x.add_argument("--note", default="")
     x.add_argument("--fingerprint", default=None)
     x.set_defaults(func=cmd_approval_decide)
+    x = pap.add_parser("ask", help="生成给用户看的会话授权请求（不签发链接；用于聊天里文字确认）")
+    x.add_argument("--id", required=True)
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_approval_ask)
+    x = pap.add_parser("reply", help="根据用户文字回复记录会话审批（仅接受明确的批准/拒绝）")
+    x.add_argument("--id", required=True)
+    x.add_argument("--reply", required=True, help="用户文字回复原文，例如 批准 / 拒绝")
+    x.add_argument("--fingerprint", default=None)
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_approval_reply)
     x = pap.add_parser("link", help="为 pending 审批签发移动审批链接（单次/短时/绑定动作指纹；仅本机 CLI）")
     x.add_argument("--id", required=True)
     x.add_argument("--ttl", type=int, default=60, help="链接有效期（分钟），默认 60")

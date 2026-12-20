@@ -351,6 +351,50 @@ class TestRemoteControl(AccTestCase):
         self.run_acc("wake", "--agent", "workbuddy-2", "--work", "W-1", expect=1)
 
 
+class TestChatApproval(AccTestCase):
+    def _new_desktop_approval(self, note="会话审批测试"):
+        self.run_acc("approval", "request", "--work", "W-1", "--agent", "workbuddy-1",
+                     "--requested-by", "doubao", "--action", "desktop.screenshot",
+                     "--scope", "sora:desktop:main", "--payload", '{"region":[0,0,1920,1080]}',
+                     "--risk", "high", "--expires-at", "2099-01-01T00:00:00+08:00", "--note", note)
+
+    def test_chat_ask_and_reply_flow(self):
+        self.seed_agents()
+        self.make_work()
+        self._new_desktop_approval()
+        asked = json.loads(self.run_acc("approval", "ask", "--id", "AP-1", "--format", "json"))
+        self.assertIn("【ACC 授权请求】", asked["prompt"])
+        self.assertIn("desktop.screenshot", asked["prompt"])
+        self.assertIn('"region":[0,0,1920,1080]', asked["prompt"])
+        self.assertIn("请直接回复「批准」或「拒绝」", asked["prompt"])
+        fp = asked["fingerprint"]
+
+        # 模棱两可的回复不能代替用户决定
+        self.run_acc("approval", "reply", "--id", "AP-1", "--reply", "看起来还行", "--fingerprint", fp, expect=1)
+        self.run_acc("approval", "reply", "--id", "AP-1", "--reply", "批准", "--fingerprint", "deadbeef", expect=1)
+        self.assertIn("pending", self.run_acc("approval", "show", "--id", "AP-1"))
+
+        out = self.run_acc("approval", "reply", "--id", "AP-1", "--reply", "批准。", "--fingerprint", fp)
+        self.assertIn("approved", out)
+        self.assertIn("via chat", out)
+        show = self.run_acc("approval", "show", "--id", "AP-1")
+        self.assertIn("decided_by：user", show)
+        self.assertIn("用户文字回复：批准", show)
+        events = self.run_acc("events", "--work", "W-1")
+        self.assertIn("approval.asked", events)
+        self.assertIn("approval.approved", events)
+        self.assertIn("actor=user", events)
+
+        # 一次性：已经决定的审批不能再次回复
+        self.run_acc("approval", "reply", "--id", "AP-1", "--reply", "拒绝", "--fingerprint", fp, expect=1)
+
+        # 拒绝路径
+        self._new_desktop_approval(note="会话拒绝测试")
+        out = self.run_acc("approval", "reply", "--id", "AP-2", "--reply", "拒绝")
+        self.assertIn("rejected", out)
+        self.assertIn("decided_by：user", self.run_acc("approval", "show", "--id", "AP-2"))
+
+
 class TestMobileApprovalBridge(AccTestCase):
     def _free_port(self):
         s = socket.socket()

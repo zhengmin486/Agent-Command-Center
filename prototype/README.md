@@ -1,8 +1,8 @@
-# ACC v0.5 原型——移动审批桥 + PC 本地桌面执行器
+# ACC v0.5 原型——会话审批 + PC 本地桌面执行器
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，手机逐次审批 `desktop.*`（参数写入 `payload` 并绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，手机逐次审批 `desktop.*`（参数写入 `payload` 并绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。
 
 > v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；v0.4 的移动审批桥已在 **本机 HTTP + 浏览器/脚本客户端**上验证，并可用 `--host 0.0.0.0` 让同一局域网手机访问。尚未安装 Tailscale/Headscale/frp/cloudflared，也未验证跨公网、设备配对、TLS/mTLS/E2E；不要把局域网访问说成已经能从公网远程控制 Sora。
 
@@ -18,7 +18,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2–v0.5 端到端回归测试（标准库 unittest，16 个用例；含移动审批与本地执行器；真实截图用例仅 Windows 执行） |
+| `test_acc.py` | v0.2–v0.5 端到端回归测试（标准库 unittest，17 个用例；含会话审批、移动审批与本地执行器；真实截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
@@ -36,13 +36,29 @@ python3 prototype/acc.py status --work W-1
 python3 prototype/acc.py resume --work W-1   # 接手方精简入口（约 1–2 KB）
 python3 prototype/acc.py status --work W-2   # v0.2 远程值守/审批/唤醒示例
 python3 prototype/acc.py approval list --work W-2
-python3 prototype/acc.py approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766
-python3 prototype/acc.py bridge serve --host 0.0.0.0 --port 8766  # 手机打开链接审批
+python3 prototype/acc.py approval ask --id AP-6      # 默认：生成会话授权请求，用户文字回复批准/拒绝
+python3 prototype/acc.py approval reply --id AP-6 --reply "批准" --fingerprint <fp>
+python3 prototype/acc.py approval link --id AP-1 --base-url http://<电脑LAN-IP>:8766  # 备选：手机链接
+python3 prototype/acc.py bridge serve --host 0.0.0.0 --port 8766
 ```
+
+## 会话审批（默认授权流程，2026-12-21）
+
+目标：用户不需要点链接或打开网页。Agent 全程在会话里向用户发出授权请求，用户下一条消息直接回复「批准」或「拒绝」，由 Agent 调用 ACC 记账。
+
+```bash
+acc approval ask --id AP-6                         # 输出【ACC 授权请求】，由 Agent 发到聊天里
+acc approval reply --id AP-6 --reply "批准" --fingerprint <fp>   # 用户明确回复后记录
+```
+
+- `approval ask` 展示审批号、动作、作用域、参数、风险、指纹、有效期；不签发链接。
+- `approval reply` 只接受明确的肯定/否定词（`批准/同意/通过/approve/yes`、`拒绝/不同意/驳回/reject/no`，忽略句末标点）；含糊回复直接报错，审批保持 pending。
+- 记录时固定写 `decided_by=user`、事件 `via=chat`，并把用户回复原文截断写入 `decision_note`；一次性批准被本地执行器消费后即失效。
+- 安全边界：会话审批是 **Agent 中介** 的模式，ACC 无法密码学证明聊天里的“批准”确实来自用户；它依赖 Agent  忠实引用用户最新、明确的回复，禁止代替用户编造或推断授权。需要更强身份保证时再用备选移动审批链接。
 
 ## v0.5 新增：PC 本地桌面执行器（攻克“宿主设备授权”）
 
-目标：豆包移动端请求桌面操控时会出现「前往电脑版操作 / 手机上不支持当前操作」的宿主权限弹窗，ACC 不去模拟或绕过它；改为在 PC 上提供 ACC 自己的受控执行器：**PC 一次授权，之后每个动作手机逐次审批**。
+目标：豆包移动端请求桌面操控时会出现「前往电脑版操作 / 手机上不支持当前操作」的宿主权限弹窗，ACC 不去模拟或绕过它；改为在 PC 上提供 ACC 自己的受控执行器：**PC 一次授权，之后每个动作默认由 Agent 在会话里向用户逐次请求文字批准（备选手机链接审批）**。
 
 ### 新增命令
 
