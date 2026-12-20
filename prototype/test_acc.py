@@ -235,24 +235,53 @@ class TestResumeAndSnapshot(AccTestCase):
                      "--verify-cmd", "python3 -m json.tool draft.json",
                      "--do-not-redo", "不要重写已有 6 个工具", "--unknown", "未自检")
 
+        # 默认 lean：只给接手 Agent 必要信息，不带操作方命令/仓库外绝对路径
         out = self.run_acc("resume", "--work", "W-1")
         self.assertIn("接手入口", out)
         self.assertIn("abc1234", out)
         self.assertIn("补齐最后 2 个工具", out)
         self.assertIn("python3 -m json.tool draft.json", out)
         self.assertIn("仅登记", out)
+        self.assertIn("不要创建或更新任务清单", out)
+        self.assertIn("不要查找或调用交接命令行工具", out)
+        self.assertIn("draft.json", out)
+        self.assertNotIn(str(HERE), out)
+        self.assertNotIn("acc handoff", out)
+        self.assertNotIn("acc attempt", out)
+        self.assertNotIn("acc status", out)
+        self.assertNotIn("acc approval", out)
+        self.assertNotIn("acc resume", out)
+        self.assertNotIn("上一执行者自述", out)
+        self.assertIn("已省略 1 项", out)
         self.assertLess(len(out), 4000, "resume 输出应保持精简")
 
         data = json.loads(self.run_acc("resume", "--work", "W-1", "--format", "json"))
+        self.assertEqual(data["profile"], "lean")
         self.assertEqual(data["handoff"]["entry_commit"], "abc1234")
+        self.assertNotIn("self_reports", data["handoff"])
         kinds = {a["kind"] for a in data["artifacts"]}
-        self.assertIn("snapshot", kinds)
+        self.assertNotIn("snapshot", kinds)
+        self.assertEqual(data["artifacts_omitted"], 1)
+        lean_json = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn(str(HERE), lean_json)
+        self.assertNotIn("acc handoff", lean_json)
+
+        full_out = self.run_acc("resume", "--work", "W-1", "--profile", "full")
+        self.assertIn("acc handoff ack", full_out)
+        self.assertIn("上一执行者自述", full_out)
+        full_data = json.loads(self.run_acc("resume", "--work", "W-1", "--format", "json", "--profile", "full"))
+        self.assertEqual(full_data["profile"], "full")
+        self.assertIn("snapshot", {a["kind"] for a in full_data["artifacts"]})
 
         project = Path(self.tmp.name) / "project"
         self.run_acc("resume", "--work", "W-1", "--write", str(project))
         target = project / ".acc" / "resume.md"
         self.assertTrue(target.exists())
-        self.assertIn("接手入口", target.read_text(encoding="utf-8"))
+        written = target.read_text(encoding="utf-8")
+        self.assertIn("接手入口", written)
+        self.assertIn("不要创建或更新任务清单", written)
+        self.assertNotIn("acc handoff", written)
+        self.assertNotIn(str(HERE), written)
 
     def test_intent_idempotency_and_unknown(self):
         self.seed_agents()

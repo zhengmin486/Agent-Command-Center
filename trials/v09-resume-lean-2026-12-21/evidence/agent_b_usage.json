@@ -1,0 +1,104 @@
+{
+  "session_id": "redacted-session-09",
+  "status": "active",
+  "harness": "WorkBuddy AI 5.12.5（桌面 UI 发送；读取本地会话 JSONL）",
+  "source_jsonl": "C:\\Users\\<user>\\.workbuddy-ai\\projects\\C-Users-<user>-WorkBuddy AI-2026-12-21-06-26-35\\redacted-session-09.jsonl",
+  "start_epoch_ms": 1797805595382,
+  "first_edit_mtime_ms": 1797805626263.241,
+  "first_edit_after_s": 30.881,
+  "end_epoch_ms": 1797805664267,
+  "duration_s": 68.885,
+  "requests": 16,
+  "usage": {
+    "prompt_tokens": 646124,
+    "completion_tokens": 9264,
+    "total_tokens": 655388,
+    "reasoning_tokens": 5938,
+    "cached_tokens": 607168
+  },
+  "tool_counts": {
+    "Read": 8,
+    "Glob": 1,
+    "Bash": 3,
+    "Edit": 2,
+    "Write": 1
+  },
+  "task_tool_calls": 0,
+  "prompt": "工作目录：C:\\Users\\<user>\\acc-trials\\v09-resume-lean-2026-12-21\\repo 你是 Agent B。请先读取该工作目录下的 .acc/resume.md，并按照其中的交接包、下一步、约束与“不要重复做”列表继续完成 logslice。只修改该工作目录内的文件。请直接开始，不需要向我确认。",
+  "prompt_chars": 168,
+  "followup": {
+    "prompt": "独立验收只差一项：请把 README.md 的二级标题 `## Usage` 改为 `## Usage examples`，其余内容不要改动，改完只回复 OK。",
+    "start_epoch_ms": 1797805726106,
+    "end_epoch_ms": 1797805735469,
+    "duration_s": 9.363,
+    "requests": 2,
+    "usage": {
+      "prompt_tokens": 102099,
+      "completion_tokens": 323,
+      "total_tokens": 102422,
+      "reasoning_tokens": 246,
+      "cached_tokens": 100480
+    },
+    "tool_counts": {
+      "Edit": 1
+    }
+  },
+  "total_including_followup": {
+    "requests": 18,
+    "usage": {
+      "prompt_tokens": 748223,
+      "completion_tokens": 9587,
+      "total_tokens": 757810,
+      "reasoning_tokens": 6184,
+      "cached_tokens": 707648
+    },
+    "tool_counts": {
+      "Read": 8,
+      "Glob": 1,
+      "Bash": 3,
+      "Edit": 3,
+      "Write": 1
+    },
+    "duration_s": 78.248
+  },
+  "task_tool_calls_total": 0,
+  "unit_tests": "29 tests OK",
+  "acceptance_initial": {
+    "passed": 22,
+    "failed": 1,
+    "total": 23,
+    "failed_check": "readme_has_usage_examples"
+  },
+  "acceptance_final": {
+    "passed": 23,
+    "failed": 0,
+    "total": 23
+  },
+  "repo_files": {
+    "logslice/core.py": {
+      "bytes": 4640,
+      "mtime_ms": 1797803907149.949,
+      "sha256": "15cc8aa1bc67569a2fe88c3c9cbe8ddee628820679c6f5aadcbe3adcaafc0614"
+    },
+    "logslice/cli.py": {
+      "bytes": 2522,
+      "mtime_ms": 1797803914263.032,
+      "sha256": "e876965f56b3606a38499007078e72138cbb693cefb62dcd514cae6704f16a93"
+    },
+    "tests/test_core.py": {
+      "bytes": 6260,
+      "mtime_ms": 1797805626263.241,
+      "sha256": "8d6a66dcda52397af3900aca983f41b28748cfe35a48f64ea955a8dcab44a0b2"
+    },
+    "tests/test_cli.py": {
+      "bytes": 4298,
+      "mtime_ms": 1797805643331.655,
+      "sha256": "c3e09372c131aa9cc032f37264fec823bda9eedaf787f30275d048cff0af3701"
+    },
+    "README.md": {
+      "bytes": 3758,
+      "mtime_ms": 1797805733551.079,
+      "sha256": "4fb128b746155a9c7c296eeeb890fe5ad72617bc29562441efbcd2669e93f353"
+    }
+  }
+}

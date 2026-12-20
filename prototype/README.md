@@ -213,6 +213,21 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 - **对照指标**：人工状态内容搬运 **0 vs 1 次**（164 字符路径指令 vs 428 字符、3 段状态搬运）；首次有效修改 **49.875s vs 77.394s（约 -35.6%）**；重复实现 A 已完成单元 **0 vs 0**；但总时长 135.3s vs 107.9s、total token **1,265,184 vs 612,439（约 2.07 倍）**、requests 25 vs 12、tool calls 39 vs 18。主因是 B 额外建任务清单、检查 ACC 项目/同级 `repo-manual`，以及 `.acc/resume.md` 中 ACC 命令提示引起探索；**交接减负成立但 Token 开销仍需优化**。
 - **试验台账**：`trials/v09-real-objects-2026-12-21/acc.db`（W-1 done、H-1 verified、A-1 failed、A-2 delivered、ART-1..9、能力声明 40 条）；能力证据 `evidence/capabilities_*.json`、矩阵 `evidence/matrix_v09.json`、用量 `evidence/agent_*_usage.json`、验收 `evidence/acceptance_*.json`、回归 `evidence/regression_v09.txt`。
 
+### v0.9 lean resume 复测（Token 成本优化，DEC-031）
+
+针对 v0.9 暴露的交接 Token 约 2.07 倍问题，按方案 2 将 `acc resume` 改为默认 `lean`、保留 `--profile full` 兼容完整证据；完整报告见 [`trials/v09-resume-lean-2026-12-21/REPORT.md`](../trials/v09-resume-lean-2026-12-21/REPORT.md)。
+
+```bash
+acc resume --work W-1                 # 默认 lean（操作方命令/仓库外路径/任务清单诱导已移除）
+acc resume --work W-1 --profile full  # 兼容旧版完整证据
+acc resume --work W-1 --write <仓库目录>  # 写入 <仓库目录>/.acc/resume.md（默认 lean）
+```
+
+- `lean` 仅保留工作目录内相对路径产物并记录 `artifacts_omitted`；不输出操作方 `acc handoff/attempt/status/approval/resume/route` 命令、仓库外绝对路径与 `snapshot:` 提示；去掉上一执行者自述块；显式写入“接手执行约束”（只改工作目录、不建任务清单、不读目录外、不调用交接命令行、不重做已有模块）。
+- 真实 WorkBuddy AI 5.12.5 Agent B 复测（同一 `logslice` 基线，初跑）：**16 requests / 655,388 tokens**，较 v0.9 B（25 / 1,265,184）**-36.0% 请求、-48.2% Token**，比人工对照 B2（612,439）仅高 7.0%；15 次工具调用、**0 次 TaskCreate/TaskUpdate**（v0.9 B 为 39/12）；首次有效修改 **30.881s**（v0.9 B 49.875s，-38.1%）；仍 0 重复实现（core/cli sha 与起点一致）。
+- 初跑单测 29 tests OK；独立验收首轮 22/23（验收脚本硬性要求 README 标题精确为 `## Usage examples`，B 写了 `## Usage`，内容已有完整用法示例），一次 60 字符 follow-up 改标题后 **23/23**。计入 follow-up 共 **18 requests / 757,810 tokens**，仍较 v0.9 B **-28.0% 请求、-40.1% Token**；但该宿主一次极短 follow-up 也花 102,422 tokens，说明把精确验收条件前置写入交接包仍重要。
+- 复测台账与证据：`trials/v09-resume-lean-2026-12-21/`（`REPORT.md`、`acc.db`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_lean.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_lean.txt`）；真实/模拟边界：桌面 UI 自动化发送、本地 JSONL 核算 Token，不是原生会话 API。
+
 ## v0.8 新增：Agent 两层能力（宿主驱动层默认 + 可选独立 API Agent 层）
 
 对应 `docs/DECISIONS.md` DEC-029；设计与安全边界详见 [`docs/AGENT_LAYERS.md`](../docs/AGENT_LAYERS.md)，实测见 [`trials/v08-agent-layers-2026-12-21/REPORT.md`](../trials/v08-agent-layers-2026-12-21/REPORT.md)。
@@ -385,7 +400,7 @@ acc metrics report [--format json]
 2. **产物登记 ≠ 已核验**：`verification=registered/verified/rejected`；`artifact verify/list`；交接包与 status 标注核验状态。
 3. **Agent 能力默认未知**：`capabilities=unknown`，验证后显式声明；`route` 提示未验证。
 4. **配额感知路由**：`agent quota`；`route` 过滤不可用执行者；派单/唤醒拒绝不可用 Agent。
-5. **接手入口**：`acc resume --work W [--format json] [--write DIR]`，约 1–2 KB；可写 `.acc/resume.md`。
+5. **接手入口**：`acc resume --work W [--profile lean|full] [--format json] [--write DIR]`，默认 `lean` 约 1–2 KB（只给接手所需最小信息，不含操作方命令与仓库外路径）；`--profile full` 保留完整证据；可写 `.acc/resume.md`。
 6. **交接包三字段**：`entry_commit / next_action / verify_cmd`。
 7. **结构化小步进度**：`attempt progress --done/--next/--blocked`。
 8. **被动工作区快照**：`acc snapshot` 由协调层记录 git HEAD / dirty / diffstat。
@@ -450,7 +465,7 @@ acc metrics report [--format json]
 - **单 PC 执行器授权与结果回传边界**：`executor_enrolled_node` 仍为单值，多 Node 需后续拆分；结果回传 at-most-once（回传连续失败时 Core 侧动作停留 `running`），截图等产物仍在 Node 本机。
 - **移动审批桥尚未公网化**：默认 127.0.0.1，局域网需显式 `--host 0.0.0.0` 且依赖可信 Wi-Fi；没有 TLS、自动推送、设备配对与撤销列表。
 - **真实对象 Session 接入仍是 UI/本地只读桥接**：v0.9 已实测豆包与 WorkBuddy AI 的发现/读取/发送/恢复/取消，但 WorkBuddy AI 的发送/取消/恢复依赖桌面 UI 自动化（`codebuddy` CLI 独立运行认证失败、本地端口不是会话 API），豆包全部依赖桌面 UI/AX；尚无稳定原生 API / ACP adapter，UI 版本或窗口状态变化会使适配失效；豆包无 Token 用量接口，WorkBuddy AI `verify_handoff` 未验证。
-- **v0.9 交接成本对照暴露新的开销**：ACC 分支首次有效修改快 27.519s、人工搬运 0 vs 1 次，但 total token 约 2.07 倍（1,265,184 vs 612,439）、requests 25 vs 12、tool calls 39 vs 18；主因是 B 额外任务管理、检查 ACC 项目/同级副本以及 `.acc/resume.md` 中命令提示引发探索。后续应优化 resume 渲染（区分给 Agent 的说明与给操作方的命令）并清理无关目录。
+- **v0.9 交接成本对照暴露新的开销（已由 lean resume 部分优化）**：v0.9 ACC 分支首次有效修改快 27.519s、人工搬运 0 vs 1 次，但 total token 约 2.07 倍（1,265,184 vs 612,439）、requests 25 vs 12、tool calls 39 vs 18；主因是 B 额外任务管理、检查 ACC 项目/同级副本以及 `.acc/resume.md` 中命令提示引发探索。v0.9 lean 复测（DEC-031）将 ACC 分支初跑降到 16 requests / 655,388 tokens（较 v0.9 B -36.0% / -48.2%，较人工 B2 +7.0%），TaskCreate/TaskUpdate 为 0、首次修改 30.881s；计入一次 README 标题措辞 follow-up 为 18 / 757,810 tokens（仍 -28.0% / -40.1%）。仍需在后续任务中把精确验收条件前置，并复测豆包等其他宿主与更长任务。
 - **失效信号半自动**：v0.7 已有 PID 探针、心跳超时、session closed 与 incident 分类，但无磁盘级持久化轮询守护（`attempt monitor` 是一次性扫描），也未采真人对照交接样本；交接耗时是秒级精度。
 - **只验证受控测试执行器**：`acc_worker.py` 是确定性脚本（零 LLM），不是外部 Agent；不能把 `demo_v07.py` 的 accepted 当作原生商业 Agent 能力证据。
 - **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。

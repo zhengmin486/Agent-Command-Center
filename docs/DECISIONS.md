@@ -252,6 +252,17 @@
 - 验证：`prototype/test_acc.py` 全量 33 tests OK / 1 skip（123.5s，skip 为需 openssl 的 v0.6 用例）；独立验收脚本 `trials/v09-real-objects-2026-12-21/acceptance_check.py` 对两分支均 23/23、exit 0；WorkBuddy AI/豆包能力证据 JSON 与 `matrix_v09.json` 已归档。
 - 边界：UI 自动化依赖桌面窗口可见和 AX/布局稳定，不等于稳定原生 API；豆包 UI/AX 不暴露 Token 用量；豆包未做真实 handoff 接续，`verify_handoff` 未由 WorkBuddy AI 自身声明；试验留下的应用会话（豆包 `ACC接口验证001`、WorkBuddy 验证会话及 A/B/B2 会话）与 `repo-manual` 副本未删除，需用户决定保留/清理；ACC `continuity report` 的 `manual_interventions_after_failure=0` 只按已记录的非审批 user 事件统计，不代表操作过程没有人工步骤（启动 B、发送指令等在本试验中由操作代理执行并记录为操作方动作）。
 
+### DEC-031：v0.9 lean resume 默认入口与 Token 成本复测（方案 2）
+- 状态：Accepted（2026-12-21）
+- 背景：DEC-030 真实交接对照暴露 ACC 分支 total token 1,265,184 vs 人工 B2 612,439（约 2.07 倍），requests 25 vs 12，B 多出的 13 轮请求中有 12 次 TaskCreate/TaskUpdate，其余主要被 `.acc/resume.md` 中的操作方 `acc ...` 命令与仓库外绝对路径诱导去探索 ACC 项目和同级副本。用户确认采用方案 2：默认 `lean`，保留 `full` 兼容。
+- 决定：
+  1. `acc resume` 默认 `profile=lean`；`--profile full` 保留旧版完整字段/全部产物/自述块，`lean` 返回结构里带 `profile` 与 `artifacts_omitted`。
+  2. `lean` 只保留仓库内相对路径 locator（拒绝 `/`、`~`、`:`、`..` 等仓库外/绝对路径），删除 `handoff.self_reports`，不输出操作方 `acc handoff/attempt/status/approval/resume/route` 命令、仓库外绝对路径与 `snapshot:` 提示；接手提示只保留目录内开工步骤。
+  3. `render_resume_md` 增加 `_render_resume_md_lean()`：显式写入接手执行约束（只修改工作目录内文件、不创建/更新任务清单、不读工作目录外、不查找/调用交接命令行工具、不重做已有模块、只运行验收命令），保留任务与当前状态、目录内产物、不要重复做/约束/已做决策/未知/建议下一步、开工与完成。
+  4. 回归测试覆盖默认 `lean` 与 `full` 兼容；`--write` 同样使用所选 profile。
+- 验证：`prototype/test_acc.py` 全量通过（见 `trials/v09-resume-lean-2026-12-21/evidence/regression_v09_lean.txt`，33 tests OK / 1 skip，skip 为需 openssl 的 v0.6 用例）。真实 WorkBuddy AI 5.12.5 Agent B 在同一 `logslice` 基线上复测：初跑 **16 requests / 655,388 tokens**（较 v0.9 B **-36.0% / -48.2%**；较人工 B2 **+7.0%**），工具 15 次且 **0 次 TaskCreate/TaskUpdate**，首次有效修改 **30.881s**（v0.9 B 49.875s，-38.1%），0 重复实现（core/cli sha 与起点一致）；初跑单测 29 tests OK，独立验收首轮 22/23（验收脚本精确要求 README 标题 `## Usage examples`，B 写 `## Usage`），一次 60 字符 follow-up 改标题后 **23/23**；计入 follow-up 共 **18 requests / 757,810 tokens**（较 v0.9 B **-28.0% / -40.1%**，follow-up 本身 +2 req / +102,422 tokens）。证据：`trials/v09-resume-lean-2026-12-21/REPORT.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_lean.json`。
+- 边界：单次真实样本；聚焦 WorkBuddy AI，豆包等其他宿主与更长任务未复测；B 单测 29 个少于 v0.9 B 35 个/人工 30 个但独立验收 23/23；验收脚本与交接文本的精确措辞未对齐导致一次 follow-up（后续应把机器可判定的精确验收条件前置写入工作项/交接包，或让验收脚本按语义接受合理标题）；操作仍经桌面 UI 自动化发送，不是原生会话 API。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

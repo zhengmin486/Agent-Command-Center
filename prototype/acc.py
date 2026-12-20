@@ -2950,7 +2950,35 @@ def _latest_progress(conn, attempt_id=None):
     return json.loads(e["payload"]) if e else {}
 
 
-def build_resume(conn, w) -> dict:
+def _is_repo_relative_locator(locator: str) -> bool:
+    """lean resume 只展示仓库内相对路径，避免把试验证据目录/绝对路径带给接手 Agent。"""
+    s = (locator or "").strip().replace("\\", "/")
+    if not s or s.startswith("/") or s.startswith("~") or ":" in s:
+        return False
+    return ".." not in [p for p in s.split("/") if p]
+
+
+def _lean_pending(w, latest, h, pending_approvals_total: int) -> str:
+    """lean resume 不携带操作方命令，只告诉接手 Agent 当前该做什么/不该做什么。"""
+    if w["status"] == "in_review":
+        pending = "等待验收人完成验收；接手者不要自行验收或修改状态。"
+    elif w["status"] == "done":
+        pending = "已完成，无需接手。"
+    elif latest and latest["status"] == "failed":
+        if h and h["status"] in ("draft", "delivered", "acknowledged"):
+            pending = "交接包已就绪；直接从“下一步动作 / 建议下一步”开始，完成后汇报改动与测试结果。交接状态由操作方登记。"
+        else:
+            pending = "尚无可用交接包：需操作方先生成交接包后再接手。"
+    elif latest and latest["status"] == "running":
+        pending = "之前尝试仍标记为运行中：先由操作方确认失效并处理，接手者暂不要覆盖其改动。"
+    else:
+        pending = "尚未开始或已退回：需操作方登记会话与尝试后再接手。"
+    if pending_approvals_total:
+        pending = f"待审批 {pending_approvals_total} 项由用户/验收人处理，接手者不要代为决定。" + pending
+    return pending
+
+
+def build_resume(conn, w, profile: str = "lean") -> dict:
     """接手方的精简入口：一次查询拿到定位所需的最小充分信息（目标受控，约 1–2 KB）。"""
     expire_approvals(conn)
     latest = _latest_attempt(conn, w["id"])
@@ -2988,7 +3016,15 @@ def build_resume(conn, w) -> dict:
     if pending_approvals_total:
         pending = (f"待审批 {pending_approvals_total} 项：先 acc approval decide --id <AP-id> --decision approve|reject --by user；"
                    + pending)
-    return {
+    artifact_rows = [{
+        "id": a["id"], "kind": a["kind"], "locator": a["locator"], "description": _short(a["description"], 120),
+        "verification": a["verification"] or "registered", "verified_by": a["verified_by"],
+        "attempt": a["attempt_id"],
+    } for a in arts[:8]]
+    if profile == "lean":
+        artifact_rows = [a for a in artifact_rows if _is_repo_relative_locator(a["locator"])]
+    d = {
+        "profile": profile,
         "work": {"id": w["id"], "title": w["title"], "status": w["status"], "goal": w["goal"],
                  "acceptance": w["acceptance"], "reviewer": w["reviewer"]},
         "latest_attempt": None if latest is None else {
@@ -3007,11 +3043,7 @@ def build_resume(conn, w) -> dict:
             "unknowns": [_short(x, 160) for x in hp.get("unknowns", [])[:4]],
             "self_reports": [_short(x, 140) for x in hp.get("self_reports", [])[-3:]],
         },
-        "artifacts": [{
-            "id": a["id"], "kind": a["kind"], "locator": a["locator"], "description": _short(a["description"], 120),
-            "verification": a["verification"] or "registered", "verified_by": a["verified_by"],
-            "attempt": a["attempt_id"],
-        } for a in arts[:8]],
+        "artifacts": artifact_rows,
         "pending_approvals": [{
             "id": ap["id"], "agent": ap["agent_id"], "action": _short(ap["action"], 120),
             "scope": _short(ap["scope"], 120), "risk": ap["risk"],
@@ -3021,9 +3053,81 @@ def build_resume(conn, w) -> dict:
         "artifacts_total": len(arts),
         "pending": pending,
     }
+    if profile == "lean":
+        d["artifacts_omitted"] = len(arts) - len(artifact_rows)
+        d["pending"] = _lean_pending(w, latest, h, pending_approvals_total)
+        if d["handoff"]:
+            d["handoff"].pop("self_reports", None)
+    return d
 
 
-def render_resume_md(d: dict) -> str:
+def _render_resume_md_lean(d: dict) -> str:
+    """默认接手入口：只给接手 Agent 必要信息，不含操作方命令、重复自述与仓库外绝对路径。"""
+    w = d["work"]
+    la = d["latest_attempt"]
+    h = d["handoff"]
+    lines = [
+        f"# 接手入口 · {w['id']} {w['title']}",
+        "",
+        "## 接手执行约束",
+        "- 直接修改工作目录内文件；不要创建或更新任务清单（TaskCreate / TaskUpdate）。",
+        "- 不要读取、搜索或修改工作目录外的文件；不要查找或调用交接命令行工具；交接状态登记由操作方处理。",
+        "- 不要重做“不要重复做”中的事项，不重写已完成模块；只运行给定验收命令。",
+        "",
+        "## 任务与当前状态",
+        f"- 状态：{w['status']}；验收人：{w['reviewer'] or '（未指定）'}",
+        f"- 目标：{_short(w['goal'], 180) or '（未填写）'}",
+        f"- 验收标准：{_short(w['acceptance'], 180) or '（未填写）'}",
+    ]
+    if la:
+        lines.append(f"- 最近 Attempt：{la['id']}（{la['agent']} / {la['status']} / fence={la['fence']}）")
+        pr = la.get("progress") or {}
+        if pr:
+            bits = [f"{k}={v}" for k, v in pr.items()]
+            lines.append("- 最近自述进度（未核实）：" + "；".join(bits))
+    if h:
+        lines.append(f"- 交接包：{h['id']}（{h['status']}），目标 {h['to_agent']} / {h['to_attempt'] or '待接手'}")
+        lines.append(f"- 代码基线：{h['entry_commit'] or '（未指定）'}")
+        lines.append(f"- 下一步动作：{h['next_action'] or '（未指定）'}")
+        lines.append(f"- 验收命令：{h['verify_cmd'] or '（未指定）'}")
+    else:
+        lines.append("- 交接包：（无）")
+    if d.get("pending_approvals"):
+        lines += ["", "## 待审批（接手者不要代为决定）"]
+        for ap in d["pending_approvals"]:
+            lines.append(f"- {ap['id']} [{ap['risk']}] {ap['agent']}：{ap['action']}（由用户/验收人处理）")
+        if d.get("pending_approvals_total", 0) > len(d["pending_approvals"]):
+            lines.append(f"- 共 {d['pending_approvals_total']} 项待审批，均由用户/验收人处理。")
+    lines += ["", "## 工作目录内产物"]
+    if d["artifacts"]:
+        for a in d["artifacts"]:
+            by = f"·{a['verified_by']}" if a.get("verified_by") else ""
+            label = {"verified": f"已核验{by}", "rejected": "核验未通过", "registered": "仅登记"}.get(a["verification"], "仅登记")
+            lines.append(f"- [{label}] `{a['locator']}` — {a['description'] or '（无说明）'}（来源 {a['attempt'] or '被动快照'}）")
+    else:
+        lines.append("- （无仓库内相对路径产物；请直接查看工作目录现有文件与 git diff）")
+    if d.get("artifacts_omitted"):
+        lines.append(f"- 已省略 {d['artifacts_omitted']} 项仓库外/绝对路径或未展示产物。")
+    if h:
+        if h.get("do_not_redo"):
+            lines += ["", "## 不要重复做"] + [f"- {x}" for x in h["do_not_redo"]]
+        if h.get("constraints"):
+            lines += ["", "## 约束"] + [f"- {x}" for x in h["constraints"]]
+        if h.get("decisions"):
+            lines += ["", "## 已做决策"] + [f"- {x}" for x in h["decisions"]]
+        if h.get("unknowns"):
+            lines += ["", "## 未知 / 待核实"] + [f"- {x}" for x in h["unknowns"]]
+        if h.get("next_steps"):
+            lines += ["", "## 建议下一步"] + [f"{i}. {x}" for i, x in enumerate(h["next_steps"], 1)]
+    lines += ["", "## 开工与完成", f"- {d['pending']}",
+              "- 完成后直接汇报改动与测试结果，不要自行验收或修改工作状态。"]
+    return "\n".join(lines)
+
+
+def render_resume_md(d: dict, profile: str = None) -> str:
+    profile = profile or d.get("profile", "full")
+    if profile == "lean":
+        return _render_resume_md_lean(d)
     w = d["work"]
     la = d["latest_attempt"]
     h = d["handoff"]
@@ -3086,9 +3190,10 @@ def render_resume_md(d: dict) -> str:
 def cmd_resume(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
-    d = build_resume(conn, w)
+    profile = getattr(args, "profile", "lean")
+    d = build_resume(conn, w, profile=profile)
     conn.commit()
-    text = json.dumps(d, ensure_ascii=False, indent=2) if args.format == "json" else render_resume_md(d)
+    text = json.dumps(d, ensure_ascii=False, indent=2) if args.format == "json" else render_resume_md(d, profile)
     if args.write:
         out = Path(args.write).expanduser().resolve() / ".acc" / "resume.md"
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -3697,8 +3802,10 @@ def build_parser() -> argparse.ArgumentParser:
     x = sub.add_parser("inbox", help="查看某 Agent 待处理的交接包"); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_inbox)
 
-    x = sub.add_parser("resume", help="接手方精简入口（默认 md；--write DIR 写入 DIR/.acc/resume.md）")
+    x = sub.add_parser("resume", help="接手方精简入口（默认 lean；--profile full 保留完整证据；--write DIR 写入 DIR/.acc/resume.md）")
     x.add_argument("--work", required=True); x.add_argument("--format", default="md", choices=["md", "json"])
+    x.add_argument("--profile", default="lean", choices=["lean", "full"],
+                   help="lean=只给接手 Agent 的最小信息（无操作命令/仓库外绝对路径，默认）；full=兼容旧版完整证据")
     x.add_argument("--write", default=None, help="项目目录；写入 <dir>/.acc/resume.md")
     x.set_defaults(func=cmd_resume)
 

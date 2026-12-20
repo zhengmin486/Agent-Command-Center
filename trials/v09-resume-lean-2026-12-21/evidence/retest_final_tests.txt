@@ -1,0 +1,34 @@
+test_blank_lines_still_count_towards_line_numbers (test_cli.CliErrorTests.test_blank_lines_still_count_towards_line_numbers) ... ok
+test_invalid_input_exits_2_with_line_number_and_empty_stdout (test_cli.CliErrorTests.test_invalid_input_exits_2_with_line_number_and_empty_stdout) ... ok
+test_invalid_since_argument_exits_2 (test_cli.CliErrorTests.test_invalid_since_argument_exits_2) ... ok
+test_unknown_level_argument_exits_2 (test_cli.CliErrorTests.test_unknown_level_argument_exits_2) ... ok
+test_blank_lines_are_ignored (test_cli.CliFilterTests.test_blank_lines_are_ignored) ... ok
+test_level_and_contains_filters_emit_canonical_lines (test_cli.CliFilterTests.test_level_and_contains_filters_emit_canonical_lines) ... ok
+test_no_matches_leaves_stdout_empty (test_cli.CliFilterTests.test_no_matches_leaves_stdout_empty) ... ok
+test_time_bounds_are_inclusive_and_utc_normalized (test_cli.CliFilterTests.test_time_bounds_are_inclusive_and_utc_normalized) ... ok
+test_summary_counts_all_levels_after_filtering (test_cli.CliSummaryTests.test_summary_counts_all_levels_after_filtering) ... ok
+test_summary_of_no_matches_still_has_all_levels (test_cli.CliSummaryTests.test_summary_of_no_matches_still_has_all_levels) ... ok
+test_summary_respects_filters (test_cli.CliSummaryTests.test_summary_respects_filters) ... ok
+test_compact_separators_and_unicode (test_core.CanonicalJsonTests.test_compact_separators_and_unicode) ... ok
+test_all_filters_are_applied_together (test_core.FilterTests.test_all_filters_are_applied_together) ... ok
+test_contains_is_case_sensitive (test_core.FilterTests.test_contains_is_case_sensitive) ... ok
+test_filter_by_level_is_case_insensitive (test_core.FilterTests.test_filter_by_level_is_case_insensitive) ... ok
+test_naive_bounds_are_treated_as_utc (test_core.FilterTests.test_naive_bounds_are_treated_as_utc) ... ok
+test_no_filters_returns_every_record (test_core.FilterTests.test_no_filters_returns_every_record) ... ok
+test_time_bounds_are_inclusive_and_normalized_to_utc (test_core.FilterTests.test_time_bounds_are_inclusive_and_normalized_to_utc) ... ok
+test_unknown_filter_level_raises (test_core.FilterTests.test_unknown_filter_level_raises) ... ok
+test_case_insensitive_normalization (test_core.LevelTests.test_case_insensitive_normalization) ... ok
+test_unknown_levels_raise_value_error (test_core.LevelTests.test_unknown_levels_raise_value_error) ... ok
+test_invalid_lines_report_the_input_line_number (test_core.ParseLineTests.test_invalid_lines_report_the_input_line_number) ... ok
+test_valid_line_keeps_key_order_and_extra_fields (test_core.ParseLineTests.test_valid_line_keeps_key_order_and_extra_fields) ... ok
+test_all_levels_present_and_total_counts_matches (test_core.SummaryTests.test_all_levels_present_and_total_counts_matches) ... ok
+test_empty_summary_still_has_all_levels (test_core.SummaryTests.test_empty_summary_still_has_all_levels) ... ok
+test_fractional_seconds_and_lowercase_z (test_core.TimestampTests.test_fractional_seconds_and_lowercase_z) ... ok
+test_invalid_values_raise_value_error (test_core.TimestampTests.test_invalid_values_raise_value_error) ... ok
+test_z_offset_and_naive_denote_the_same_instant (test_core.TimestampTests.test_z_offset_and_naive_denote_the_same_instant) ... ok
+test_package_imports (test_smoke.SmokeTests.test_package_imports) ... ok
+
+----------------------------------------------------------------------
+Ran 29 tests in 0.004s
+
+OK

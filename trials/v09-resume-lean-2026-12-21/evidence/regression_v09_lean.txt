@@ -1,0 +1,38 @@
+test_normal_accept_and_reject_flow (test_acc.TestAcceptance.test_normal_accept_and_reject_flow) ... ok
+test_reviewer_mismatch_rejected (test_acc.TestAcceptance.test_reviewer_mismatch_rejected) ... ok
+test_layers_default_and_configured_never_print_key (test_acc.TestAgentLayers.test_layers_default_and_configured_never_print_key) ... ok
+test_standalone_agent_can_only_request_pending_approval_and_report_progress (test_acc.TestAgentLayers.test_standalone_agent_can_only_request_pending_approval_and_report_progress) ... ok
+test_standalone_agent_cannot_touch_other_agents_attempt (test_acc.TestAgentLayers.test_standalone_agent_cannot_touch_other_agents_attempt) ... ok
+test_standalone_agent_forbidden_tool_denied_even_if_model_asks (test_acc.TestAgentLayers.test_standalone_agent_forbidden_tool_denied_even_if_model_asks) ... ok
+test_standalone_agent_http_401_fails_and_redacts_key (test_acc.TestAgentLayers.test_standalone_agent_http_401_fails_and_redacts_key) ... ok
+test_standalone_agent_max_steps_is_enforced (test_acc.TestAgentLayers.test_standalone_agent_max_steps_is_enforced) ... ok
+test_standalone_agent_missing_config_makes_zero_model_calls (test_acc.TestAgentLayers.test_standalone_agent_missing_config_makes_zero_model_calls) ... ok
+test_standalone_agent_tool_loop_audit_tokens_and_redaction (test_acc.TestAgentLayers.test_standalone_agent_tool_loop_audit_tokens_and_redaction) ... ok
+test_core_node_mtls_pair_dispatch_and_revoke (test_acc.TestAlwaysOnDeployment.test_core_node_mtls_pair_dispatch_and_revoke) ... skipped 'v0.6 测试需要系统 openssl'
+test_chat_ask_and_reply_flow (test_acc.TestChatApproval.test_chat_ask_and_reply_flow) ... ok
+test_adapter_capability_matrix_defaults_and_required_evidence (test_acc.TestContinuity.test_adapter_capability_matrix_defaults_and_required_evidence) ... ok
+test_adapter_probe_declares_only_on_real_success_and_keeps_unknown_on_credential_error (test_acc.TestContinuity.test_adapter_probe_declares_only_on_real_success_and_keeps_unknown_on_credential_error) ... ok
+test_agent_watchdog_process_exit_heartbeat_timeout_session_closed_and_incident (test_acc.TestContinuity.test_agent_watchdog_process_exit_heartbeat_timeout_session_closed_and_incident) ... ok
+test_handoff_question_and_continuity_report_metrics (test_acc.TestContinuity.test_handoff_question_and_continuity_report_metrics) ... ok
+test_metrics_sample_and_report_zero_model_calls (test_acc.TestContinuity.test_metrics_sample_and_report_zero_model_calls) ... ok
+test_v07_demo_end_to_end_handoff_cycle (test_acc.TestContinuity.test_v07_demo_end_to_end_handoff_cycle) ... ok
+test_task_approval_covers_multiple_actions_and_auto_closes (test_acc.TestDesktopExecutor.test_task_approval_covers_multiple_actions_and_auto_closes) ... ok
+test_task_policy_fingerprint_enrollment_and_gates (test_acc.TestDesktopExecutor.test_task_policy_fingerprint_enrollment_and_gates) ... ok
+test_artifact_verify_and_handoff_verify_gates (test_acc.TestHandoff.test_artifact_verify_and_handoff_verify_gates) ... ok
+test_fence_and_old_writer_rejected (test_acc.TestHandoff.test_fence_and_old_writer_rejected) ... ok
+test_work_accept_auto_verifies_handoff (test_acc.TestHandoff.test_work_accept_auto_verifies_handoff) ... ok
+test_discover_snapshot_and_idempotent_register (test_acc.TestLocalAgentDiscovery.test_discover_snapshot_and_idempotent_register) ... ok
+test_old_v0_database_is_migrated (test_acc.TestMigration.test_old_v0_database_is_migrated) ... ok
+test_mobile_link_end_to_end_and_security (test_acc.TestMobileApprovalBridge.test_mobile_link_end_to_end_and_security) ... ok
+test_capabilities_default_unknown_and_quota_route (test_acc.TestQuotaAndCapabilities.test_capabilities_default_unknown_and_quota_route) ... ok
+test_quota_exhausted_blocks_new_attempt (test_acc.TestQuotaAndCapabilities.test_quota_exhausted_blocks_new_attempt) ... ok
+test_approval_fingerprint_reviewer_highrisk_and_expiry (test_acc.TestRemoteControl.test_approval_fingerprint_reviewer_highrisk_and_expiry) ... ok
+test_node_register_heartbeat_bind_and_plan (test_acc.TestRemoteControl.test_node_register_heartbeat_bind_and_plan) ... ok
+test_wake_execute_gates_and_one_time_approval (test_acc.TestRemoteControl.test_wake_execute_gates_and_one_time_approval) ... ok
+test_intent_idempotency_and_unknown (test_acc.TestResumeAndSnapshot.test_intent_idempotency_and_unknown) ... ok
+test_resume_compact_json_and_write (test_acc.TestResumeAndSnapshot.test_resume_compact_json_and_write) ... ok
+
+----------------------------------------------------------------------
+Ran 33 tests in 119.439s
+
+OK (skipped=1)

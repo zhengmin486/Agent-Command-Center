@@ -32,7 +32,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
    - `attempt progress` 是 Agent 自述（未核实）；
    - `attempt artifact` 只是“已登记”，不等于已核验；只有 `acc artifact verify` 之后才是“已核验”（且只代表该核验人当时的判断）；
    - 交接包里的“ACC 推断”只是推断，“未知”照实引用，不要补全。
-3. **接手先拿精简入口**：接手方第一步只运行 `acc resume --work <W>`（或读仓库里的 `.acc/resume.md`），不要先通读事件日志或整个仓库；需要细节再 `handoff show`。
+3. **接手先拿精简入口**：接手方第一步只运行 `acc resume --work <W>`（默认 `lean`；或读仓库里的 `.acc/resume.md`），严格按其中的接手约束只改工作目录内文件，不要先通读事件日志、整个仓库或工作目录外文件，不要创建任务清单；需要完整证据再 `acc handoff show --id <H>` 或 `acc resume --work <W> --profile full`。
 4. **不越级接管**：只有 `acc route` 给出路径、用户确认后，才 `handoff prepare → deliver`。不要自行假设某会话可以恢复。
 5. **验收有权限**：`work accept` / `work reject` / `handoff verify` 只能由工作项登记的 reviewer（或未指定 reviewer 时 role=reviewer/both 的 Agent）执行，且不能由交付该 Attempt 的执行者自验。
 6. **审批不越权（v0.2）**：
@@ -99,7 +99,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
 | 资源/成本度量（v0.7/v0.8） | `acc metrics sample --component core\|core-supervisor\|node\|node-supervisor --pid <PID> [--note "..."]`；`acc metrics report [--format json]`（宿主驱动层默认零模型调用；仅显式 `acc agent run` 的调用/token 记入 `model_calls`；CPU 为进程累计平均值；traffic 为 JSON payload 字节，不含 HTTP/TLS 头） |
 | 查看 Agent 两层状态（v0.8） | `acc agent layers [--format json] [--api-key-env ENV] [--model M] [--base-url URL]`（只显示 `api_key_present` 布尔值与脱敏地址，不显示 key 值；默认宿主驱动层 `available`，独立 API 层 `configured\|unconfigured`） |
 | 显式运行独立 API Agent（v0.8） | 先由用户在本机环境设置 `ACC_API_KEY` 与 `ACC_API_MODEL`（可选 `ACC_API_BASE_URL`）；`acc agent run --prompt "..." [--work W-1] [--agent acc-standalone] [--max-steps 6] [--timeout 60] [--format json]`（OpenAI 兼容 API；仅白名单 10 工具：只读查询、`acc_work_create`、`acc_approval_request` 仅 pending、归属自己的 `acc_attempt_progress/artifact`；禁止审批决定/验收/核验/桌面执行/唤醒/任意 shell） |
-| **接手方精简入口** | `acc resume --work W-1`（默认 md；`--format json`；`--write <项目目录>` 写入 `<目录>/.acc/resume.md`） |
+| **接手方精简入口** | `acc resume --work W-1`（默认 `lean`：只含目录内相对产物与接手约束，不含操作方命令/仓库外路径；`--profile full` 兼容完整证据；`--format json`；`--write <项目目录>` 写入 `<目录>/.acc/resume.md`） |
 | 接手者收件箱 | `acc inbox --agent workbuddy-2` |
 | 投递 / 确认 | `acc handoff deliver --id H-1 --to-attempt A-2` → `acc handoff ack --id H-1 --attempt A-2 --fence 2 --note "我理解：…"` |
 | 完成尝试（自述） | `acc attempt complete --attempt A-2 --fence 2 --summary "..."` |
