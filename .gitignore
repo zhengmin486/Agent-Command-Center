@@ -158,3 +158,5 @@ vite.config.ts.timestamp-*
 
 # ACC prototype demo database
 prototype/.demo/
+__pycache__/
+*.pyc

@@ -15,11 +15,16 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
+
+QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
+UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
+ARTIFACT_VERIFICATION = ("verified", "rejected")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents (
@@ -30,7 +35,9 @@ CREATE TABLE IF NOT EXISTS agents (
   managed_by TEXT DEFAULT 'host',        -- host=宿主 Agent 拉起的; user=用户自开的 External 会话
   formats TEXT DEFAULT 'skill',           -- skill / mcp / manual
   role TEXT DEFAULT 'executor',           -- executor / reviewer / both
-  capabilities TEXT DEFAULT 'observe,resume',
+  capabilities TEXT DEFAULT 'unknown',      -- 默认未知；经真实 Adapter 验证后再声明 observe/steer/resume/replace
+  quota_state TEXT DEFAULT 'unknown',       -- unknown / available / exhausted / wait_for_reset / disabled
+  quota_reset_at TEXT,
   note TEXT,
   created_at TEXT
 );
@@ -70,9 +77,13 @@ CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY,
   work_id TEXT,
   attempt_id TEXT,
-  kind TEXT,                              -- file / commit / patch / pr / report / link
+  kind TEXT,                              -- file / commit / patch / pr / report / link / snapshot
   locator TEXT,
   description TEXT,
+  verification TEXT DEFAULT 'registered', -- registered（仅登记） / verified（已核验） / rejected（核验未通过）
+  verified_by TEXT,
+  verified_at TEXT,
+  verification_note TEXT,
   created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS handoffs (
@@ -128,6 +139,27 @@ def db_path() -> str:
     return os.path.abspath(os.path.expanduser(p))
 
 
+def ensure_columns(conn: sqlite3.Connection):
+    """轻量迁移：对旧版 v0 数据库补齐新列，避免已有试用库报废。"""
+    wanted = {
+        "agents": [
+            ("quota_state", "TEXT DEFAULT 'unknown'"),
+            ("quota_reset_at", "TEXT"),
+        ],
+        "artifacts": [
+            ("verification", "TEXT DEFAULT 'registered'"),
+            ("verified_by", "TEXT"),
+            ("verified_at", "TEXT"),
+            ("verification_note", "TEXT"),
+        ],
+    }
+    for table, cols in wanted.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, decl in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
 def connect() -> sqlite3.Connection:
     p = db_path()
     Path(p).parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +167,7 @@ def connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    ensure_columns(conn)
     return conn
 
 
@@ -173,6 +206,16 @@ def check_fence(conn, attempt_id: str, fence: int, need_running: bool = True) ->
 # 输出格式
 # --------------------------------------------------------------------------- #
 
+def _artifact_status_label(x) -> str:
+    v = x.get("verification") or "registered"
+    if v == "verified":
+        by = x.get("verified_by")
+        return f"已核验{'·' + by if by else ''}"
+    if v == "rejected":
+        return "核验未通过"
+    return "仅登记"
+
+
 def render_handoff_md(h: sqlite3.Row) -> str:
     p = json.loads(h["payload"])
     w = p["work"]
@@ -185,12 +228,19 @@ def render_handoff_md(h: sqlite3.Row) -> str:
         f"- 工作项目标：{w['goal'] or '（未填写）'}",
         f"- 验收标准：{w['acceptance'] or '（未填写）'}",
         f"- 交接包状态：{h['status']}",
+        f"- 代码基线（entry_commit）：{p.get('entry_commit') or '（未指定）'}",
+        f"- 下一步动作（next_action）：{p.get('next_action') or '（见下方“建议下一步”）'}",
+        f"- 验收命令（verify_cmd）：{p.get('verify_cmd') or '（未指定）'}",
         "",
-        "## 已验证事实（ACC 登记）",
+        "## 已登记产物（登记 ≠ 已核验；已核验也仅代表该核验人当时的判断）",
     ]
     if p["facts"]:
         for f in p["facts"]:
-            lines.append(f"- [{f['kind']}] `{f['locator']}` — {f['description'] or '（无说明）'}")
+            src_att = f.get("attempt") or "被动快照"
+            lines.append(
+                f"- [{_artifact_status_label(f)}] [{f['kind']}] `{f['locator']}` — {f['description'] or '（无说明）'}"
+                f"（来源 {src_att}）"
+            )
     else:
         lines.append("- （无已登记产物）")
     lines += ["", "## 上一执行者自述（未经核实）"]
@@ -199,7 +249,7 @@ def render_handoff_md(h: sqlite3.Row) -> str:
     else:
         lines.append("- （无）")
     lines += ["", "## ACC 推断"]
-    lines += [f"- {s}" for s in p["inferences"]] or ["- （无）"]
+    lines += [f"- {s}" for s in p["inferences"]] if p["inferences"] else ["- （无）"]
     lines += ["", "## 未知 / 待核实"]
     lines += [f"- {s}" for s in p["unknowns"]] if p["unknowns"] else ["- （无）"]
     lines += ["", "## 建议下一步"]
@@ -209,7 +259,7 @@ def render_handoff_md(h: sqlite3.Row) -> str:
     lines += [
         "",
         "---",
-        "接手者：先用一句话复述“我理解要做什么”，再运行 `acc handoff ack`；完成后运行 `acc attempt complete`。",
+        "接手者：先运行 `acc resume --work <W>` 拿到精简入口，再 `acc handoff ack`；完成后 `acc attempt complete`，验收由 `acc work accept/reject` 完成。",
     ]
     return "\n".join(lines)
 
@@ -251,18 +301,47 @@ def cmd_agent_add(args):
          args.capabilities, args.note, now()),
     )
     log(conn, "agent.registered", "user", agent_id=args.id,
-        payload={"name": args.name, "plan": args.plan, "formats": args.formats, "role": args.role})
+        payload={"name": args.name, "plan": args.plan, "formats": args.formats, "role": args.role,
+                 "capabilities": args.capabilities, "capabilities_source": "declared"})
     conn.commit()
-    print(f"已登记 Agent {args.id}（{args.name}，plan={args.plan}，formats={args.formats}，role={args.role}）")
+    print(f"已登记 Agent {args.id}（{args.name}，plan={args.plan}，formats={args.formats}，role={args.role}，capabilities={args.capabilities}）")
+    if args.capabilities == "unknown":
+        print("提示：能力默认 unknown；经真实 Adapter 验证后再用 `acc agent capabilities --id ... --capabilities ...` 声明。")
 
 
 def cmd_agent_list(args):
     conn = connect()
     rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
     print_table(
-        [[r["id"], r["name"], r["product"], r["plan"], r["managed_by"], r["formats"], r["role"], r["capabilities"]] for r in rows],
-        ["id", "name", "product", "plan", "managed_by", "formats", "role", "capabilities"],
+        [[r["id"], r["name"], r["product"], r["plan"], r["managed_by"], r["formats"], r["role"],
+          r["capabilities"], r["quota_state"], r["quota_reset_at"] or ""] for r in rows],
+        ["id", "name", "product", "plan", "managed_by", "formats", "role", "capabilities", "quota_state", "quota_reset_at"],
     )
+
+
+def cmd_agent_capabilities(args):
+    conn = connect()
+    get_row(conn, "agents", args.id, "Agent")
+    caps = args.capabilities.strip() or "unknown"
+    conn.execute("UPDATE agents SET capabilities=? WHERE id=?", (caps, args.id))
+    log(conn, "agent.capabilities_declared", "user", agent_id=args.id,
+        payload={"capabilities": caps, "note": args.note,
+                 "source": "declared_after_verification" if args.note else "declared"})
+    conn.commit()
+    print(f"Agent {args.id} 能力声明 → {caps}" + (f"（备注：{args.note}）" if args.note else ""))
+
+
+def cmd_agent_quota(args):
+    conn = connect()
+    get_row(conn, "agents", args.id, "Agent")
+    conn.execute(
+        "UPDATE agents SET quota_state=?, quota_reset_at=COALESCE(?, quota_reset_at) WHERE id=?",
+        (args.state, args.reset_at, args.id),
+    )
+    log(conn, "agent.quota_updated", "user", agent_id=args.id,
+        payload={"state": args.state, "reset_at": args.reset_at, "note": args.note})
+    conn.commit()
+    print(f"Agent {args.id} 配额状态 → {args.state}" + (f"（重置时间：{args.reset_at}）" if args.reset_at else ""))
 
 
 def cmd_work_create(args):
@@ -282,6 +361,68 @@ def cmd_work_list(args):
     conn = connect()
     rows = conn.execute("SELECT * FROM work_items ORDER BY id").fetchall()
     print_table([[r["id"], r["status"], r["title"], r["reviewer"]] for r in rows], ["id", "status", "title", "reviewer"])
+
+
+def _latest_attempt(conn, work_id: str):
+    return conn.execute(
+        "SELECT * FROM attempts WHERE work_id=? ORDER BY attempt_no DESC LIMIT 1", (work_id,)
+    ).fetchone()
+
+
+def _validate_reviewer(conn, w, agent_id: str, attempt):
+    """验收人身份校验：指定了 reviewer 就必须是它；未指定则必须是 reviewer/both 角色；且不能自验。"""
+    agent = get_row(conn, "agents", agent_id, "Agent")
+    if w["reviewer"]:
+        if agent_id != w["reviewer"]:
+            die(f"工作项 {w['id']} 登记的验收人是 {w['reviewer']}，不是 {agent_id}。")
+    elif agent["role"] not in ("reviewer", "both"):
+        die(f"工作项未指定验收人，且 {agent_id} 的角色为 {agent['role']}，不是 reviewer/both。")
+    if attempt is not None and agent_id == attempt["agent_id"]:
+        die(f"验收人 {agent_id} 不能同时是交付 Attempt {attempt['id']} 的执行 Agent（禁止自验）。")
+    return agent
+
+
+def cmd_work_accept(args):
+    conn = connect()
+    w = get_row(conn, "work_items", args.work, "工作项")
+    if w["status"] != "in_review":
+        die(f"工作项 {w['id']} 状态为 {w['status']}，只有 in_review 才能验收。")
+    latest = _latest_attempt(conn, w["id"])
+    if latest is None or latest["status"] != "delivered":
+        die(f"工作项 {w['id']} 最新的 Attempt 尚未 delivered，不能验收。")
+    _validate_reviewer(conn, w, args.agent, latest)
+    conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
+    hs = conn.execute(
+        "SELECT id FROM handoffs WHERE work_id=? AND to_attempt=? AND status='acknowledged'",
+        (w["id"], latest["id"]),
+    ).fetchall()
+    for h in hs:
+        conn.execute("UPDATE handoffs SET status='verified', updated_at=? WHERE id=?", (now(), h["id"]))
+        log(conn, "handoff.verified", args.agent, work_id=w["id"], attempt_id=latest["id"], agent_id=args.agent,
+            payload={"handoff": h["id"], "note": args.note, "via": "work.accept"})
+    log(conn, "work.accepted", args.agent, work_id=w["id"], attempt_id=latest["id"], agent_id=args.agent,
+        payload={"note": args.note, "handoffs": [h["id"] for h in hs], "attempt": latest["id"]})
+    conn.commit()
+    print(f"{args.agent} 已验收通过 {w['id']}（依据 Attempt {latest['id']}）→ done。")
+    if hs:
+        print("同时将交接包标记为 verified：" + "、".join(h["id"] for h in hs))
+
+
+def cmd_work_reject(args):
+    conn = connect()
+    w = get_row(conn, "work_items", args.work, "工作项")
+    if w["status"] != "in_review":
+        die(f"工作项 {w['id']} 状态为 {w['status']}，只有 in_review 才能退回。")
+    latest = _latest_attempt(conn, w["id"])
+    if latest is None or latest["status"] != "delivered":
+        die(f"工作项 {w['id']} 最新的 Attempt 尚未 delivered，不能退回。")
+    _validate_reviewer(conn, w, args.agent, latest)
+    conn.execute("UPDATE work_items SET status='open', updated_at=? WHERE id=?", (now(), w["id"]))
+    log(conn, "work.rejected", args.agent, work_id=w["id"], attempt_id=latest["id"], agent_id=args.agent,
+        payload={"note": args.note, "attempt": latest["id"]})
+    conn.commit()
+    print(f"{args.agent} 已退回 {w['id']}（依据 Attempt {latest['id']}）→ open。")
+    print(f"下一步：为新 Attempt 登记新 Session（或复用 active Session），acc attempt start --work {w['id']} --session <S-id>。")
 
 
 def cmd_session_register(args):
@@ -311,8 +452,13 @@ def cmd_attempt_start(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
     s = get_row(conn, "sessions", args.session, "Session")
+    if w["status"] == "done":
+        die(f"工作项 {w['id']} 已完成（done），不能开始新的 Attempt；如需返工请新建工作项。")
     if s["status"] != "active":
         die(f"Session {s['id']} 不是 active 状态。")
+    ag = get_row(conn, "agents", s["agent_id"], "Agent")
+    if ag["quota_state"] in UNAVAILABLE_QUOTA:
+        die(f"Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不可派单；请先更新配额状态或换 Agent。")
     running = conn.execute(
         "SELECT id FROM attempts WHERE work_id=? AND status='running'", (w["id"],)
     ).fetchone()
@@ -335,10 +481,23 @@ def cmd_attempt_start(args):
 def cmd_attempt_progress(args):
     conn = connect()
     a = check_fence(conn, args.attempt, args.fence)
+    if not any([args.note, args.done, args.next, args.blocked]):
+        die("至少提供 --note / --done / --next / --blocked 之一。")
+    payload = {"note": args.note or "", "done": args.done, "next": args.next, "blocked": args.blocked,
+               "source": "agent_self_report"}
     log(conn, "attempt.progress", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
-        payload={"note": args.note, "source": "agent_self_report"})
+        payload=payload)
     conn.commit()
-    print(f"已记录进度（Agent 自述）：{args.note}")
+    parts = []
+    if args.done:
+        parts.append(f"已完成：{args.done}")
+    if args.next:
+        parts.append(f"下一步：{args.next}")
+    if args.blocked:
+        parts.append(f"阻塞：{args.blocked}")
+    if args.note:
+        parts.append(f"备注：{args.note}")
+    print("已记录进度（Agent 自述）：" + "；".join(parts))
 
 
 def cmd_attempt_artifact(args):
@@ -352,7 +511,50 @@ def cmd_attempt_artifact(args):
     log(conn, "artifact.added", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
         payload={"artifact": art, "kind": args.kind, "locator": args.locator})
     conn.commit()
-    print(f"已登记产物 {art}：[{args.kind}] {args.locator}")
+    print(f"已登记产物 {art}：[{args.kind}] {args.locator}（verification=registered，仅登记不代表已核验）")
+
+
+def cmd_artifact_verify(args):
+    conn = connect()
+    art = get_row(conn, "artifacts", args.id, "Artifact")
+    if args.by != "user":
+        get_row(conn, "agents", args.by, "验收 Agent")
+    conn.execute(
+        "UPDATE artifacts SET verification=?, verified_by=?, verified_at=?, verification_note=? WHERE id=?",
+        (args.status, args.by, now(), args.note, art["id"]),
+    )
+    # 同步尚未验收的交接包中的产物核验状态，避免 show 看到旧快照
+    for h in conn.execute(
+        "SELECT id, payload FROM handoffs WHERE work_id=? AND status != 'verified'", (art["work_id"],)
+    ).fetchall():
+        payload = json.loads(h["payload"])
+        changed = False
+        for f in payload.get("facts", []):
+            if f.get("artifact_id") == art["id"] or (not f.get("artifact_id") and f.get("locator") == art["locator"]):
+                f["verification"] = args.status
+                f["verified_by"] = args.by
+                changed = True
+        if changed:
+            conn.execute("UPDATE handoffs SET payload=?, updated_at=? WHERE id=?",
+                         (json.dumps(payload, ensure_ascii=False, indent=2), now(), h["id"]))
+    log(conn, f"artifact.{args.status}", args.by, work_id=art["work_id"], attempt_id=art["attempt_id"],
+        agent_id=args.by, payload={"artifact": art["id"], "status": args.status, "note": args.note})
+    conn.commit()
+    label = "已核验" if args.status == "verified" else "核验未通过"
+    print(f"产物 {art['id']} → {label}（by {args.by}）" + (f"：{args.note}" if args.note else ""))
+
+
+def cmd_artifact_list(args):
+    conn = connect()
+    if args.work:
+        rows = conn.execute("SELECT * FROM artifacts WHERE work_id=? ORDER BY id", (args.work,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM artifacts ORDER BY id").fetchall()
+    print_table(
+        [[r["id"], r["work_id"], r["attempt_id"] or "-", r["kind"], r["locator"], r["verification"],
+          r["verified_by"] or ""] for r in rows],
+        ["id", "work", "attempt", "kind", "locator", "verification", "verified_by"],
+    )
 
 
 def cmd_attempt_fail(args):
@@ -392,18 +594,46 @@ def cmd_route(args):
     if failed is None:
         print(f"工作项 {w['id']} 没有失效的 Attempt，无需路由。")
         return
-    candidates = conn.execute(
-        "SELECT id, name FROM agents WHERE role IN ('executor','both') AND id != ? ORDER BY id", (failed["agent_id"],)
+    fs = get_row(conn, "sessions", failed["session_id"], "Session")
+    fa = get_row(conn, "agents", failed["agent_id"], "Agent")
+    rows = conn.execute(
+        "SELECT * FROM agents WHERE role IN ('executor','both') AND id != ? ORDER BY id", (failed["agent_id"],)
     ).fetchall()
+    available = [c for c in rows if c["quota_state"] not in UNAVAILABLE_QUOTA]
+    unavailable = [c for c in rows if c["quota_state"] in UNAVAILABLE_QUOTA]
+
     print(f"路由建议（{w['id']}，失效尝试 {failed['id']} / {failed['agent_id']}，原因：{failed['note']}）")
-    print(f"  1. 同会话换模型        — 仅当该会话由 ACC 管理（Managed）时可用；本例 managed_by 见 session {failed['session_id']}")
-    print(f"  2. 同 Agent 新会话     — 需该 Agent 仍有额度；否则只能等重置")
-    if candidates:
-        print("  3. 换 Agent            — 可切换的免费套餐执行者：" + "、".join(f"{c['id']}（{c['name']}）" for c in candidates))
+    print("  1. 同会话换模型        — " + ("可用（Managed 会话）" if fs["managed_by"] == "acc"
+                                         else f"不可用（External 会话 managed_by={fs['managed_by']}，ACC 不能控制）"))
+    if fa["quota_state"] in UNAVAILABLE_QUOTA:
+        print(f"  2. 同 Agent 新会话     — 暂不可用（{fa['id']} quota_state={fa['quota_state']}"
+              + (f"，重置时间 {fa['quota_reset_at']}" if fa["quota_reset_at"] else "") + "）")
     else:
-        print("  3. 换 Agent            — 当前没有其他可用的执行者")
-    print(f"  4. wait_for_reset      — 等待 {failed['agent_id']} 的免费额度重置后再开新会话（豆包工作签到额度按日重置）")
-    print("  5. 人工桥接            — 始终可用（把交接包粘贴给任一 Agent）")
+        print(f"  2. 同 Agent 新会话     — 可尝试（{fa['id']} quota_state={fa['quota_state']}）")
+    if available:
+        desc = []
+        for c in available:
+            caps = c["capabilities"] or "unknown"
+            warn = "，能力未验证" if caps == "unknown" else ""
+            desc.append(f"{c['id']}（{c['name']}，capabilities={caps}{warn}）")
+        print("  3. 换 Agent            — 可切换：" + "、".join(desc))
+    else:
+        print("  3. 换 Agent            — 当前没有可用执行者（其余执行者均缺额度/被禁用或不存在）")
+    if unavailable:
+        print("     已排除：" + "、".join(
+            f"{c['id']}（quota_state={c['quota_state']}" + (f"，重置时间 {c['quota_reset_at']}" if c["quota_reset_at"] else "") + "）"
+            for c in unavailable))
+    reset_hint = f"（{failed['agent_id']} 重置时间：{fa['quota_reset_at']}）" if fa["quota_reset_at"] else "（重置时间未知）"
+    print(f"  4. wait_for_reset      — 等待 {failed['agent_id']} 的免费额度重置后再开新会话 {reset_hint}")
+    print("  5. 人工桥接            — 始终可用（把精简接手包粘贴给任一 Agent）")
+
+    if available:
+        first = available[0]
+        print(f"建议：优先 3 → 换 Agent {first['id']}；派单前用 `acc agent quota` 确认其额度并核实 capabilities。")
+    elif fa["quota_state"] not in UNAVAILABLE_QUOTA:
+        print(f"建议：优先 2 → {fa['id']} 开新会话；或 4 wait_for_reset / 5 人工桥接。")
+    else:
+        print("建议：4 wait_for_reset 或 5 人工桥接；恢复可用后先更新 `acc agent quota --id <id> --state available`。")
     print(f"提示：若选择换 Agent，运行 acc handoff prepare --work {w['id']} --from-attempt {failed['id']} --to-agent <Agent>")
 
 
@@ -418,27 +648,42 @@ def cmd_handoff_prepare(args):
     to_agent = get_row(conn, "agents", args.to_agent, "Agent")
     if to_agent["id"] == a["agent_id"]:
         die("接手 Agent 不能与失效 Agent 相同；同 Agent 续接请直接开新会话。")
+    if to_agent["quota_state"] in UNAVAILABLE_QUOTA:
+        die(f"接手 Agent {to_agent['id']} 当前 quota_state={to_agent['quota_state']}，不可派单；"
+            "请先用 `acc agent quota` 更新额度状态，或改选其他 Agent / wait_for_reset。")
 
     arts = conn.execute("SELECT * FROM artifacts WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
-    facts = [{"kind": x["kind"], "locator": x["locator"], "description": x["description"], "attempt": x["attempt_id"]}
-             for x in arts]
+    facts = [{"kind": x["kind"], "locator": x["locator"], "description": x["description"], "attempt": x["attempt_id"],
+              "verification": x["verification"] or "registered", "verified_by": x["verified_by"],
+              "artifact_id": x["id"]} for x in arts]
     reports = []
+    last_progress_next = None
     for e in conn.execute(
         "SELECT payload FROM events WHERE attempt_id=? AND type='attempt.progress' ORDER BY seq", (a["id"],)
     ).fetchall():
-        reports.append(json.loads(e["payload"]).get("note", ""))
+        pl = json.loads(e["payload"])
+        parts = []
+        if pl.get("done"):
+            parts.append(f"已完成：{pl['done']}")
+        if pl.get("next"):
+            parts.append(f"下一步：{pl['next']}")
+            last_progress_next = pl["next"]
+        if pl.get("blocked"):
+            parts.append(f"阻塞：{pl['blocked']}")
+        if pl.get("note"):
+            parts.append(pl["note"])
+        if parts:
+            reports.append("；".join(parts))
     reason = a["note"] or "failed"
     inferences = [
         f"上一尝试 {a['id']} 由 {a['agent_id']} 执行，因 {reason} 失效；工作项当前状态为 blocked。",
         "未观察到该工作项的 attempt.completed 事件，因此按 ACC 规则推断：验收标准尚未全部满足。",
     ]
-    unknowns = args.unknown or ["接手后需自行核对上述产物的当前状态与完整性（ACC 无法验证文件内容）。"]
-    next_steps = args.next or [
-        "阅读“已验证事实”中的产物，核对与验收标准的差距。",
-        "在“不要重复做”的范围内完成剩余工作，并把新产物用 acc attempt artifact 登记。",
-        "完成后运行 acc attempt complete 回报结果，等待验收。",
-    ]
+    unknowns = args.unknown or ["接手后需自行核对上述产物的当前状态与完整性（ACC 不做全量内容重放）。"]
+    next_steps = args.next or (["按“下一步动作 / 建议下一步”继续未完成部分。"]
+                               + (["完成后运行验收命令（若已提供），再回报结果。"] if args.verify_cmd else []))
     do_not_redo = args.do_not_redo or []
+    next_action = args.next_action or last_progress_next or (next_steps[0] if next_steps else None)
     fence = conn.execute("SELECT COALESCE(MAX(fence),0) FROM attempts WHERE work_id=?", (w["id"],)).fetchone()[0] + 1
 
     hid = next_id(conn, "handoffs", "H")
@@ -448,6 +693,9 @@ def cmd_handoff_prepare(args):
         "from": {"agent": a["agent_id"], "attempt": a["id"], "session": a["session_id"], "failure": reason},
         "to": {"agent": to_agent["id"]},
         "fence": fence,
+        "entry_commit": args.entry_commit,
+        "next_action": next_action,
+        "verify_cmd": args.verify_cmd,
         "facts": facts,
         "self_reports": reports,
         "inferences": inferences,
@@ -464,7 +712,8 @@ def cmd_handoff_prepare(args):
         payload={"handoff": hid, "to_agent": to_agent["id"], "fence": fence})
     conn.commit()
     print(f"已生成交接包 {hid}（draft，目标 {to_agent['id']}，fence={fence}）")
-    print(f"查看：acc handoff show --id {hid} --format md")
+    print(f"查看完整包：acc handoff show --id {hid} --format md")
+    print(f"接手方精简入口：acc resume --work {w['id']}；或写入项目：acc resume --work {w['id']} --write <项目目录>")
     print(f"接手者 {to_agent['id']} 开好新会话后：acc attempt start --work {w['id']} --session <S-id>，再 acc handoff deliver --id {hid} --to-attempt <A-id>")
 
 
@@ -517,15 +766,23 @@ def cmd_handoff_verify(args):
     if h["status"] != "acknowledged":
         die(f"Handoff {h['id']} 状态为 {h['status']}，只有 acknowledged 才能 verify。")
     w = get_row(conn, "work_items", h["work_id"], "工作项")
+    if w["status"] != "in_review":
+        die(f"工作项 {w['id']} 状态为 {w['status']}，只有接手 Attempt 已 complete 并进入 in_review 后才能验收交接包。")
+    to_attempt = get_row(conn, "attempts", h["to_attempt"], "接手 Attempt")
+    if to_attempt["status"] != "delivered":
+        die(f"接手 Attempt {to_attempt['id']} 状态为 {to_attempt['status']}，尚未 delivered，不能 verify。")
+    latest = _latest_attempt(conn, w["id"])
+    if latest is None or latest["id"] != to_attempt["id"]:
+        die(f"交接包 {h['id']} 的接手 Attempt {to_attempt['id']} 不是工作项 {w['id']} 的最新 Attempt，不能据此验收。")
+    _validate_reviewer(conn, w, args.agent, to_attempt)
     conn.execute("UPDATE handoffs SET status='verified', updated_at=? WHERE id=?", (now(), h["id"]))
     conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
-    log(conn, "handoff.verified", args.agent, work_id=w["id"], attempt_id=h["to_attempt"], agent_id=args.agent,
+    log(conn, "handoff.verified", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
         payload={"handoff": h["id"], "note": args.note})
-    log(conn, "work.done", args.agent, work_id=w["id"], agent_id=args.agent, payload={"note": args.note})
+    log(conn, "work.accepted", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
+        payload={"note": args.note, "handoffs": [h["id"]], "attempt": to_attempt["id"], "via": "handoff.verify"})
     conn.commit()
-    print(f"{args.agent} 已验收 {h['id']}；工作项 {w['id']} → done。")
-    if w["reviewer"] and w["reviewer"] != args.agent:
-        print(f"提示：工作项登记的验收人是 {w['reviewer']}，当前验收人为 {args.agent}。")
+    print(f"{args.agent} 已验收交接包 {h['id']}（依据接手 Attempt {to_attempt['id']}）；工作项 {w['id']} → done。")
 
 
 def cmd_inbox(args):
@@ -541,6 +798,197 @@ def cmd_inbox(args):
     for h in rows:
         print(f"{h['id']}  [{h['status']}]  {h['work_id']} {h['title']}")
     print("查看交接包：acc handoff show --id <H-id> --format md")
+
+
+def _short(s, limit: int = 160) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _latest_progress(conn, attempt_id=None):
+    if not attempt_id:
+        return {}
+    e = conn.execute(
+        "SELECT payload FROM events WHERE attempt_id=? AND type='attempt.progress' ORDER BY seq DESC LIMIT 1",
+        (attempt_id,),
+    ).fetchone()
+    return json.loads(e["payload"]) if e else {}
+
+
+def build_resume(conn, w) -> dict:
+    """接手方的精简入口：一次查询拿到定位所需的最小充分信息（目标受控，约 1–2 KB）。"""
+    latest = _latest_attempt(conn, w["id"])
+    progress = _latest_progress(conn, latest["id"]) if latest else {}
+    h = conn.execute(
+        "SELECT * FROM handoffs WHERE work_id=? ORDER BY id DESC LIMIT 1", (w["id"],)
+    ).fetchone()
+    hp = json.loads(h["payload"]) if h else {}
+    arts = conn.execute(
+        "SELECT * FROM artifacts WHERE work_id=? ORDER BY "
+        "CASE verification WHEN 'verified' THEN 0 WHEN 'registered' THEN 1 ELSE 2 END, id",
+        (w["id"],),
+    ).fetchall()
+    if w["status"] == "in_review":
+        pending = f"等待验收：由 {w['reviewer'] or 'reviewer/both 角色 Agent'} 运行 acc work accept/reject --work {w['id']} --agent <验收人> --note \"...\""
+    elif w["status"] == "done":
+        pending = "已完成，无需接手。"
+    elif latest and latest["status"] == "failed":
+        if h and h["status"] == "draft":
+            pending = f"交接包 {h['id']} 已生成但尚未投递：接手者开新会话后 acc attempt start → acc handoff deliver → ack。"
+        elif h and h["status"] in ("delivered", "acknowledged"):
+            pending = f"交接包 {h['id']} 状态为 {h['status']}：按 resume 内容继续；先 ack（若尚未）再动手。"
+        else:
+            pending = f"尚无交接包：先 acc route --work {w['id']}，再 acc handoff prepare --work {w['id']} --from-attempt {latest['id']} --to-agent <接手者>。"
+    elif latest and latest["status"] == "running":
+        pending = f"Attempt {latest['id']} 正在运行（agent={latest['agent_id']}）；接手前先确认其已失效并执行 acc attempt fail。"
+    else:
+        pending = f"未开始或已退回：登记/复用 Session 后 acc attempt start --work {w['id']} --session <S-id>。"
+    return {
+        "work": {"id": w["id"], "title": w["title"], "status": w["status"], "goal": w["goal"],
+                 "acceptance": w["acceptance"], "reviewer": w["reviewer"]},
+        "latest_attempt": None if latest is None else {
+            "id": latest["id"], "agent": latest["agent_id"], "status": latest["status"],
+            "fence": latest["fence"], "note": _short(latest["note"], 120),
+            "progress": {k: _short(v, 140) for k, v in progress.items() if v and k in ("done", "next", "blocked", "note")},
+        },
+        "handoff": None if h is None else {
+            "id": h["id"], "status": h["status"], "from_attempt": h["from_attempt"], "to_agent": h["to_agent"],
+            "to_attempt": h["to_attempt"], "entry_commit": hp.get("entry_commit"),
+            "next_action": _short(hp.get("next_action"), 160), "verify_cmd": _short(hp.get("verify_cmd"), 160),
+            "next_steps": [_short(x, 160) for x in hp.get("next_steps", [])[:5]],
+            "do_not_redo": [_short(x, 160) for x in hp.get("do_not_redo", [])[:5]],
+            "unknowns": [_short(x, 160) for x in hp.get("unknowns", [])[:4]],
+            "self_reports": [_short(x, 140) for x in hp.get("self_reports", [])[-3:]],
+        },
+        "artifacts": [{
+            "id": a["id"], "kind": a["kind"], "locator": a["locator"], "description": _short(a["description"], 120),
+            "verification": a["verification"] or "registered", "verified_by": a["verified_by"],
+            "attempt": a["attempt_id"],
+        } for a in arts[:8]],
+        "artifacts_total": len(arts),
+        "pending": pending,
+    }
+
+
+def render_resume_md(d: dict) -> str:
+    w = d["work"]
+    la = d["latest_attempt"]
+    h = d["handoff"]
+    lines = [
+        f"# 接手入口 · {w['id']} {w['title']}",
+        "",
+        f"- 状态：{w['status']}；验收人：{w['reviewer'] or '（未指定）'}",
+        f"- 目标：{_short(w['goal'], 180) or '（未填写）'}",
+        f"- 验收标准：{_short(w['acceptance'], 180) or '（未填写）'}",
+    ]
+    if la:
+        lines.append(f"- 最近 Attempt：{la['id']}（{la['agent']} / {la['status']} / fence={la['fence']}）")
+        pr = la.get("progress") or {}
+        if pr:
+            bits = [f"{k}={v}" for k, v in pr.items()]
+            lines.append("- 最近自述进度（未核实）：" + "；".join(bits))
+    if h:
+        lines.append(f"- 交接包：{h['id']}（{h['status']}），目标 {h['to_agent']} / {h['to_attempt'] or '待接手'}")
+        lines.append(f"- 代码基线：{h['entry_commit'] or '（未指定）'}")
+        lines.append(f"- 下一步动作：{h['next_action'] or '（未指定）'}")
+        lines.append(f"- 验收命令：{h['verify_cmd'] or '（未指定）'}")
+    else:
+        lines.append("- 交接包：（无）")
+    lines += ["", "## 产物（优先级：已核验 → 仅登记）"]
+    if d["artifacts"]:
+        for a in d["artifacts"]:
+            by = f"·{a['verified_by']}" if a.get("verified_by") else ""
+            label = {"verified": f"已核验{by}", "rejected": "核验未通过", "registered": "仅登记"}.get(a["verification"], "仅登记")
+            lines.append(f"- [{label}] `{a['locator']}` — {a['description'] or '（无说明）'}（来源 {a['attempt'] or '被动快照'}）")
+        if d["artifacts_total"] > len(d["artifacts"]):
+            lines.append(f"- …另有 {d['artifacts_total'] - len(d['artifacts'])} 项，见 acc status --work {w['id']}")
+    else:
+        lines.append("- （无）")
+    if h:
+        if h["do_not_redo"]:
+            lines += ["", "## 不要重复做"] + [f"- {x}" for x in h["do_not_redo"]]
+        if h["unknowns"]:
+            lines += ["", "## 未知 / 待核实"] + [f"- {x}" for x in h["unknowns"]]
+        if h["next_steps"]:
+            lines += ["", "## 建议下一步"] + [f"{i}. {x}" for i, x in enumerate(h["next_steps"], 1)]
+        if h["self_reports"]:
+            lines += ["", "## 上一执行者自述（未经核实）"] + [f"- {x}" for x in h["self_reports"]]
+    lines += ["", "## 待办 / 下一步命令", f"- {d['pending']}",
+              "", "---",
+              "接手者：先按上面“下一步动作 / 验收命令”开工，再 `acc handoff ack`；完成后 `acc attempt complete`。"]
+    return "\n".join(lines)
+
+
+def cmd_resume(args):
+    conn = connect()
+    w = get_row(conn, "work_items", args.work, "工作项")
+    d = build_resume(conn, w)
+    text = json.dumps(d, ensure_ascii=False, indent=2) if args.format == "json" else render_resume_md(d)
+    if args.write:
+        out = Path(args.write).expanduser().resolve() / ".acc" / "resume.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+        print(f"已写入接手入口：{out}（{len(text)} 字符）")
+    print(text)
+
+
+def _workspace_snapshot(path: str) -> dict:
+    p = Path(path).expanduser().resolve()
+    if not p.is_dir():
+        die(f"快照路径不存在或不是目录：{p}")
+    head, dirty, diffstat = None, [], ""
+    try:
+        r = subprocess.run(["git", "-C", str(p), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0:
+            head = r.stdout.strip()
+            st = subprocess.run(["git", "-C", str(p), "status", "--porcelain", "--", "."], capture_output=True, text=True, timeout=10)
+            dirty = [" ".join(line.split()) for line in st.stdout.splitlines() if line.strip()][:20]
+            ds = subprocess.run(["git", "-C", str(p), "diff", "--stat", "--", "."], capture_output=True, text=True, timeout=10)
+            diffstat = _short((ds.stdout.strip().splitlines() or [""])[-1], 160)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    count, total = 0, 0
+    if not head:
+        for root, dirs, files in os.walk(p):
+            dirs[:] = [d for d in dirs if d not in (".git", ".acc", "node_modules", "__pycache__")]
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                    count += 1
+                except OSError:
+                    pass
+                if count >= 5000:
+                    break
+            if count >= 5000:
+                break
+    return {"path": str(p), "head": head, "dirty": dirty, "diffstat": diffstat,
+            "file_count": count if not head else None, "bytes": total if not head else None}
+
+
+def cmd_snapshot(args):
+    """被动工作区快照：由协调层付出成本，不要求执行中的 Agent 配合。"""
+    conn = connect()
+    w = get_row(conn, "work_items", args.work, "工作项")
+    snap = _workspace_snapshot(args.path)
+    locator = f"snapshot:{snap['path']}@{snap['head'] or 'nogit'}"
+    summary = []
+    if snap["head"]:
+        summary.append(f"git HEAD {snap['head']}")
+        summary.append(f"dirty {len(snap['dirty'])} 个文件")
+        if snap["diffstat"]:
+            summary.append(snap["diffstat"])
+    else:
+        summary.append(f"非 git 目录：{snap['file_count']} 个文件 / {snap['bytes']} 字节")
+    if args.note:
+        summary.append(args.note)
+    art = next_id(conn, "artifacts", "ART")
+    conn.execute(
+        "INSERT INTO artifacts(id, work_id, attempt_id, kind, locator, description, created_at) VALUES (?,?,?,?,?,?,?)",
+        (art, w["id"], None, "snapshot", locator, _short("；".join(summary), 240), now()),
+    )
+    log(conn, "workspace.snapshot", "acc", work_id=w["id"], payload={**snap, "artifact": art, "note": args.note})
+    conn.commit()
+    print(f"已记录工作区快照 {art}：{_short('；'.join(summary), 240)}")
 
 
 def cmd_events(args):
@@ -607,7 +1055,10 @@ def cmd_status(args):
         arts = conn.execute("SELECT * FROM artifacts WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
         print("  产物：" + ("（无）" if not arts else ""))
         for x in arts:
-            print(f"    {x['id']}  [{x['kind']}] {x['locator']}  ({x['attempt_id']})")
+            v = x["verification"] or "registered"
+            by = f"·{x['verified_by']}" if x["verified_by"] else ""
+            label = {"verified": f"已核验{by}", "rejected": "核验未通过", "registered": "仅登记"}.get(v, "仅登记")
+            print(f"    {x['id']}  [{x['kind']}] {x['locator']}  ({x['attempt_id'] or '被动快照'})  [{label}]")
         last = conn.execute("SELECT * FROM events WHERE work_id=? ORDER BY seq DESC LIMIT 3", (w["id"],)).fetchall()
         print("  最近事件：")
         for e in reversed(last):
@@ -616,7 +1067,8 @@ def cmd_status(args):
         print(f"数据库：{db_path()}")
         print("Agents：")
         rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
-        print_table([[r["id"], r["name"], r["plan"], r["role"], r["formats"]] for r in rows], ["id", "name", "plan", "role", "formats"])
+        print_table([[r["id"], r["name"], r["plan"], r["role"], r["formats"], r["capabilities"], r["quota_state"]]
+                     for r in rows], ["id", "name", "plan", "role", "formats", "capabilities", "quota_state"])
         print("Work items：")
         rows = conn.execute("SELECT * FROM work_items ORDER BY id").fetchall()
         print_table([[r["id"], r["status"], r["title"]] for r in rows], ["id", "status", "title"])
@@ -627,20 +1079,28 @@ def cmd_status(args):
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0 — 最小 Agent 协调内核（确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.1 — 最小 Agent 协调内核（确定性 / 零 LLM / 本地 SQLite）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
 
     # agent
-    pa = sub.add_parser("agent", help="Agent 登记").add_subparsers(dest="sub", required=True)
+    pa = sub.add_parser("agent", help="Agent 登记与能力/配额状态").add_subparsers(dest="sub", required=True)
     x = pa.add_parser("add"); x.add_argument("--id", required=True); x.add_argument("--name", required=True)
     x.add_argument("--product", default=""); x.add_argument("--plan", default="free")
     x.add_argument("--managed-by", default="host", choices=["host", "user"])
     x.add_argument("--formats", default="skill"); x.add_argument("--role", default="executor", choices=["executor", "reviewer", "both"])
-    x.add_argument("--capabilities", default="observe,resume"); x.add_argument("--note", default=None)
+    x.add_argument("--capabilities", default="unknown", help="默认 unknown；验证后再声明，如 observe,resume") 
+    x.add_argument("--note", default=None)
     x.set_defaults(func=cmd_agent_add)
     x = pa.add_parser("list"); x.set_defaults(func=cmd_agent_list)
+    x = pa.add_parser("capabilities", help="在真实 Adapter 验证后声明能力")
+    x.add_argument("--id", required=True); x.add_argument("--capabilities", required=True); x.add_argument("--note", default=None)
+    x.set_defaults(func=cmd_agent_capabilities)
+    x = pa.add_parser("quota", help="更新 Agent 配额/可用状态")
+    x.add_argument("--id", required=True); x.add_argument("--state", required=True, choices=list(QUOTA_STATES))
+    x.add_argument("--reset-at", default=None); x.add_argument("--note", default=None)
+    x.set_defaults(func=cmd_agent_quota)
 
     # work
     pw = sub.add_parser("work", help="工作项").add_subparsers(dest="sub", required=True)
@@ -648,6 +1108,12 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--acceptance", default=None); x.add_argument("--reviewer", default=None)
     x.set_defaults(func=cmd_work_create)
     x = pw.add_parser("list"); x.set_defaults(func=cmd_work_list)
+    x = pw.add_parser("accept", help="验收通过（in_review → done）")
+    x.add_argument("--work", required=True); x.add_argument("--agent", required=True); x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_work_accept)
+    x = pw.add_parser("reject", help="验收退回（in_review → open）")
+    x.add_argument("--work", required=True); x.add_argument("--agent", required=True); x.add_argument("--note", required=True)
+    x.set_defaults(func=cmd_work_reject)
 
     # session
     ps = sub.add_parser("session", help="会话").add_subparsers(dest="sub", required=True)
@@ -661,7 +1127,11 @@ def build_parser() -> argparse.ArgumentParser:
     x = pt.add_parser("start"); x.add_argument("--work", required=True); x.add_argument("--session", required=True)
     x.add_argument("--note", default=None); x.set_defaults(func=cmd_attempt_start)
     x = pt.add_parser("progress"); x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
-    x.add_argument("--note", required=True); x.set_defaults(func=cmd_attempt_progress)
+    x.add_argument("--note", default=None, help="自由文本（自述）")
+    x.add_argument("--done", default=None, help="已完成的小步")
+    x.add_argument("--next", default=None, help="下一步（写前日志 / 交接提示）")
+    x.add_argument("--blocked", default=None, help="当前阻塞或未知项")
+    x.set_defaults(func=cmd_attempt_progress)
     x = pt.add_parser("artifact"); x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
     x.add_argument("--kind", default="file"); x.add_argument("--locator", required=True); x.add_argument("--desc", default="")
     x.set_defaults(func=cmd_attempt_artifact)
@@ -671,6 +1141,13 @@ def build_parser() -> argparse.ArgumentParser:
     x = pt.add_parser("complete"); x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
     x.add_argument("--summary", default=""); x.set_defaults(func=cmd_attempt_complete)
 
+    # artifact verification
+    par = sub.add_parser("artifact", help="产物登记后的核验（登记 ≠ 已核验）").add_subparsers(dest="sub", required=True)
+    x = par.add_parser("verify"); x.add_argument("--id", required=True); x.add_argument("--by", required=True)
+    x.add_argument("--status", default="verified", choices=list(ARTIFACT_VERIFICATION)); x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_artifact_verify)
+    x = par.add_parser("list"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_artifact_list)
+
     # route / handoff / inbox
     x = sub.add_parser("route", help="根据失效尝试给出续接路径建议"); x.add_argument("--work", required=True)
     x.set_defaults(func=cmd_route)
@@ -678,6 +1155,9 @@ def build_parser() -> argparse.ArgumentParser:
     ph = sub.add_parser("handoff", help="交接包").add_subparsers(dest="sub", required=True)
     x = ph.add_parser("prepare"); x.add_argument("--work", required=True); x.add_argument("--from-attempt", required=True)
     x.add_argument("--to-agent", required=True)
+    x.add_argument("--entry-commit", default=None, help="接手方应从哪个 commit/基线开始（entry_commit）")
+    x.add_argument("--next-action", default=None, help="一句话下一步动作（缺省取上一执行者最后的 next 或第一条 --next）")
+    x.add_argument("--verify-cmd", default=None, help="接手方完成后用于自检的验收命令（verify_cmd）")
     x.add_argument("--next", action="append", default=None, help="建议下一步（可多次）")
     x.add_argument("--unknown", action="append", default=None, help="未知/待核实（可多次）")
     x.add_argument("--do-not-redo", action="append", default=None, help="不要重复做（可多次）")
@@ -694,6 +1174,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     x = sub.add_parser("inbox", help="查看某 Agent 待处理的交接包"); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_inbox)
+
+    x = sub.add_parser("resume", help="接手方精简入口（默认 md；--write DIR 写入 DIR/.acc/resume.md）")
+    x.add_argument("--work", required=True); x.add_argument("--format", default="md", choices=["md", "json"])
+    x.add_argument("--write", default=None, help="项目目录；写入 <dir>/.acc/resume.md")
+    x.set_defaults(func=cmd_resume)
+
+    x = sub.add_parser("snapshot", help="被动记录工作区快照（不要求执行方配合）")
+    x.add_argument("--work", required=True); x.add_argument("--path", required=True); x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_snapshot)
 
     x = sub.add_parser("events", help="查看事件日志"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_events)
 

@@ -1,7 +1,7 @@
 # 项目路线图
 
-> 状态：初稿（2026-12-20 按 DEC-009～DEC-012 修订）。阶段以可验证能力为准，不预设日历日期。
-> 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 改为一片纵向薄片（TRAE CLI ACP / 豆包 CLI → 交接包 → 续接），去掉“任务拆解”。
+> 状态：初稿（2026-12-20 按 DEC-009～DEC-012、DEC-016～DEC-019 修订）。阶段以可验证能力为准，不预设日历日期。
+> 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
 
 ## Phase 0：产品定义与架构验证
 
@@ -22,32 +22,35 @@
 
 ## Phase 1：协调闭环纵向薄片 + Agent 面最小入口（V0.1，免费套餐基线）
 
-目标：在**所有 Agent 都是免费套餐**的前提下，一到两个真实场景里证明“交接包让接手者少干活”。不做任务拆解，不追求全自动控制所有外部 Agent。
+目标：在**所有 Agent 都是免费套餐**的前提下，一到两个真实场景里证明“交接包让接手者少干活、且 ACC 全流程净开销更低”。不做任务拆解，不追求全自动控制所有外部 Agent。
+
+> v0.1 原型已覆盖的确定性部分（`prototype/`，Python 标准库 + SQLite）：工作项/Agent/Session/Attempt 登记（能力默认 unknown）、fence、Handoff 包（含 entry_commit/next_action/verify_cmd）、`work accept/reject`、`artifact verify`、结构化小步进度、配额感知 route、`acc resume` 与 `.acc/resume.md`、被动 `acc snapshot`、Intent 幂等账本，10 个端到端测试。尚未覆盖：真实宿主 Adapter、MCP 壳、自动失效信号、工作台 UI、完整事件溯源。
 
 **协调系统面**
-- [ ] 工作项与目标登记（Project / Task）。
-- [ ] Agent 注册与四级能力声明（observe / steer / resume / replace），标注套餐类型（默认 Free）。
-- [ ] Quota Ledger v0：记录额度/重置窗口/耗尽事件（可得的情况下）。
+- [x] 工作项与目标登记（Project / Task）。
+- [x] Agent 注册与四级能力声明（默认 unknown；提供 `agent capabilities` 声明接口，真实 Adapter 验证待做）。
+- [x] 配额/可用性状态 v0（`agent quota`：unknown/available/exhausted/wait_for_reset/disabled + 重置时间；自动额度台账待做）。
 - [ ] Codex CLI Adapter（免费；`codex-acp` 或 App Server）：新建 / 续接 / 取消 / 换模型 / 限额读取。
 - [ ] 豆包 CLI Adapter（若免费账号可用）：列出 / 续接 / 新会话 / 指定模型。
-- [ ] Session（Managed / External）登记与 Attempt 记录（含 fence）。
-- [ ] Handoff 包 v0：结构化 JSON + 可粘贴 Markdown（裁剪 ACH 的 state-manifest），含 Artifact 引用，遵守体量预算。
-- [ ] 显式信号驱动的失效检测与异常分类（进程退出、协议报错、额度耗尽）。
-- [ ] Resource Router v0：同会话换模型 → 同 Agent 新会话 → 换 Agent → wait_for_reset → 人工桥接。
-- [ ] 事件记录与状态追踪（事件日志为真相源）。
-- [ ] 人工桥接执行（External Session 的默认路径）。
-- [ ] Effect/Intent 账本 v0（有副作用动作先登记、outcome 未知不重试）。
+- [x] Session（Managed / External）登记与 Attempt 记录（含 fence）。
+- [x] Handoff 包 v0：结构化 JSON + 可粘贴 Markdown + 精简 `resume` 入口；含 entry_commit / next_action / verify_cmd。
+- [x] 显式信号驱动的失效检测与异常分类（进程退出、协议报错、额度耗尽；目前靠用户/宿主显式上报）。
+- [x] Resource Router v0：同会话换模型 → 同 Agent 新会话 → 换 Agent → wait_for_reset → 人工桥接；按 quota_state 过滤。
+- [x] 事件记录与状态追踪（事件日志为真相源；v0.1 仍非完整事件溯源重放）。
+- [x] 人工桥接执行（External Session 的默认路径）。
+- [x] Effect/Intent 账本 v0（有副作用动作先登记、outcome 未知不重试）。
+- [x] 验收闭环：`work accept / work reject`、handoff verify 约束、artifact registered/verified/rejected。
 - [ ] 基础工作台：项目、工作项、会话、交接、事件视图。
 
 **Agent 面（Embedded，零额外 Token；单内核、双入口）**
 - [ ] 工具 schema 单一来源：一份 JSON schema 生成 `acc` CLI 子命令与 MCP tools（候选见 ARCHITECTURE §3.4）。
-- [ ] Agent Skill（SKILL.md + 脚本，默认入口）：教宿主 Agent（豆包 CLI / TRAE / Codex 等）何时想到 ACC、调用哪条 `acc` 命令、如何查询状态、生成交接包、发起续接、在检查点推送状态。
+- [x] Agent Skill（SKILL.md + 脚本，默认入口）：教宿主 Agent（豆包 CLI / TRAE / Codex 等）何时想到 ACC、调用哪条 `acc` 命令、如何查询状态、生成交接包、发起续接、在检查点推送状态（v0.1 原型已提供 SKILL 文本；真实宿主装载验证待做）。
 - [ ] MCP Server v0（结构化入口）：暴露同一组工具，可接入豆包工作「自定义连接器」。
-- [ ] 推送型通道 v0：宿主 Agent 主动写入 checkpoint（标注为“Agent 自述”）。
+- [ ] 推送型通道 v0：宿主 Agent 主动写入 checkpoint（v0.1 已有 `attempt progress --done/--next/--blocked` 的结构化原型；自动/宿主集成待做）。
 - [ ] 记忆 v0：目标、约束、决策、交接摘要；区分事实 / 自述 / 推断 / 未知。
 - [ ] 明确不做：自建 LLM 循环 / 接付费 API 模型（DEC-017）。
 
-**指标（V0.1 即埋点）**：重复劳动率、误接管率、交接包追问数、额度耗尽后的平均恢复耗时。
+**指标（V0.1 即埋点）**：首次有效修改成本（接手到第一次有效文件修改的耗时/额度）、ACC 净开销、重复劳动率、误接管率、交接包追问数、额度耗尽后的平均恢复耗时。按 DEC-018，先只在一个真实接续场景 + 一组人工对照里采集最小指标，不做全量基准。
 
 退出条件：免费套餐下至少一个真实项目的工作项可从一次失效（如进程退出或额度耗尽）恢复，经交接包续接到另一会话或另一 Agent；Agent 面可通过 Skill 或 MCP 被至少一个宿主 Agent 调用并给出正确的状态与续接建议。
 

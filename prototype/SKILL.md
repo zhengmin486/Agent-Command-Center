@@ -1,11 +1,11 @@
 ---
 name: agent-command-center
-description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“登记一下这个工作”“这个会话挂了，帮我接手”时使用本技能，通过本地 `acc` CLI 读写状态。不要凭空编造状态。
+description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”时使用本技能，通过本地 `acc` CLI 读写状态。不要凭空编造状态。
 ---
 
-# Agent Command Center（ACC v0）
+# Agent Command Center（ACC v0.1）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收；不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令、把结果用人话讲清楚。
 
 ## 位置与数据库
@@ -15,30 +15,43 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 
 ## 铁律
 
-1. **先查再答**：任何关于进度、状态、谁在做什么的回答，必须先运行 `acc status` / `acc events` / `acc handoff show`，不得凭记忆或猜测。
-2. **区分来源**：`attempt progress` 记录的是“Agent 自述”，`artifact` 是“已登记事实”，交接包里的“ACC 推断”只是推断。引用时保留标签。
-3. **不越级接管**：只有 `acc route` 给出路径、用户确认后，才 `handoff prepare → deliver`。不要自行假设某会话可以恢复。
-4. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
-5. **不改写历史**：只追加事件，不直接改数据库，不删除记录。
+1. **先查再答**：任何关于进度、状态、谁在做什么的回答，必须先运行 `acc status --work <W>` / `acc resume --work <W>` / `acc events`，不得凭记忆或猜测。
+2. **区分来源**：
+   - `attempt progress` 是 Agent 自述（未核实）；
+   - `attempt artifact` 只是“已登记”，不等于已核验；只有 `acc artifact verify` 之后才是“已核验”（且只代表该核验人当时的判断）；
+   - 交接包里的“ACC 推断”只是推断，“未知”照实引用，不要补全。
+3. **接手先拿精简入口**：接手方第一步只运行 `acc resume --work <W>`（或读仓库里的 `.acc/resume.md`），不要先通读事件日志或整个仓库；需要细节再 `handoff show`。
+4. **不越级接管**：只有 `acc route` 给出路径、用户确认后，才 `handoff prepare → deliver`。不要自行假设某会话可以恢复。
+5. **验收有权限**：`work accept` / `work reject` / `handoff verify` 只能由工作项登记的 reviewer（或未指定 reviewer 时 role=reviewer/both 的 Agent）执行，且不能由交付该 Attempt 的执行者自验。
+6. **副作用先登记**：push、部署、发消息、下单这类动作，执行前 `acc intent record --idem-key ...`，执行后 `acc intent settle --outcome succeeded|failed|unknown`；`unknown` 时**不要自动重试**，提醒用户人工核对。
+7. **成本纪律（DEC-018）**：不要每个小动作都调 ACC。默认由协调层被动快照（`acc snapshot`）；执行方只在**小里程碑**顺手留一行 `attempt progress`（`--done/--next/--blocked`），优先与正常工程习惯（如小步 git commit）重叠。不要搬运完整 transcript，不要全量重放事件日志。
+8. **不改写历史**：只追加事件，不直接改数据库，不删除记录。
 
 ## 命令速查
 
 | 场景 | 命令 |
 |---|---|
 | 总览 / 单个工作项 | `acc status` / `acc status --work W-1` |
-| 登记 Agent | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both` |
+| 登记 Agent（能力默认 unknown） | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both` |
+| 验证后声明能力 | `acc agent capabilities --id <id> --capabilities observe,resume --note "经…验证"` |
+| 更新配额状态 | `acc agent quota --id <id> --state available\|exhausted\|wait_for_reset\|disabled --reset-at "2026-12-21T00:00:00+08:00"` |
 | 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao` |
 | 登记会话（用户自开的 External） | `acc session register --agent <id> --title "..." --managed-by user` |
 | 开始一次尝试（拿到 Attempt 与 fence） | `acc attempt start --work W-1 --session S-1` |
-| 记录进度（自述） | `acc attempt progress --attempt A-1 --fence 1 --note "..."` |
-| 登记产物（事实） | `acc attempt artifact --attempt A-1 --fence 1 --kind file --locator <路径> --desc "..."` |
+| 记录小步进度（自述） | `acc attempt progress --attempt A-1 --fence 1 --done "..." --next "..." --blocked "..."` |
+| 登记产物（事实，但仅登记） | `acc attempt artifact --attempt A-1 --fence 1 --kind file --locator <路径> --desc "..."` |
+| 核验产物 | `acc artifact verify --id ART-1 --by doubao --note "核对内容与依据"`（或 `--status rejected`） |
+| 被动快照工作区（协调层付费） | `acc snapshot --work W-1 --path <目录> --note "..."` |
 | 登记显式失效（如额度耗尽） | `acc attempt fail --attempt A-1 --fence 1 --reason quota_exhausted --detail "原文提示"` |
-| 路由建议 | `acc route --work W-1` |
-| 生成交接包 | `acc handoff prepare --work W-1 --from-attempt A-1 --to-agent <接手者> [--next ..] [--unknown ..] [--do-not-redo ..]` |
-| 查看交接包 | `acc handoff show --id H-1 --format md`（或 `--format json`） |
+| 路由建议（含配额可用性） | `acc route --work W-1` |
+| 生成交接包 | `acc handoff prepare --work W-1 --from-attempt A-1 --to-agent <接手者> [--entry-commit <sha>] [--next-action "..."] [--verify-cmd "..."] [--next ..] [--unknown ..] [--do-not-redo ..]` |
+| 查看完整交接包 | `acc handoff show --id H-1 --format md`（或 `--format json`） |
+| **接手方精简入口** | `acc resume --work W-1`（默认 md；`--format json`；`--write <项目目录>` 写入 `<目录>/.acc/resume.md`） |
 | 接手者收件箱 | `acc inbox --agent workbuddy-2` |
-| 投递 / 确认 / 验收 | `acc handoff deliver --id H-1 --to-attempt A-2` → `acc handoff ack --id H-1 --attempt A-2 --fence 2 --note "我理解：…"` → `acc handoff verify --id H-1 --agent doubao --note "…"` |
+| 投递 / 确认 | `acc handoff deliver --id H-1 --to-attempt A-2` → `acc handoff ack --id H-1 --attempt A-2 --fence 2 --note "我理解：…"` |
 | 完成尝试（自述） | `acc attempt complete --attempt A-2 --fence 2 --summary "..."` |
+| 验收通过 / 退回 | `acc work accept --work W-1 --agent doubao --note "..."` / `acc work reject --work W-1 --agent doubao --note "差在哪里"` |
+| 验收交接包（等价路径） | `acc handoff verify --id H-1 --agent doubao --note "..."`（要求接手 Attempt 已 delivered、工作项 in_review、验收人合格） |
 | 事件日志 | `acc events --work W-1` |
 
 ### 失效原因（`--reason`）
@@ -50,23 +63,28 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 ### A. 用户说“WorkBuddy-1 额度用完了 / 它那边提示今日额度已用完”
 
 1. `acc status --work <W>` 确认当前 Attempt 与 fence。
-2. `acc attempt fail --attempt <A> --fence <f> --reason quota_exhausted --detail "<用户贴回的原文>"`
-3. `acc route --work <W>` 把路径选项讲给用户，让用户选（换 Agent / 等重置 / 人工桥接）。
-4. 若选换 Agent：`acc handoff prepare ... --to-agent <接手者>`，用 `acc handoff show --id <H> --format md` 取出 Markdown 交给用户粘贴，或投递给接手者。
+2. `acc attempt fail --attempt <A> --fence <f> --reason quota_exhausted --detail "<用户贴回的原文>"`。
+3. `acc agent quota --id workbuddy-1 --state exhausted --reset-at "<已知重置时间或省略>"`。
+4. `acc route --work <W>` 把配额感知的路径讲给用户选（同 Agent 新会话 / 换 Agent / 等待重置 / 人工桥接）。
+5. 若换 Agent：`acc handoff prepare ... --to-agent <接手者> --entry-commit <sha> --next-action "..." --verify-cmd "..."`。
+6. 需要仓库可见入口时：`acc resume --work <W> --write <项目目录>`，生成 `<项目目录>/.acc/resume.md`（建议项目 `AGENTS.md` 写一句“接手前先读 `.acc/resume.md`”）。
 
-### B. 你是接手者（如 WorkBuddy-2）
+### B. 你是接手者（知道 ACC，主动来拉取）
 
-1. `acc inbox --agent <你>` → `acc handoff show --id <H> --format md`
-2. 开自己的会话：`acc session register --agent <你> ...`，`acc attempt start --work <W> --session <S>`
-3. `acc handoff ack --id <H> --attempt <A> --fence <f> --note "我理解：<一句话复述>"`
-4. 只做“建议下一步”里的事；不重复“不要重复做”里的内容；新产物用 `acc attempt artifact` 登记。
-5. `acc attempt complete --attempt <A> --fence <f> --summary "..."`，等待验收人 `acc handoff verify`。
+1. `acc resume --work <W>`（一条命令；若仓库已有 `.acc/resume.md` 也可直接读它）→ 按 `next_action` / `verify_cmd` 开工。
+2. `acc session register --agent <你> ...` → `acc attempt start --work <W> --session <S>`。
+3. 若已有交接包：`acc handoff ack --id <H> --attempt <A> --fence <f> --note "我理解：<一句话复述>"`。
+4. 每个小里程碑后顺手记录：`acc attempt progress --attempt <A> --fence <f> --done "..." --next "..."`，新产物用 `acc attempt artifact` 登记。
+5. `acc attempt complete --attempt <A> --fence <f> --summary "..."`，等待验收人 `acc work accept/reject`（或 `handoff verify`）。
 
 ### C. 你是验收人（豆包，`doubao`）
 
-核对产物与验收标准 → `acc handoff verify --id <H> --agent doubao --note "核对结论"`；若不通过，记录差额并让接手者补（不要直接 verify）。
+1. 对关键产物运行 `acc artifact verify --id <ART> --by doubao --note "核对依据"`（不是每个产物都必须核验，挑关键项）。
+2. 通过：`acc work accept --work <W> --agent doubao --note "核对结论"`（若该工作项有已确认的交接包，会自动置 verified）。
+3. 不通过：`acc work reject --work <W> --agent doubao --note "缺什么/哪里不符"`，工作项回到 open，由下一 Attempt 补齐。
 
 ## 免费套餐下的约定（DEC-016）
 
-- 所有 Agent 默认 `plan=free`；**不要建议用户开通付费/企业套餐**来“解决问题”，优先走换 Agent、等额度重置（`wait_for_reset`，豆包工作签到额度按日重置）或人工桥接。
+- 所有 Agent 默认 `plan=free`；**不要建议用户开通付费/企业套餐**来“解决问题”，优先走换 Agent、等额度重置（`wait_for_reset`）或人工桥接。
+- Agent 一般**无法知道自己的剩余额度**：不要要求它判断“还能不能用”，只要求在小里程碑留痕；停止/额度耗尽由外部信号（用户反馈、Managed 适配器退出码）触发。
 - 本技能不调用任何模型 API，不产生额外 Token；你只做理解与表达，状态一律来自 `acc` 命令。
