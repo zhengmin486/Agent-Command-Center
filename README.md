@@ -15,7 +15,8 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.5：PC 本地桌面执行器 + 移动审批桥 + MCP 壳 + Node / 审批 / 唤醒薄片](prototype/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
+- [原型 ACC v0.6：常开部署（云主机 Core + Sora Node 主动出站 mTLS）+ PC 本地桌面执行器 + 移动审批桥 + MCP 壳 + Node / 审批 / 唤醒薄片](prototype/README.md)
+- [v0.6 常开部署指南（云主机 Core / Sora Node / TLS 与配对 / 进程守护）](deploy/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
 - [首次真实试用（2026-12-20）：demo-project 多平台改造试用与总结](trials/demo-project-2026-12-20/README.md)（ACC v0 协调豆包 + 两个 WorkBuddy 的离线验收；含发现的问题与 v0 缺口）
 - [v0.3 试运行（2026-12-21）：远程 MCP 链路 + WorkBuddy 每日签到](trials/workbuddy-checkin-2026-12-21/README.md)（本机回环 Supergateway + `acc_host.py` 走通创建工作项/审批/验收；**WorkBuddy 实际未签到成功**，界面文案不代表到账）
 - [ACC v0 首次试用评估报告](docs/ACC_V0_TRIAL_ASSESSMENT_2026-12-20.md)（评估 ACC 是否真正发挥跨 Agent 协调与接续作用）
@@ -41,6 +42,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v0.3 MCP 入口（DEC-021 已落地部分）**：`acc_mcp.py` 用官方 MCP Python SDK 暴露 10 个窄工具，`acc_host.py` 用官方 MCP Client 走 Streamable HTTP + Bearer token；Supergateway（MIT）负责 stdio ↔ Streamable HTTP、API Key 与工具白名单。目前只在本机回环验证；Tailscale/Headscale/frp、真实手机宿主、Sora Node 出站连接与设备配对仍后置。
 - **v0.4 移动审批桥（DEC-022）**：`acc bridge serve` 提供本机 H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>` 链接。GET 只展示，POST 才由本人批准/拒绝，复用 CLI 同一审批内核；链接只在本机 CLI 签发、不加入 MCP 工具。默认 127.0.0.1，局域网需显式 `--host 0.0.0.0`；设备配对、TLS、公网 relay 仍后置。
 - **v0.5 PC 本地桌面执行器（DEC-023 / DEC-024 / DEC-025）**：不模拟、不绕过豆包宿主设备权限弹窗；改为 PC 上一次性 `executor enroll --confirm-pc` 授权 ACC 本地执行器。桌面授权按**一次任务**申请（`approval request --action desktop.task --payload '{"task":"...","actions":[...],"max_actions":N}'`），默认用**会话审批**：Agent 发 `approval ask` 的授权请求，用户文字回复「批准/拒绝」，Agent 用 `approval reply` 记账（via=chat）。批准后任务内白名单动作由 `acc executor act --approval AP-x --action desktop.* --payload ...` 排队，`executor serve` 自动执行，任务授权不因单个动作被消费；任务可 `approval close` 提前关闭、默认 30 分钟过期、达到动作上限自动关闭。白名单仅 screenshot/click/type_text/press_key，不执行任意 shell，复用 pywinauto/Pillow/pywin32。
+- **v0.6 常开部署架构（DEC-027）**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继，私有 CA、一次性配对码、客户端证书指纹与撤销，SQLite 仍是唯一真相源）；Sora Node 运行 `acc node agent` 主动出站心跳/轮询/回传，不监听入站端口；远程桌面动作仍受 `desktop.task` 任务级批准、白名单、上限与有效期约束；`acc_supervise.py` 负责崩溃重启。已通过 Pinggy raw TCP 临时隧道完成跨云主机↔Sora 实测（配对、心跳、远程截图、自动关闭、杀进程自动重启重连、撤销 401）；生产固定入口建议 Tailscale/Headscale 或 frp，移动端 UI 仍待后续。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import ssl
+import shutil
+import re
+import http.client
 import os
 import socket
 import sqlite3
@@ -796,6 +800,178 @@ class TestLocalAgentDiscovery(AccTestCase):
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.registered'").fetchone()[0], reg_before)
         conn.close()
+
+
+@unittest.skipUnless(shutil.which("openssl"), "v0.6 测试需要系统 openssl")
+class TestAlwaysOnDeployment(AccTestCase):
+    def _free_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def test_core_node_mtls_pair_dispatch_and_revoke(self):
+        tls_dir = Path(self.tmp.name) / "tls"
+        out = self.run_acc("core", "init-tls", "--tls-dir", str(tls_dir), "--san", "DNS:localhost")
+        self.assertIn("Core TLS 已生成", out)
+        ca_path = tls_dir / "ca.crt"
+        self.assertTrue(ca_path.exists())
+        port = self._free_port()
+        proc = subprocess.Popen(
+            [sys.executable, ACC, "core", "serve", "--host", "127.0.0.1", "--port", str(port),
+             "--tls-dir", str(tls_dir)],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+        )
+        try:
+            # 等待 Core HTTPS 就绪（用私有 CA 校验服务器证书）
+            health_ctx = ssl.create_default_context(cafile=str(ca_path))
+            deadline = time.time() + 10
+            last_err = None
+            while time.time() < deadline:
+                try:
+                    c = http.client.HTTPSConnection("localhost", port, context=health_ctx, timeout=1)
+                    c.request("GET", "/v1/health")
+                    r = c.getresponse()
+                    body = json.loads(r.read().decode("utf-8"))
+                    c.close()
+                    if r.status == 200 and body.get("service") == "acc-core":
+                        break
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                if proc.poll() is not None:
+                    self.fail("Core 进程提前退出：" + (proc.stdout.read() if proc.stdout else ""))
+                time.sleep(0.15)
+            else:
+                self.fail(f"Core 未就绪：{last_err}")
+
+            # 无客户端证书访问 /v1/node/me 必须 401（mTLS 强制）
+            c = http.client.HTTPSConnection("localhost", port, context=health_ctx, timeout=5)
+            c.request("GET", "/v1/node/me")
+            r = c.getresponse()
+            self.assertEqual(r.status, 401)
+            self.assertIn("mTLS", r.read().decode("utf-8"))
+            c.close()
+
+            # Core 生成一次性配对码，Node 用 --confirm-pc 换证书
+            pc = json.loads(self.run_acc(
+                "core", "pair-code", "--node", "sora", "--name", "SORA", "--platform", "windows",
+                "--ttl", "120", "--format", "json",
+            ))
+            state_dir = Path(self.tmp.name) / "node-state"
+            out = self.run_acc(
+                "node", "pair", "--core", f"https://localhost:{port}", "--ca-cert", str(ca_path),
+                "--node", "sora", "--pair-code", pc["pair_code"], "--state-dir", str(state_dir),
+                "--name", "SORA", "--platform", "linux", "--confirm-pc",
+            )
+            self.assertIn("已完成 mTLS 配对", out)
+            # 配对码只能使用一次
+            reused = self.run_acc(
+                "node", "pair", "--core", f"https://localhost:{port}", "--ca-cert", str(ca_path),
+                "--node", "sora", "--pair-code", pc["pair_code"], "--state-dir", str(state_dir),
+                "--confirm-pc", expect=1,
+            )
+            self.assertIn("配对失败", reused)
+            # 不带 --confirm-pc 不允许配对
+            pc2 = json.loads(self.run_acc(
+                "core", "pair-code", "--node", "sora", "--ttl", "120", "--format", "json",
+            ))
+            no_confirm = self.run_acc(
+                "node", "pair", "--core", f"https://localhost:{port}", "--ca-cert", str(ca_path),
+                "--node", "sora", "--pair-code", pc2["pair_code"], "--state-dir", str(state_dir), expect=1,
+            )
+            self.assertIn("--confirm-pc", no_confirm)
+
+            st = json.loads(self.run_acc("node", "remote-status", "--state-dir", str(state_dir)))
+            self.assertTrue(st["executor_enrolled"])
+            self.assertTrue(st["confirm_pc"])
+
+            # Node agent --once 心跳（不执行动作，验证 CLI 端到端）
+            out = self.run_acc(
+                "node", "agent", "--state-dir", str(state_dir),
+                "--workdir", str(Path(self.tmp.name) / "out"), "--once", "--interval", "0.1",
+            )
+            self.assertIn("mTLS 连通 Core", out)
+
+            # 在 Core 侧创建桌面任务授权并排队动作
+            self.run_acc("agent", "add", "--id", "workbuddy", "--name", "WorkBuddy")
+            self.run_acc("work", "create", "--title", "remote desktop test")
+            ap_out = self.run_acc(
+                "approval", "request", "--work", "W-1", "--agent", "workbuddy",
+                "--requested-by", "workbuddy", "--action", "desktop.task", "--scope", "sora:desktop",
+                "--payload", json.dumps({
+                    "task": "mTLS 远程白名单动作测试", "actions": ["desktop.screenshot"], "max_actions": 1,
+                }, ensure_ascii=False),
+            )
+            ap = re.search(r"AP-\d+", ap_out).group(0)
+            fp = re.search(r"fingerprint=([0-9a-f]+)", ap_out).group(1)
+            self.run_acc("approval", "decide", "--id", ap, "--decision", "approve",
+                         "--by", "user", "--fingerprint", fp)
+            run = json.loads(self.run_acc(
+                "executor", "act", "--approval", ap, "--action", "desktop.screenshot",
+                "--payload", "{}", "--format", "json",
+            ))
+            run_id = run["run_id"]
+
+            # 模拟 Node 用 mTLS 证书轮询并回传结果（避免测试依赖真实桌面）
+            nctx = ssl.create_default_context(cafile=str(state_dir / "ca.crt"))
+            nctx.load_cert_chain(str(state_dir / "client.crt"), str(state_dir / "client.key"))
+
+            def call(method, path, body=None):
+                c2 = http.client.HTTPSConnection("localhost", port, context=nctx, timeout=5)
+                data = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
+                c2.request(method, path, body=data, headers={"Content-Type": "application/json"})
+                r2 = c2.getresponse()
+                obj = json.loads(r2.read().decode("utf-8"))
+                status = r2.status
+                c2.close()
+                return status, obj
+
+            status, poll = call("POST", "/v1/node/poll", {})
+            self.assertEqual(status, 200)
+            self.assertEqual(len(poll["jobs"]), 1)
+            job = poll["jobs"][0]
+            self.assertEqual(job["run_id"], run_id)
+            self.assertEqual(job["action"], "desktop.screenshot")
+            self.assertEqual(job["allowed_actions"], ["desktop.screenshot"])
+
+            status, res = call("POST", f"/v1/node/jobs/{run_id}/result", {
+                "status": "succeeded", "result": {"width": 1, "height": 1},
+                "output_path": "/tmp/fake-screenshot.png",
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(res["status"], "succeeded")
+            # 重复回传幂等
+            status, dup = call("POST", f"/v1/node/jobs/{run_id}/result", {"status": "succeeded"})
+            self.assertEqual(status, 200)
+            self.assertTrue(dup.get("duplicate"))
+
+            conn = sqlite3.connect(self.db)
+            conn.row_factory = sqlite3.Row
+            run_row = conn.execute("SELECT * FROM executor_runs WHERE id=?", (run_id,)).fetchone()
+            self.assertEqual(run_row["status"], "succeeded")
+            self.assertIn('"width": 1', run_row["result"])
+            ap_row = conn.execute("SELECT * FROM approvals WHERE id=?", (ap,)).fetchone()
+            self.assertIsNotNone(ap_row["task_closed_at"])  # max_actions=1 自动关闭
+            ev_types = {r["type"] for r in conn.execute("SELECT type FROM events").fetchall()}
+            for t in ("node.paired", "executor.enrolled", "node.heartbeat",
+                      "executor.queued", "executor.dispatched", "executor.executed", "approval.task_closed"):
+                self.assertIn(t, ev_types)
+            conn.close()
+
+            # 撤销后 mTLS 证书立即失效
+            self.run_acc("core", "revoke", "--node", "sora")
+            err = self.run_acc("node", "remote-status", "--state-dir", str(state_dir), expect=1)
+            self.assertIn("401", err)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
 
 
 class TestMigration(AccTestCase):

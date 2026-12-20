@@ -1,6 +1,6 @@
 # 项目路线图
 
-> 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021 修订）。阶段以可验证能力为准，不预设日历日期。
+> 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
 
 ## Phase 0：产品定义与架构验证
@@ -72,7 +72,7 @@
 - [ ] 预留：获得 TRAE 企业旗舰版权限后再启用 `traecli acp serve` 的 ACP 适配。
 - [ ] Agent 面对等协议：A2A Server（Agent Card）评估与实现（预留）。
 - [x] v0.2 远程薄片（本地）：`node` 登记/心跳/绑定；`approval` 请求/决定（动作指纹、角色/风险/过期约束、一次性消费）；`wake` 计划与用户配置命令的本地执行；`resume`/`status` 展示待审批。
-- [ ] Sora Node 主动出站连接与 ACC Core / 自建 relay（无入站端口；TLS/mTLS 与设备配对）。
+- [x] v0.6 常开部署架构（DEC-027）：云主机 ACC Core（HTTPS + mTLS 中继 + 配对码/客户端证书/撤销）+ Sora Node 主动出站（`acc node agent`，无入站端口）+ `desktop.task` 白名单远程执行 + `acc_supervise.py` 进程守护；已跨云主机↔Sora 通过 Pinggy raw TCP 隧道实测配对/心跳/远程截图/自动关闭/杀进程自动重启重连/撤销 401；Tailscale/Headscale/frp 固定入口与移动端 UI 仍待后续。
 - [x] v0.3 手机宿主远程入口原型：Supergateway（MIT）把 MCP stdio 转成 Streamable HTTP + API Key + 工具白名单，`acc_host.py`（官方 MCP Client）作为手机宿主/云主机 Agent 替身；已在本机 `127.0.0.1:8765` 验证 `tools/status`，待真实私有网络与真实宿主装载验证。
 - [x] v0.4 移动审批桥原型：`acc bridge serve` 本机 HTTP H5 审批页 + `acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>` 链接；GET 只展示、POST 由本人决定，复用 CLI 同一审批内核；已在本机 HTTP 客户端验证签名/单次/指纹/过期；尚未做设备配对、TLS、公网 relay 与真实手机宿主装载。
 - [x] v0.5 会话审批（默认授权流程）：`acc approval ask --id AP-6` 生成给用户看的【ACC 授权请求】，用户在会话中文字回复「批准」或「拒绝」，Agent 用 `acc approval reply --reply <原话> --fingerprint <fp>` 记账（`decided_by=user`、`via=chat`、用户原话写入 decision_note）；只接受明确批准/拒绝，含糊回复保持 pending；不再依赖手机点链接或公网隧道。

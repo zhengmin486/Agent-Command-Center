@@ -1,0 +1,24 @@
+[Unit]
+Description=ACC v0.6 Core relay (HTTPS + mTLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 改成实际部署用户与仓库路径
+User=acc
+Group=acc
+WorkingDirectory=/opt/Agent-Command-Center
+Environment=ACC_DB=/home/acc/.acc/acc.db
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 prototype/acc.py core serve --host 127.0.0.1 --port 8787 --tls-dir /home/acc/.acc/core/tls
+Restart=always
+RestartSec=3
+# 可选加固：仅允许读取/写入 ACC 数据目录与仓库
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/home/acc/.acc /opt/Agent-Command-Center
+
+[Install]
+WantedBy=multi-user.target

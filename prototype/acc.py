@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.5 —— 最小可用的 Agent 协调内核（Node / Approval / Wake + 移动审批桥 + PC 本地桌面执行器）。
+"""ACC v0.6 —— 常开部署版：在 v0.5 内核上增加云主机 Core 常驻中继 + Sora Node 主动出站连接。
 
 设计要点（对应 docs/DECISIONS.md）：
 - 确定性内核 + 零 LLM：不含任何模型调用，不含付费 API Key（DEC-016 / DEC-017）。
@@ -13,6 +13,9 @@
 - v0.5 桌面授权按任务生效：`approval request --action desktop.task` 绑定任务策略（允许动作 / 上限 / 有效期），
   用户批准一次即可覆盖整个任务；任务内动作用 `executor act --approval AP-x` 排队，由执行器校验白名单、
   策略与上限后自动执行；任务结束用 `approval close --id AP-x` 关闭，到期或达到上限自动失效。
+- v0.6 常开部署：`acc core serve` 在云主机常驻 HTTPS + mTLS 中继；Sora Node 用一次性配对码
+  换客户端证书后主动出站连接（不监听入站端口），通过心跳/轮询拉取 Core 上已批准的白名单动作并回传结果。
+  Core 仍是唯一真相源；`acc_supervise.py` 提供跨平台进程守护，部署脚本见 deploy/。
 """
 from __future__ import annotations
 
@@ -215,12 +218,32 @@ CREATE TABLE IF NOT EXISTS executor_runs (
   node_id TEXT,
   action TEXT NOT NULL,
   payload TEXT,
-  status TEXT DEFAULT 'running',           -- running / succeeded / failed
+  status TEXT DEFAULT 'running',           -- queued / running / succeeded / failed
   result TEXT,
   error TEXT,
   output_path TEXT,
   started_at TEXT,
   ended_at TEXT
+);
+CREATE TABLE IF NOT EXISTS node_pair_codes (
+  code_hash TEXT PRIMARY KEY,              -- sha256(code)；不保存明文配对码
+  node_id TEXT NOT NULL,
+  node_name TEXT,
+  platform TEXT,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS node_credentials (
+  node_id TEXT PRIMARY KEY,
+  cert_pem TEXT NOT NULL,
+  cert_sha256 TEXT NOT NULL,               -- 客户端证书 DER 的 sha256；用于撤销与严格绑定
+  status TEXT DEFAULT 'active',            -- active / revoked
+  confirm_pc INTEGER DEFAULT 0,
+  paired_at TEXT,
+  last_seen_at TEXT,
+  last_ip TEXT,
+  note TEXT
 );
 """
 
@@ -287,9 +310,10 @@ def ensure_columns(conn: sqlite3.Connection):
 def connect() -> sqlite3.Connection:
     p = db_path()
     Path(p).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(p)
+    conn = sqlite3.connect(p, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 15000")
     conn.executescript(SCHEMA)
     ensure_columns(conn)
     return conn
@@ -3044,11 +3068,55 @@ def cmd_status(args):
 
 
 # --------------------------------------------------------------------------- #
+# v0.6 常开部署命令入口（实现分别在 acc_core.py / acc_node_agent.py）
+# --------------------------------------------------------------------------- #
+
+
+def _import_v06(module: str):
+    import importlib
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    return importlib.import_module(module)
+
+
+def cmd_core_init_tls(args):
+    _import_v06("acc_core").cmd_core_init_tls(args)
+
+
+def cmd_core_pair_code(args):
+    _import_v06("acc_core").cmd_core_pair_code(args)
+
+
+def cmd_core_serve(args):
+    _import_v06("acc_core").cmd_core_serve(args)
+
+
+def cmd_core_status(args):
+    _import_v06("acc_core").cmd_core_status(args)
+
+
+def cmd_core_revoke(args):
+    _import_v06("acc_core").cmd_core_revoke(args)
+
+
+def cmd_node_pair(args):
+    _import_v06("acc_node_agent").cmd_node_pair(args)
+
+
+def cmd_node_agent(args):
+    _import_v06("acc_node_agent").cmd_node_agent(args)
+
+
+def cmd_node_remote_status(args):
+    _import_v06("acc_node_agent").cmd_node_remote_status(args)
+
+
+# --------------------------------------------------------------------------- #
 # 参数解析
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.5 — 最小 Agent 协调内核（Node / 审批 / 唤醒 / 移动审批桥 / PC 本地桌面执行器；确定性 / 零 LLM / 本地 SQLite）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v0.6 — 常开部署版（云主机 Core 中继 + Sora Node 主动出站 + 审批/唤醒/白名单桌面执行器；确定性 / 零 LLM / 本地 SQLite）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
@@ -3082,6 +3150,32 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--snapshot", default=None, help="从探测快照 JSON 读取（离线测试/复核；不访问本机）")
     x.set_defaults(func=cmd_agent_discover)
 
+    # core：云主机常驻 Core 中继（HTTPS + mTLS + 一次性设备配对）
+    pc = sub.add_parser("core", help="云主机常驻 ACC Core（HTTPS + mTLS 中继 / 设备配对 / 远程白名单动作下发）").add_subparsers(dest="sub", required=True)
+    x = pc.add_parser("init-tls", help="生成 Core 私有 CA 与服务器证书（自签 CA；可加 Tunnel/Tailscale/frp 域名的 SAN）")
+    x.add_argument("--tls-dir", default="~/.acc/core/tls")
+    x.add_argument("--san", action="append", default=[], help="额外 SAN，如 DNS:acc.example.com 或 IP:100.64.0.2（可重复）")
+    x.add_argument("--force", action="store_true", help="覆盖已有 CA/证书（注意：旧客户端证书将失效）")
+    x.set_defaults(func=cmd_core_init_tls)
+    x = pc.add_parser("pair-code", help="生成一次性短时设备配对码（必须在 Core 本机运行）")
+    x.add_argument("--node", required=True, help="Node id，如 sora")
+    x.add_argument("--name", default=None, help="Node 显示名（默认沿用已有 Node 或 id）")
+    x.add_argument("--platform", default="")
+    x.add_argument("--ttl", type=int, default=600, help="配对码有效期（秒），默认 600")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_core_pair_code)
+    x = pc.add_parser("serve", help="启动常驻 HTTPS+mTLS Core 中继（需配合固定 TCP 入口：Tailscale/frp/隧道）")
+    x.add_argument("--host", default="127.0.0.1")
+    x.add_argument("--port", type=int, default=8787)
+    x.add_argument("--tls-dir", default="~/.acc/core/tls")
+    x.set_defaults(func=cmd_core_serve)
+    x = pc.add_parser("status", help="查看 Core 配对凭据、在册 Node 与远程动作队列")
+    x.set_defaults(func=cmd_core_status)
+    x = pc.add_parser("revoke", help="撤销某个 Node 的客户端证书与 PC 执行器授权")
+    x.add_argument("--node", required=True)
+    x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_core_revoke)
+
     # node
     pn = sub.add_parser("node", help="执行节点（Sora / 云主机，主动出站连接的宿主）").add_subparsers(dest="sub", required=True)
     x = pn.add_parser("register"); x.add_argument("--id", required=True); x.add_argument("--name", required=True)
@@ -3096,6 +3190,25 @@ def build_parser() -> argparse.ArgumentParser:
     x.set_defaults(func=cmd_node_heartbeat)
     x = pn.add_parser("bind"); x.add_argument("--node", required=True); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_node_bind)
+    x = pn.add_parser("pair", help="用一次性配对码向 Core 换取客户端证书（PC 本机必须显式 --confirm-pc）")
+    x.add_argument("--core", required=True, help="Core 的 HTTPS 基地址，如 https://acc.example.com:8787")
+    x.add_argument("--ca-cert", required=True, help="Core 私有 CA 证书文件（用于校验服务器证书；勿关闭校验）")
+    x.add_argument("--node", required=True, help="Node id，必须与 Core 生成的配对码一致")
+    x.add_argument("--pair-code", required=True)
+    x.add_argument("--name", default="")
+    x.add_argument("--platform", default="windows")
+    x.add_argument("--state-dir", default="~/.acc/node")
+    x.add_argument("--confirm-pc", action="store_true", help="必须在 PC 本机显式确认：允许该 Node 运行白名单桌面动作")
+    x.set_defaults(func=cmd_node_pair)
+    x = pn.add_parser("agent", help="运行主动出站 Node Agent（心跳 + 轮询 + 执行白名单桌面动作；不监听入站端口）")
+    x.add_argument("--state-dir", default="~/.acc/node")
+    x.add_argument("--workdir", default="prototype/.acc-node-out", help="截图等输出目录（Node 本机）")
+    x.add_argument("--interval", type=float, default=2.0, help="心跳/轮询间隔秒数，默认 2")
+    x.add_argument("--once", action="store_true", help="只执行一轮心跳+轮询+处理任务后退出（测试/排障）")
+    x.set_defaults(func=cmd_node_agent)
+    x = pn.add_parser("remote-status", help="通过 mTLS 查询 Node 在 Core 侧的登记状态（验证连通与证书）")
+    x.add_argument("--state-dir", default="~/.acc/node")
+    x.set_defaults(func=cmd_node_remote_status)
 
     # approval
     pap = sub.add_parser("approval", help="审批中介（绑定动作指纹 / 风险 / 过期 / 审批人）").add_subparsers(dest="sub", required=True)

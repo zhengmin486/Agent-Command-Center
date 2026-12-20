@@ -200,6 +200,18 @@
 - 原因：先把“有哪些本地 Agent、装在哪、能否识别”变成可审计的数据底座，避免一开始为每个厂商写定制适配；目录 + 证据 + 幂等 upsert 成本低，失败可重复跑，也不破坏已有手工登记的能力声明。
 - 影响：`agents` 表与既有审批/唤醒/路由语义不变；新登记 Agent 在未验证前不能因为“已登记”被误认为具备 `wake`/`observe` 能力。后续 ACP/CLI adapter 可按同一 id 接入（如 `codex`、`claude-code`、`deepseek-harness`、`cursor`）。
 
+### DEC-027：v0.6 常开部署架构——云主机 Core + Sora Node 主动出站 + mTLS 配对 + 进程守护
+- 状态：Accepted（2026-12-21）
+- 背景：路线图缺口 2 要求把 ACC 从“本机回环 + 手工命令”推进到真实常开部署：云主机常驻控制方、PC 主动出站、无入站端口、设备配对与 TLS/mTLS、进程守护，并能经跨网络链路完成受控桌面动作。
+- 决定：
+  1. **单真相源 Core**：新增 `prototype/acc_core.py`，云主机 `acc core serve` 提供 HTTPS + mTLS 中继，SQLite（默认 `~/.acc/acc.db`）仍是唯一真相源；Node 不接触审批/事件数据库，只通过受限 `/v1/node/*` API 心跳、轮询与回传结果。
+  2. **TLS/mTLS 与设备配对**：`acc core init-tls` 用系统 `openssl` 生成私有 CA（强制 `CA:TRUE` 与 `keyCertSign/cRLSign`，满足 OpenSSL 3.5+ 严格校验）和带 SAN 的服务器证书；`acc core pair-code` 生成一次性 8 位配对码（TTL 30–3600 秒，只存 sha256）；`acc node pair --confirm-pc` 在 PC 本机换取客户端证书并保存；Core 存客户端证书 DER sha256，所有 `/v1/node/*` 请求强制校验证书指纹与 CN=node_id；`acc core revoke --node` 立即撤销（401）并清掉 PC 执行器授权。
+  3. **Node 主动出站**：新增 `prototype/acc_node_agent.py`；`acc node agent --interval 2` 主动轮询 Core（不监听入站端口），领取 Core 已按 `desktop.task` 策略/白名单/上限校验过的 queued 动作，在 Node 本地再次校验动作白名单、参数、允许列表与本机 `confirm_pc` 后复用 `acc_executor.execute()` 执行并回传；结果回传最多重试 3 次；收到 401/403（证书撤销）以退出码 2 退出。
+  4. **进程守护**：新增 `prototype/acc_supervise.py` 跨平台薄壳，子进程退出指数退避重启（2s→30s 上限）、日志/pid 落 `~/.acc/logs`、退出码 2 不重启；收到 SIGTERM/SIGINT 时先终止子进程再退出；提供 systemd unit 与 Windows 计划任务脚本示例（`deploy/`）。
+  5. **网络可达性策略**：生产推荐 Tailscale/Headscale MagicDNS 或 frp TCP 透传固定入口；沙箱用 Pinggy raw TCP（60 分钟租约）完成端到端验证；Core 默认只绑定 `127.0.0.1:8787`。部署与运维说明见 `deploy/README.md`。
+- 验证：2026-12-21 在云主机部署 Core + Pinggy TCP 隧道、在 Sora 部署 Node，实测 mTLS 配对、一次性配对码、心跳、远程白名单截图（`desktop.screenshot` → 1920×1080 截图回传路径）、任务授权达到上限自动关闭、Core/Node 进程被杀后 supervisor 自动重启并自动重连、`core revoke` 后 401；回归测试 `TestAlwaysOnDeployment` 覆盖无证书 401、配对、心跳、poll/result、幂等与撤销。
+- 边界：Pinggy 免费隧道不是生产入口（60 分钟、端口会变）；未在真实 Tailscale/Headscale/frp 账号上部署；桌面执行器授权仍是单 Node 模型（`executor_enrolled_node`）；结果回传为 at-most-once；移动端 UI 与真实 ACP adapter 仍属后续缺口。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

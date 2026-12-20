@@ -3,9 +3,9 @@ name: agent-command-center
 description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的工作连续性与交接，并在需要时通过 ACC 登记执行节点、发起一次性审批、在会话里向用户请求文字授权（回复「批准」或「拒绝」）、唤醒宿主机上的 Agent。当用户说“那件事到哪了 / 谁在做 / 进度如何”“WorkBuddy 免费额度用完了，换谁做”“把这个活交接给另一个 Agent”“接手某个工作”“登记一下这个工作”“这个会话挂了，帮我接手”“远程唤醒 Sora 上的 Agent / 帮我批准这次操作 / 向我请求授权”时使用本技能；本机用 `acc` CLI，远程宿主可改用 ACC 的 MCP 工具（acc_status / acc_resume / acc_approval_* / acc_wake 等）。不要凭空编造状态或用户的授权回复。
 ---
 
-# Agent Command Center（ACC v0.5）
+# Agent Command Center（ACC v0.6）
 
-ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，桌面授权按**一次任务**申请（`desktop.task`，一次任务一次会话文字批准），任务内白名单动作由本机执行器自动执行（不依赖豆包宿主的设备授权弹窗）。它不替你做规划、编码或审查。
+ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源。它只负责登记、约束、留痕、生成接手入口与验收，以及 v0.2 的 Node / 审批 / 唤醒薄片；v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥，让人可用手机打开单次签名链接批准/拒绝具体动作；v0.5 增加 PC 本地桌面执行器：PC 上一次性授权，桌面授权按**一次任务**申请（`desktop.task`，一次任务一次会话文字批准），任务内白名单动作由本机执行器自动执行（不依赖豆包宿主的设备授权弹窗）。v0.6 增加常开部署：云主机 `acc core serve`（HTTPS + mTLS 中继、配对码、客户端证书与撤销），PC 上 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），远程桌面动作仍走任务级会话批准与白名单，由 `acc_supervise.py` 守护进程。它不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令/工具、把结果用人话讲清楚。
 
 ## 本机入口、远程 MCP 入口与授权方式（会话审批 / 移动审批桥）
@@ -71,6 +71,10 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 | PC 一次性授权本地执行器（仅本机） | `acc executor enroll --node sora --confirm-pc`；撤销：`acc executor revoke`；查看：`acc executor status` |
 | 任务内动作排队 | `acc executor act --approval AP-6 --action desktop.click --payload '{"x":100,"y":200}'`；只排队，由执行器自动执行 |
 | 运行 PC 本地桌面执行器 | `acc executor serve [--once] [--workdir prototype/.acc-executor]`；自动执行已批准 `desktop.task` 下排队且通过白名单/上限/有效期校验的动作 |
+| 初始化 Core TLS / 生成配对码 | `acc core init-tls --tls-dir <dir> [--san DNS:...\|IP:...]`；`acc core pair-code --node sora --name SORA --platform windows --ttl 600` |
+| 运行/检查/撤销 Core | `acc core serve --host 127.0.0.1 --port 8787 --tls-dir <dir>`；`acc core status`；`acc core revoke --node sora` |
+| PC 配对 Node（本机确认） | `acc node pair --core https://<host:port> --ca-cert <ca.crt> --node sora --pair-code <码> --state-dir <dir> --confirm-pc`；`acc node remote-status --state-dir <dir>` |
+| 运行 Node 主动出站 Agent | `acc node agent --state-dir <dir> --workdir <dir> --interval 2`（由 `acc_supervise.py --name acc-node -- python ...` 守护） |
 | 唤醒计划 / 执行 | `acc wake --agent <id> [--work W-1]`（只计划）；`acc wake --agent <id> --work W-1 --approval AP-1 --execute`；`acc wake --list [--work W-1]` |
 | 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao` |
 | 登记会话（用户自开的 External） | `acc session register --agent <id> --title "..." --managed-by user` |
@@ -130,7 +134,7 @@ ACC 是一个**确定性的本地协调内核**：零 LLM、零 API Key、本地
 4. 只有已批准且未消费的审批才能执行：`acc wake --agent <A> --work <W> --approval <AP-id> --execute`；否则只运行 `acc wake --agent <A> --work <W>` 生成计划。
 5. 执行后看 `acc wake --list` / `acc status --work <W>`；失败或超时不会自动重试，需重新审批。
 
-> v0.2 的 Node / 心跳 / 唤醒执行在**本机数据库与本地子进程**上验证；v0.3 增加了经 Supergateway + 官方 MCP SDK 的 remote MCP 入口，但目前只在**本机回环**与 `acc_host.py` 替身上验证，没有 Tailscale/Headscale/frp 跨网络、没有真实手机 App 配对、没有远程中继，也没有 Sora Node 主动出站连接。不要向用户宣称已经能跨网络远程控制 Sora。
+> v0.2 的 Node / 心跳 / 唤醒执行在本机数据库与本地子进程上验证；v0.3 的 remote MCP 入口在本机回环与 `acc_host.py` 替身上验证；v0.6 已通过 Pinggy raw TCP 临时隧道完成云主机 Core ↔ Sora Node 的 mTLS 配对、心跳、远程白名单截图、撤销与自动重连实测（见 `deploy/README.md`）。尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口，也没有移动端 UI；Pinggy 60 分钟租约地址会变，不能作为生产入口。不要夸大可用范围。
 
 ## 免费套餐下的约定（DEC-016）
 

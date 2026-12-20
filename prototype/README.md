@@ -1,16 +1,19 @@
-# ACC v0.5 原型——会话审批 + PC 本地桌面执行器
+# ACC v0.6 原型——常开部署（云主机 Core + Sora Node 主动出站 mTLS）+ 会话审批 + PC 本地桌面执行器
 
 这是 ACC 的纵向薄片：**确定性、零 LLM、零 API Key、本地 SQLite、事件日志为真相源**。
 主线场景仍是：**豆包（验收/协调）+ WorkBuddy-1 + WorkBuddy-2 协作同一个工作项**，中途 WorkBuddy-1 免费额度耗尽，ACC 生成交接包，WorkBuddy-2 接手，豆包验收。
-v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。
+v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 + 远程宿主客户端**：用官方 MCP SDK 和 Supergateway 复用协议/传输/鉴权，不手写 JSON-RPC；v0.4 增加 **移动审批桥**：本机 HTTP 服务提供手机 H5 审批页，用 **HMAC 签名、单次、短时、绑定动作指纹** 的审批链接，让本人（user）可以在手机侧批准/拒绝具体动作，再由 Sora/PC 侧 `wake --execute` 执行；v0.5 增加 **PC 本地桌面执行器**：PC 上一次性 `executor enroll --confirm-pc` 授权后，桌面授权按**一次任务**申请（`desktop.task`：任务描述 / 允许动作 / 动作上限 / 有效期，策略绑定指纹），由本机 `executor serve` 直接操作 Windows 键鼠，不再依赖豆包宿主的设备授权弹窗。默认授权流程改为**会话审批**：Agent 在聊天里发出授权请求，用户直接文字回复「批准」或「拒绝」，不再依赖手机点链接。批准一次任务后，任务内白名单动作由 `executor act` 排队并自动执行，任务授权不因单个动作被消费。v0.6 增加 **常开部署架构**：云主机常驻 `acc core serve`（HTTPS + mTLS 中继、私有 CA、一次性配对码、客户端证书指纹与撤销），Sora Node 通过 `acc node agent` 主动出站心跳/轮询/回传（不监听入站端口），复用任务级审批与白名单执行，并由 `acc_supervise.py` 守护进程；通过 Pinggy raw TCP 隧道完成跨网络端到端实测（详见 `deploy/README.md`）。
 
-> v0.3 的“远程”目前只在 **本机回环 `127.0.0.1` + 官方 MCP Client 替身**上验证过；v0.4 的移动审批桥已在 **本机 HTTP + 浏览器/脚本客户端**上验证，并可用 `--host 0.0.0.0` 让同一局域网手机访问。尚未安装 Tailscale/Headscale/frp/cloudflared，也未验证跨公网、设备配对、TLS/mTLS/E2E；不要把局域网访问说成已经能从公网远程控制 Sora。
+> v0.3 的 MCP 远程入口只在本机回环 `127.0.0.1` + 官方 MCP Client 替身上验证过；v0.4 的移动审批桥在本机 HTTP + 浏览器/脚本客户端上验证；v0.6 的 Core↔Node 已通过 **Pinggy raw TCP 临时隧道**（60 分钟租约）完成云主机↔Sora 的 mTLS 配对、心跳、远程白名单截图、撤销与自动重连实测。尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口，也没有移动端 UI/真实宿主 App；Pinggy 免费隧道地址会变，不能当作生产入口。
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
 | `acc.py` | 内核 + CLI（单文件，Python 3 标准库，无第三方依赖；自动迁移 v0 / v0.1 旧库） |
+| `acc_core.py` | v0.6 Core 中继：HTTPS + mTLS、私有 CA/服务器证书初始化、一次性配对码、客户端证书签发/撤销、Node API（health/pair/node me/heartbeat/poll/result） |
+| `acc_node_agent.py` | v0.6 Node 主动出站：`node pair`（`--confirm-pc`）、`node agent`（心跳/轮询/本地白名单复检/执行/回传）、`node remote-status` |
+| `acc_supervise.py` | v0.6 跨平台进程守护薄壳：指数退避重启、日志/pid、退出码 2 不重启、SIGTERM 清理子进程 |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
 | `acc_mcp.py` | v0.3 MCP 壳（stdio，官方 MCP Python SDK）；把 10 个窄工具转成 `acc.py` 子命令 |
 | `acc_host.py` | v0.3 远程宿主客户端（官方 MCP Client，Streamable HTTP + Bearer token） |
@@ -18,7 +21,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `requirements-desktop.txt` | v0.5 可选桌面执行器依赖（核心 `acc.py` 仍零第三方依赖） |
 | `SKILL.md` | 给宿主 Agent（豆包 / WorkBuddy）读的技能说明：何时调用、调用哪条命令、铁律 |
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
-| `test_acc.py` | v0.2–v0.5 端到端回归测试（标准库 unittest，18 个用例；含会话审批、移动审批、本地执行器与本机 Agent 盘点/登记；真实截图用例仅 Windows 执行） |
+| `test_acc.py` | v0.2–v0.6 端到端回归测试（标准库 unittest，19 个用例；含会话审批、移动审批、本地执行器、本机 Agent 盘点/登记与常开部署 mTLS 配对/心跳/poll/result/撤销；真实截图用例仅 Windows 执行，v0.6 用例需要 `openssl`，否则跳过） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
 | `examples/tool-schema-draft.json` | 演示里的“最终产物”（WorkBuddy-2 补齐的 8 个工具草案） |
@@ -192,6 +195,30 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 2026-12-21 用本机 `127.0.0.1:8765` + Supergateway + `acc_host.py` 走通了“节点心跳 → 创建工作项 → 发起审批 → 用户批准 → 远程读取状态/接手包”的闭环，并以 WorkBuddy 每日签到作为真实桌面任务；**用户实际检查确认两个 WorkBuddy 均未签到成功**，界面上的「今日已领取/已签到」文案不能当作到账凭证。详见 [`trials/workbuddy-checkin-2026-12-21/README.md`](../trials/workbuddy-checkin-2026-12-21/README.md)。
 
+## v0.6 新增：常开部署架构（Core + Node 主动出站 + mTLS + 进程守护）
+
+对应路线图缺口 2 与 `docs/DECISIONS.md` DEC-027；部署操作见 [`deploy/README.md`](../deploy/README.md)。
+
+### 1. Core：云主机常驻中继（唯一真相源）
+
+- `acc core init-tls --tls-dir <dir> [--san DNS:...|IP:...] [--force]`：调用系统 `openssl` 生成私有 CA 与服务器证书；CA 含 `CA:TRUE,keyCertSign,cRLSign`，服务器证书 SAN 默认含 `localhost/127.0.0.1/acc-core.local` 及临时隧道域名 `*.run.pinggy-free.link / *.lhr.life / *.trycloudflare.com`。
+- `acc core pair-code --node <id> --name <名> --platform windows|linux|macos [--ttl 600] [--format json]`：生成一次性 8 位配对码（只存 sha256，TTL 30–3600s）。
+- `acc core serve --host 127.0.0.1 --port 8787 --tls-dir <dir>`：HTTPS 服务；`GET /v1/health` 无认证；`POST /v1/pair` 用配对码 + 服务器 TLS 校验签发客户端证书；`/v1/node/me`、`/v1/node/heartbeat`、`/v1/node/poll`、`/v1/node/jobs/<run_id>/result` 全部强制 mTLS 客户端证书，且证书 DER sha256 必须匹配 active 记录。
+- `acc core status` 查看节点/凭据/已登记执行器；`acc core revoke --node <id>` 立即撤销客户端证书并清掉该 Node 的执行器授权。
+- Core 轮询只在任务级 `desktop.task` 仍 approved/未关闭/未过期/指纹匹配/作用域属于该 Node、动作在白名单且未超 `max_actions` 时才下发；结果回传幂等，写 `executor.executed/failed` 并在达到上限且无排队动作时自动关闭任务授权。
+
+### 2. Node：Sora 主动出站（无入站端口）
+
+- `acc node pair --core https://<host:port> --ca-cert <ca.crt> --node sora --name SORA --platform windows --pair-code <8位码> --state-dir <dir> --confirm-pc`：校验服务器证书主机名与返回指纹后换取客户端证书；必须显式 `--confirm-pc`（PC 本机一次性授权，写入 `node.json` 并同步 Core `executor_enrolled_node`）。
+- `acc node remote-status --state-dir <dir>`：用 mTLS 查询 Core 中的本 Node 状态。
+- `acc node agent --state-dir <dir> --workdir <dir> --interval 2 [--once]`：主动出站循环（心跳 + poll + 执行 + 回传），不监听端口；每轮在 Node 本地再次校验 `confirm_pc`、动作属于 `allowed_actions` 与 `EXECUTOR_ACTIONS`、payload 合法，再复用 `acc_executor.execute()` 执行 `desktop.screenshot/click/type_text/press_key`；回传失败重试 3 次；收到 401/403（证书撤销）以退出码 2 退出，supervisor 不再拉起。
+
+### 3. 进程守护与实测
+
+- `acc_supervise.py --name <名> --log-dir <dir> -- <命令...>`：子进程崩溃后 2s→30s 指数退避重启，写 `<name>.log/.pid/-supervisor.pid`；退出码 2 不重启；SIGTERM/SIGINT 先终止子进程再退出。
+- 2026-12-21 实测（云主机 Core + Pinggy raw TCP 隧道 + Sora Node）：mTLS 配对成功、无证书 401、配对码一次性、缺 `--confirm-pc` 拒绝；Node 心跳持续在线；Core 排队 `desktop.screenshot` 后 Node 约 0–2s 内领取执行，产物 `C:\Users\<user>\.acc\node-out\EX-1-screenshot.png`（1920×1080，196,845 字节），任务 `max_actions=1` 自动关闭；击杀 Core/Node 子进程后 supervisor 自动拉起并自动重连；`core revoke --node sora` 后 `remote-status` 401。该测试用 `desktop.task` 审批是 CLI 写入的部署自检夹具（明确标注非真实用户会话批准），真实流程仍走会话文字批准。
+- 测试：`test_acc.py::TestAlwaysOnDeployment.test_core_node_mtls_pair_dispatch_and_revoke`（需 `openssl`，Windows Sora 无 openssl 时 skip，云主机运行）；覆盖无证书 401、配对、配对码复用/缺确认拒绝、remote-status、心跳、任务审批、mTLS poll/result、幂等重复回传、DB/事件与 revoke 后 401。
+
 ## v0.2 新增：Node / Approval / Wake
 
 对应“多 Agent 协调 + 远程操控 + 云主机 Agent 控制”的三个问题，但只做本地可验证薄片。
@@ -269,8 +296,8 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 ## 哪些是真实的，哪些是模拟的
 
-- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）。
-- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；Node 心跳是手工命令，不是真实出站连接；演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成。
+- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）。
+- **模拟**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；演示脚本里的 Node 心跳是手工命令，演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行（v0.6 的真实跨网络 Node 见上，不在此模拟范围内）；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成。
 - 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；跨公网与真实手机宿主装载仍需单独验证。
 
 ## 对应哪些决策
@@ -287,6 +314,8 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 | DEC-019 知情的接手方 + 盲额度的失效方 | 接手方主动 `resume` 拉取；失效方不负责临终交接；交接包由协调方从登记产物/快照拼装 |
 | DEC-020 v0.2 Node / Approval / Wake | `nodes`、`approvals`、`wakes` 表与命令；动作指纹、角色/风险/过期约束、一次性审批、受控唤醒 |
 | DEC-021 v0.3 远程传输与部署拓扑 | 已落地部分：官方 MCP SDK + Supergateway 的 remote MCP 入口（本机回环验证）、`acc_host.py` 宿主替身；出站 Node/relay、设备配对与 E2E 仍待后续 |
+| DEC-026 v0.5.1 本机 Agent 盘点 | `LOCAL_AGENT_CATALOG` + `agent discover` 只读探测注册表/进程/PATH/配置目录并幂等登记；能力保持 unknown，不自动配置 wake |
+| DEC-027 v0.6 常开部署 | `acc_core.py`（HTTPS/mTLS Core）、`acc_node_agent.py`（Node 主动出站 pair/agent）、`acc_supervise.py`（守护）、`deploy/`；任务级审批/白名单不变，截图等实测见 `deploy/README.md` |
 | DEC-022 v0.4 移动审批桥 | `acc bridge serve` 本地 HTTP H5 审批页；`acc approval link` 签发 HMAC 签名、单次、短时、绑定动作指纹的 `/approve/<token>`；只在本机 CLI 签发，不加入 MCP 工具；审批后仍需 `wake --execute` 消费；设备配对/TLS/公网 relay 后置 |
 
 ## 设计细节：为什么用 `--fence` 而不是“最后写入获胜”
@@ -295,8 +324,9 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 ## 局限与下一步
 
-- **远程传输只验证到本机回环**：MCP over Streamable HTTP + Bearer token 在本机 `127.0.0.1:8765` 跑通；还没有 Sora Node 主动出站连接、自建 relay、Tailscale/Headscale 或 frp/cloudflared 的真实跨网络验证。
-- **没有设备配对与 E2E**：当前是共享网关 token + 持有签名审批链接的本人身份；没有按设备/角色的身份、设备证书、TLS/mTLS、E2E 与 HARP 式签名。
+- **固定入口尚未实测**：v0.6 已通过 Pinggy raw TCP 临时隧道（60 分钟租约、重连换端口）验证 Core↔Node 的 mTLS 协议栈，但尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口；Pinggy 不能作为生产入口。
+- **设备身份已按 Node 证书落地，其他入口仍是共享 token/签名链接**：`/v1/node/*` 使用私有 CA 签发的 mTLS 客户端证书（可撤销），v0.3 MCP 远程入口仍是 Bearer token，v0.4 移动审批桥仍是签名链接；尚无移动端 UI/真实手机宿主 App，也无 HARP 式对等签名。
+- **单 PC 执行器授权与结果回传边界**：`executor_enrolled_node` 仍为单值，多 Node 需后续拆分；结果回传 at-most-once（回传连续失败时 Core 侧动作停留 `running`），截图等产物仍在 Node 本机。
 - **移动审批桥尚未公网化**：默认 127.0.0.1，局域网需显式 `--host 0.0.0.0` 且依赖可信 Wi-Fi；没有 TLS、自动推送、设备配对与撤销列表。
 - **没有真实 Agent Adapter**：`wake_command` 是通用无头命令，尚未对接 Codex CLI / ACP / 豆包 CLI；`wake` 能力需要真实验证后才声明。
 - **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。
