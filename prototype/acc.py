@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   title TEXT NOT NULL,
   goal TEXT,
   acceptance TEXT,
+  acceptance_checks TEXT,
   status TEXT DEFAULT 'open',             -- open / in_progress / blocked / in_review / done
   reviewer TEXT,
   created_at TEXT,
@@ -390,6 +391,9 @@ def ensure_columns(conn: sqlite3.Connection):
             ("quota_reset_at", "TEXT"),
             ("node_id", "TEXT"),
             ("wake_command", "TEXT"),
+        ],
+        "work_items": [
+            ("acceptance_checks", "TEXT"),
         ],
         "artifacts": [
             ("verification", "TEXT DEFAULT 'registered'"),
@@ -783,6 +787,16 @@ def render_handoff_md(h: sqlite3.Row) -> str:
         f"- 下一步动作（next_action）：{p.get('next_action') or '（见下方“建议下一步”）'}",
         f"- 验收命令（verify_cmd）：{p.get('verify_cmd') or '（未指定）'}",
         "",
+    ]
+    if p.get("acceptance_checks"):
+        lines.append("## 验收细则（必须逐条满足）")
+        lines += [f"- {x}" for x in p["acceptance_checks"]]
+        lines.append("")
+    if p.get("files_to_read"):
+        lines.append("## 最小读取集")
+        lines.append("- 只读以下文件及需要修改的目标：" + "、".join(f"`{x}`" for x in p["files_to_read"]))
+        lines.append("")
+    lines += [
         "## 已登记产物（登记 ≠ 已核验；已核验也仅代表该核验人当时的判断）",
     ]
     if p["facts"]:
@@ -2417,11 +2431,18 @@ def cmd_work_create(args):
     conn = connect()
     wid = next_id(conn, "work_items", "W")
     t = now()
+    checks = []
+    for c in (getattr(args, "acceptance_check", None) or []):
+        c = " ".join(str(c).split())
+        if c and c not in checks:
+            checks.append(c)
     conn.execute(
-        "INSERT INTO work_items(id, title, goal, acceptance, status, reviewer, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
-        (wid, args.title, args.goal, args.acceptance, "open", args.reviewer, t, t),
+        "INSERT INTO work_items(id, title, goal, acceptance, acceptance_checks, status, reviewer, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (wid, args.title, args.goal, args.acceptance, json.dumps(checks, ensure_ascii=False) if checks else None,
+         "open", args.reviewer, t, t),
     )
-    log(conn, "work.created", "user", work_id=wid, payload={"title": args.title, "reviewer": args.reviewer})
+    log(conn, "work.created", "user", work_id=wid,
+        payload={"title": args.title, "reviewer": args.reviewer, "acceptance_checks": checks})
     conn.commit()
     print(f"已创建 {wid}：{args.title}")
 
@@ -2800,6 +2821,18 @@ def cmd_handoff_prepare(args):
     do_not_redo = args.do_not_redo or []
     constraints = args.constraint or []
     decisions = args.decision or []
+    acceptance_checks = []
+    for c in _json_str_list(w["acceptance_checks"]) + (getattr(args, "acceptance_check", None) or []):
+        c = " ".join(str(c).split())
+        if c and c not in acceptance_checks:
+            acceptance_checks.append(c)
+    files_to_read = []
+    for p in (getattr(args, "file_to_read", None) or []):
+        p = str(p or "").strip().replace("\\", "/")
+        if not _is_repo_relative_locator(p):
+            die(f"--file-to-read 必须是工作目录内相对路径（不能是绝对路径、含 .. 或盘符）：{p or '（空）'}")
+        if p not in files_to_read:
+            files_to_read.append(p)
     next_action = args.next_action or last_progress_next or (next_steps[0] if next_steps else None)
     fence = conn.execute("SELECT COALESCE(MAX(fence),0) FROM attempts WHERE work_id=?", (w["id"],)).fetchone()[0] + 1
     target_cap = {"state": "unknown", "evidence": ""}
@@ -2826,6 +2859,8 @@ def cmd_handoff_prepare(args):
         "do_not_redo": do_not_redo,
         "constraints": constraints,
         "decisions": decisions,
+        "acceptance_checks": acceptance_checks,
+        "files_to_read": files_to_read,
     }
     t = now()
     conn.execute(
@@ -2833,7 +2868,8 @@ def cmd_handoff_prepare(args):
         (hid, w["id"], a["id"], to_agent["id"], "draft", json.dumps(payload, ensure_ascii=False, indent=2), t, t),
     )
     log(conn, "handoff.prepared", "acc", work_id=w["id"], attempt_id=a["id"], agent_id=to_agent["id"],
-        payload={"handoff": hid, "to_agent": to_agent["id"], "fence": fence})
+        payload={"handoff": hid, "to_agent": to_agent["id"], "fence": fence,
+                 "acceptance_checks": len(acceptance_checks), "files_to_read": len(files_to_read)})
     conn.commit()
     print(f"已生成交接包 {hid}（draft，目标 {to_agent['id']}，fence={fence}）")
     if target_cap.get("state") != "supported":
@@ -2940,6 +2976,21 @@ def _short(s, limit: int = 160) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def _json_str_list(raw) -> list:
+    """读取数据库/交接包里的字符串列表字段；兼容 NULL、旧库与非法 JSON。"""
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if not raw:
+        return []
+    try:
+        obj = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(obj, list):
+        return []
+    return [str(x).strip() for x in obj if str(x).strip()]
+
+
 def _latest_progress(conn, attempt_id=None):
     if not attempt_id:
         return {}
@@ -3023,10 +3074,14 @@ def build_resume(conn, w, profile: str = "lean") -> dict:
     } for a in arts[:8]]
     if profile == "lean":
         artifact_rows = [a for a in artifact_rows if _is_repo_relative_locator(a["locator"])]
+    resume_checks = _json_str_list(hp.get("acceptance_checks")) if hp else []
+    if not resume_checks:
+        resume_checks = _json_str_list(w["acceptance_checks"])
     d = {
         "profile": profile,
         "work": {"id": w["id"], "title": w["title"], "status": w["status"], "goal": w["goal"],
-                 "acceptance": w["acceptance"], "reviewer": w["reviewer"]},
+                 "acceptance": w["acceptance"], "acceptance_checks": [_short(x, 300) for x in resume_checks[:10]],
+                 "reviewer": w["reviewer"]},
         "latest_attempt": None if latest is None else {
             "id": latest["id"], "agent": latest["agent_id"], "status": latest["status"],
             "fence": latest["fence"], "note": _short(latest["note"], 120),
@@ -3041,6 +3096,7 @@ def build_resume(conn, w, profile: str = "lean") -> dict:
             "constraints": [_short(x, 160) for x in hp.get("constraints", [])[:4]],
             "decisions": [_short(x, 160) for x in hp.get("decisions", [])[:4]],
             "unknowns": [_short(x, 160) for x in hp.get("unknowns", [])[:4]],
+            "files_to_read": [_short(x, 120) for x in hp.get("files_to_read", [])[:8]],
             "self_reports": [_short(x, 140) for x in hp.get("self_reports", [])[-3:]],
         },
         "artifacts": artifact_rows,
@@ -3072,7 +3128,8 @@ def _render_resume_md_lean(d: dict) -> str:
         "## 接手执行约束",
         "- 直接修改工作目录内文件；不要创建或更新任务清单（TaskCreate / TaskUpdate）。",
         "- 不要读取、搜索或修改工作目录外的文件；不要查找或调用交接命令行工具；交接状态登记由操作方处理。",
-        "- 不要重做“不要重复做”中的事项，不重写已完成模块；只运行给定验收命令。",
+        "- 不要列目录或递归搜索；只读与本次修改直接相关的文件；不要读包入口（__init__.py / __main__.py）或 smoke/无关测试，除非它就是修改目标。",
+        "- 不要重做“不要重复做”中的事项，不重写已完成模块；除给定验收命令外不要运行演示或额外验证命令，验收命令修改前后各运行一次即可。",
         "",
         "## 任务与当前状态",
         f"- 状态：{w['status']}；验收人：{w['reviewer'] or '（未指定）'}",
@@ -3092,6 +3149,17 @@ def _render_resume_md_lean(d: dict) -> str:
         lines.append(f"- 验收命令：{h['verify_cmd'] or '（未指定）'}")
     else:
         lines.append("- 交接包：（无）")
+    lines += ["", "## 验收细则（必须逐条满足）"]
+    if w.get("acceptance_checks"):
+        lines += [f"- {x}" for x in w["acceptance_checks"]]
+    else:
+        lines.append("- （未单列；以“验收标准”与“验收命令”为准）")
+    if h and h.get("files_to_read"):
+        lines += [
+            "", "## 最小读取集",
+            "- 只读以下文件及需要修改的目标：" + "、".join(f"`{x}`" for x in h["files_to_read"]),
+            "- 不要列目录，不要读取其他实现、入口或 smoke 文件。",
+        ]
     if d.get("pending_approvals"):
         lines += ["", "## 待审批（接手者不要代为决定）"]
         for ap in d["pending_approvals"]:
@@ -3151,6 +3219,11 @@ def render_resume_md(d: dict, profile: str = None) -> str:
         lines.append(f"- 验收命令：{h['verify_cmd'] or '（未指定）'}")
     else:
         lines.append("- 交接包：（无）")
+    if w.get("acceptance_checks"):
+        lines += ["", "## 验收细则（必须逐条满足）"] + [f"- {x}" for x in w["acceptance_checks"]]
+    if h and h.get("files_to_read"):
+        lines += ["", "## 最小读取集",
+                  "- 只读以下文件及需要修改的目标：" + "、".join(f"`{x}`" for x in h["files_to_read"])]
     if d.get("pending_approvals"):
         lines += ["", "## 待审批（需 user 或 reviewer 决定）"]
         for ap in d["pending_approvals"]:
@@ -3678,6 +3751,8 @@ def build_parser() -> argparse.ArgumentParser:
     pw = sub.add_parser("work", help="工作项").add_subparsers(dest="sub", required=True)
     x = pw.add_parser("create"); x.add_argument("--title", required=True); x.add_argument("--goal", default=None)
     x.add_argument("--acceptance", default=None); x.add_argument("--reviewer", default=None)
+    x.add_argument("--acceptance-check", action="append", default=None,
+                   help="机器可判定的验收细则（可多次；交接时进入 lean resume 的“验收细则”）")
     x.set_defaults(func=cmd_work_create)
     x = pw.add_parser("list"); x.set_defaults(func=cmd_work_list)
     x = pw.add_parser("accept", help="验收通过（in_review → done）")
@@ -3784,6 +3859,10 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--do-not-redo", action="append", default=None, help="不要重复做（可多次）")
     x.add_argument("--constraint", action="append", default=None, help="约束（可多次，v0.7）")
     x.add_argument("--decision", action="append", default=None, help="已做决策（可多次，v0.7）")
+    x.add_argument("--acceptance-check", action="append", default=None,
+                   help="验收必须逐条满足的精确条件（可多次；缺省继承工作项的 --acceptance-check）")
+    x.add_argument("--file-to-read", action="append", default=None,
+                   help="最小读取集：只读的仓库内相对路径文件（可多次；写入 lean resume）")
     x.add_argument("--snapshot-path", default=None, help="项目目录：生成接管前工作区快照并登记为 snapshot 产物（v0.7）")
     x.set_defaults(func=cmd_handoff_prepare)
     x = ph.add_parser("show"); x.add_argument("--id", required=True); x.add_argument("--format", default="md", choices=["md", "json"])

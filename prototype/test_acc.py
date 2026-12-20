@@ -55,9 +55,12 @@ class AccTestCase(unittest.TestCase):
         self.run_acc("agent", "add", "--id", "workbuddy-2", "--name", "WorkBuddy-2", "--role", "executor",
                      "--formats", "manual,skill", "--capabilities", "observe")
 
-    def make_work(self, wid=None, title="测试工作项", reviewer="doubao"):
-        self.run_acc("work", "create", "--title", title, "--goal", "目标", "--acceptance", "验收标准",
-                     "--reviewer", reviewer)
+    def make_work(self, wid=None, title="测试工作项", reviewer="doubao", checks=None):
+        args = ["work", "create", "--title", title, "--goal", "目标", "--acceptance", "验收标准",
+                "--reviewer", reviewer]
+        for c in (checks or []):
+            args += ["--acceptance-check", c]
+        self.run_acc(*args)
 
 
 class TestAcceptance(AccTestCase):
@@ -221,7 +224,7 @@ class TestQuotaAndCapabilities(AccTestCase):
 class TestResumeAndSnapshot(AccTestCase):
     def test_resume_compact_json_and_write(self):
         self.seed_agents()
-        self.make_work()
+        self.make_work(checks=["README 必须包含精确二级标题 ## Usage examples"])
         self.run_acc("session", "register", "--agent", "workbuddy-1", "--title", "wb1")
         self.run_acc("attempt", "start", "--work", "W-1", "--session", "S-1")
         self.run_acc("attempt", "progress", "--attempt", "A-1", "--fence", "1",
@@ -233,7 +236,9 @@ class TestResumeAndSnapshot(AccTestCase):
         self.run_acc("handoff", "prepare", "--work", "W-1", "--from-attempt", "A-1", "--to-agent", "workbuddy-2",
                      "--entry-commit", "abc1234", "--next-action", "补齐最后 2 个工具",
                      "--verify-cmd", "python3 -m json.tool draft.json",
-                     "--do-not-redo", "不要重写已有 6 个工具", "--unknown", "未自检")
+                     "--do-not-redo", "不要重写已有 6 个工具", "--unknown", "未自检",
+                     "--acceptance-check", "README 不得出现 not implemented",
+                     "--file-to-read", "draft.json", "--file-to-read", "README.md")
 
         # 默认 lean：只给接手 Agent 必要信息，不带操作方命令/仓库外绝对路径
         out = self.run_acc("resume", "--work", "W-1")
@@ -244,6 +249,13 @@ class TestResumeAndSnapshot(AccTestCase):
         self.assertIn("仅登记", out)
         self.assertIn("不要创建或更新任务清单", out)
         self.assertIn("不要查找或调用交接命令行工具", out)
+        self.assertIn("不要列目录或递归搜索", out)
+        self.assertIn("除给定验收命令外不要运行演示或额外验证命令", out)
+        self.assertIn("## 验收细则（必须逐条满足）", out)
+        self.assertIn("README 必须包含精确二级标题 ## Usage examples", out)
+        self.assertIn("README 不得出现 not implemented", out)
+        self.assertIn("## 最小读取集", out)
+        self.assertIn("`draft.json`、`README.md`", out)
         self.assertIn("draft.json", out)
         self.assertNotIn(str(HERE), out)
         self.assertNotIn("acc handoff", out)
@@ -258,6 +270,9 @@ class TestResumeAndSnapshot(AccTestCase):
         data = json.loads(self.run_acc("resume", "--work", "W-1", "--format", "json"))
         self.assertEqual(data["profile"], "lean")
         self.assertEqual(data["handoff"]["entry_commit"], "abc1234")
+        self.assertEqual(data["work"]["acceptance_checks"],
+                         ["README 必须包含精确二级标题 ## Usage examples", "README 不得出现 not implemented"])
+        self.assertEqual(data["handoff"]["files_to_read"], ["draft.json", "README.md"])
         self.assertNotIn("self_reports", data["handoff"])
         kinds = {a["kind"] for a in data["artifacts"]}
         self.assertNotIn("snapshot", kinds)
@@ -266,9 +281,21 @@ class TestResumeAndSnapshot(AccTestCase):
         self.assertNotIn(str(HERE), lean_json)
         self.assertNotIn("acc handoff", lean_json)
 
+        show = self.run_acc("handoff", "show", "--id", "H-1")
+        self.assertIn("## 验收细则（必须逐条满足）", show)
+        self.assertIn("README 必须包含精确二级标题 ## Usage examples", show)
+        self.assertIn("## 最小读取集", show)
+        self.assertIn("`draft.json`、`README.md`", show)
+
+        # --file-to-read 必须是仓库内相对路径，避免把绝对路径写进 lean resume
+        self.run_acc("handoff", "prepare", "--work", "W-1", "--from-attempt", "A-1", "--to-agent", "workbuddy-2",
+                     "--file-to-read", str(HERE), expect=1)
+
         full_out = self.run_acc("resume", "--work", "W-1", "--profile", "full")
         self.assertIn("acc handoff ack", full_out)
         self.assertIn("上一执行者自述", full_out)
+        self.assertIn("README 必须包含精确二级标题 ## Usage examples", full_out)
+        self.assertIn("## 最小读取集", full_out)
         full_data = json.loads(self.run_acc("resume", "--work", "W-1", "--format", "json", "--profile", "full"))
         self.assertEqual(full_data["profile"], "full")
         self.assertIn("snapshot", {a["kind"] for a in full_data["artifacts"]})
@@ -280,6 +307,8 @@ class TestResumeAndSnapshot(AccTestCase):
         written = target.read_text(encoding="utf-8")
         self.assertIn("接手入口", written)
         self.assertIn("不要创建或更新任务清单", written)
+        self.assertIn("README 必须包含精确二级标题 ## Usage examples", written)
+        self.assertIn("## 最小读取集", written)
         self.assertNotIn("acc handoff", written)
         self.assertNotIn(str(HERE), written)
 

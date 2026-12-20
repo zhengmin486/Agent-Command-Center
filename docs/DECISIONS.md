@@ -263,6 +263,17 @@
 - 验证：`prototype/test_acc.py` 全量通过（见 `trials/v09-resume-lean-2026-12-21/evidence/regression_v09_lean.txt`，33 tests OK / 1 skip，skip 为需 openssl 的 v0.6 用例）。真实 WorkBuddy AI 5.12.5 Agent B 在同一 `logslice` 基线上复测：初跑 **16 requests / 655,388 tokens**（较 v0.9 B **-36.0% / -48.2%**；较人工 B2 **+7.0%**），工具 15 次且 **0 次 TaskCreate/TaskUpdate**，首次有效修改 **30.881s**（v0.9 B 49.875s，-38.1%），0 重复实现（core/cli sha 与起点一致）；初跑单测 29 tests OK，独立验收首轮 22/23（验收脚本精确要求 README 标题 `## Usage examples`，B 写 `## Usage`），一次 60 字符 follow-up 改标题后 **23/23**；计入 follow-up 共 **18 requests / 757,810 tokens**（较 v0.9 B **-28.0% / -40.1%**，follow-up 本身 +2 req / +102,422 tokens）。证据：`trials/v09-resume-lean-2026-12-21/REPORT.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_lean.json`。
 - 边界：单次真实样本；聚焦 WorkBuddy AI，豆包等其他宿主与更长任务未复测；B 单测 29 个少于 v0.9 B 35 个/人工 30 个但独立验收 23/23；验收脚本与交接文本的精确措辞未对齐导致一次 follow-up（后续应把机器可判定的精确验收条件前置写入工作项/交接包，或让验收脚本按语义接受合理标题）；操作仍经桌面 UI 自动化发送，不是原生会话 API。
 
+### DEC-032：v0.9 机器可判定验收条件前置与最小读取集（方案 1+2）
+- 状态：Accepted（2026-12-21）
+- 背景：DEC-031 的 lean 初跑虽把 Token 降到 16 requests / 655,388 tokens，但仍有 8 次 Read（含 `__init__.py`、`__main__.py`、`test_smoke.py`）、1 次 Glob、3 次 Bash（含额外演示命令），且验收脚本的精确 README 标题要求未写入交接包，导致一次 follow-up 再花 102,422 tokens。用户确认执行“方案 1+2”：机器可判定验收条件前置 + lean resume 输出最小读取集并收紧探索/演示命令约束，然后同一 `logslice` 基线真实复测。
+- 决定：
+  1. `work_items` 增加 `acceptance_checks TEXT` 列（新库写入 `SCHEMA`，旧库由 `ensure_columns` 自动迁移）；`acc work create` 支持可重复 `--acceptance-check`，归一化空白、去重、存 JSON 列表并写入 `work.created` 日志。
+  2. `acc handoff prepare` 支持可重复 `--acceptance-check`（缺省继承工作项 checks，去重合并）与可重复 `--file-to-read`（只接受仓库内相对路径，拒绝绝对路径/盘符/`..`）；payload 新增顶层 `acceptance_checks`、`files_to_read`，`handoff.prepared` 日志记录数量；Markdown 与 JSON 交接包展示“验收细则（必须逐条满足）”“最小读取集”。
+  3. `build_resume` 在 `work` 中加入 `acceptance_checks`（优先 handoff payload，缺失回退工作项列），`handoff` 中加入 `files_to_read`；`_render_resume_md_lean` 输出两节，并把接手执行约束收紧为：不列目录/递归搜索、只读相关文件、不读 `__init__.py`/`__main__.py`/smoke/无关测试（除非它就是修改目标）、除 `verify_cmd` 外不跑演示或额外验证命令、验收命令修改前后各跑一次。`full` profile 兼容展示新节。
+  4. 回归测试覆盖工作项 checks 继承、handoff 追加 checks、`files_to_read`、lean/full/show/write 新节，以及绝对路径 `--file-to-read` 被拒绝。
+- 验证：`prototype/test_acc.py` 全量 **33 tests OK / 1 skip（180.978s；skip 为需系统 openssl 的 v0.6 用例）**，日志见 `trials/v09-lean-minread-2026-12-21/evidence/regression_v09_minread.txt`。真实 WorkBuddy AI 5.12.5 Agent B 在同一 `logslice` 基线上一次跑完：**8 requests / 358,633 tokens**（prompt 343,793 / completion 14,840 / reasoning 11,883 / cached 291,008），**0 follow-up**，独立验收首轮 **23/23**、**27 tests OK**；较 v0.9 B（25 / 1,265,184）**-68.0% 请求 / -71.65% Token**，较人工对照 B2（12 / 612,439）**-33.33% / -41.44%**，较 DEC-031 lean 初跑（16 / 655,388）**-50.0% / -45.28%**（较含 follow-up 总计 18 / 757,810 为 **-55.56% / -52.68%**）。9 次工具调用（Read 4 = resume + 最小读取集 3 文件；Bash 2 = 验收命令修改前后；Edit 2；Write 1），**0 次 TaskCreate/TaskUpdate**，无 Glob/包入口/smoke 读取；`logslice/core.py` 与 `logslice/cli.py` sha256 与接手前一致且 mtime 未变；B 仅改 `tests/test_core.py`、`README.md`、新增 `tests/test_cli.py`。首次有效修改 61.139s（因先跑基线测试，比 v0.9 B 49.875s 慢、比 B2 77.394s 快），总时长 92.167s（低于 v0.9 B 135.3s 与 B2 107.9s）。证据：`trials/v09-lean-minread-2026-12-21/REPORT.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_minread.json`、`evidence/retest_acceptance.json`、`evidence/b_final_diff.patch`。
+- 边界：单次真实样本，仍有宿主/模型波动；聚焦 WorkBuddy AI，豆包等其他宿主与更长任务未复测；B 本轮 27 个单测少于 v0.9 B 35 个 / 人工 30 个 / lean 初跑 29 个，但同一独立验收脚本 23/23；`full` profile 新字段仅单测覆盖，未做真实端到端复测；初始 prompt 路径改用正斜杠（169 字符，比上一轮多 1 字符），影响可忽略；精确验收标题与最小读取集两项改动同时生效，单次样本无法拆分各自贡献；操作仍经桌面 UI 自动化发送，不是原生会话 API。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

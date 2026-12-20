@@ -5,7 +5,7 @@ description: 协调多个 Agent（例如豆包与两个 WorkBuddy 实例）的�
 
 # Agent Command Center（ACC v0.9）
 
-ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源；v0.8 起另有一个**显式启用**的独立 API Agent 层（`acc agent run`，使用用户配置的 OpenAI 兼容 API，不需要其他宿主）。ACC 只负责登记、约束、留痕、生成接手入口与验收，以及 Node / 审批 / 唤醒 / 桌面执行 / 常开部署 / 能力矩阵与失效接续 / 两层 Agent 能力。v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥；v0.5 增加 PC 本地桌面执行器（PC 一次授权 + `desktop.task` 一次任务一次会话文字批准 + 白名单动作自动执行）；v0.6 增加常开部署（云主机 `acc core serve` HTTPS+mTLS 中继，PC `acc node agent` 主动出站）；v0.7 增加能力边界矩阵（`adapter matrix/declare/probe`）、Agent 失效检测与接续（`attempt watch/heartbeat/monitor/diagnose`、`incident`、交接增强、verified 产物证据门、`continuity report`）与资源/流量度量（`metrics sample/report`）；v0.8 把 Agent 能力分成两层：**宿主驱动层（默认）**仍由豆包等宿主经 Skill/MCP/CLI 驱动、ACC 零模型调用；**独立 API Agent 层（显式启用）**由 `acc agent run --prompt ...` 调用 OpenAI 兼容 Chat Completions，默认 Agent `acc-standalone`，只能使用 10 个窄工具（只读查询、工作项登记、发起 pending 审批、归属自己的 Attempt 进度/产物登记），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；API Key 只从环境变量读取、不落库不打印；`agent_runs`/`model_calls` 审计，`metrics report` 动态统计模型/Token 调用。v0.9 对豆包与 WorkBuddy AI 的真实 Session 五项能力做了实测并写入能力矩阵，另完成真实 `logslice` 交接试验（结论：首次有效修改更快、人工搬运更少，但 Token 成本约 2.07 倍；操作接口是桌面 UI 自动化/本地只读，不是稳定原生 API）。它不替你做规划、编码或审查。
+ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM、零 API Key、本地 SQLite，事件日志是唯一真相源；v0.8 起另有一个**显式启用**的独立 API Agent 层（`acc agent run`，使用用户配置的 OpenAI 兼容 API，不需要其他宿主）。ACC 只负责登记、约束、留痕、生成接手入口与验收，以及 Node / 审批 / 唤醒 / 桌面执行 / 常开部署 / 能力矩阵与失效接续 / 两层 Agent 能力。v0.3 通过官方 MCP SDK + Supergateway 暴露少量 MCP 工具给远程宿主；v0.4 增加本机 HTTP 移动审批桥；v0.5 增加 PC 本地桌面执行器（PC 一次授权 + `desktop.task` 一次任务一次会话文字批准 + 白名单动作自动执行）；v0.6 增加常开部署（云主机 `acc core serve` HTTPS+mTLS 中继，PC `acc node agent` 主动出站）；v0.7 增加能力边界矩阵（`adapter matrix/declare/probe`）、Agent 失效检测与接续（`attempt watch/heartbeat/monitor/diagnose`、`incident`、交接增强、verified 产物证据门、`continuity report`）与资源/流量度量（`metrics sample/report`）；v0.8 把 Agent 能力分成两层：**宿主驱动层（默认）**仍由豆包等宿主经 Skill/MCP/CLI 驱动、ACC 零模型调用；**独立 API Agent 层（显式启用）**由 `acc agent run --prompt ...` 调用 OpenAI 兼容 Chat Completions，默认 Agent `acc-standalone`，只能使用 10 个窄工具（只读查询、工作项登记、发起 pending 审批、归属自己的 Attempt 进度/产物登记），禁止审批决定/验收/产物核验/桌面执行/唤醒/任意 shell；API Key 只从环境变量读取、不落库不打印；`agent_runs`/`model_calls` 审计，`metrics report` 动态统计模型/Token 调用。v0.9 对豆包与 WorkBuddy AI 的真实 Session 五项能力做了实测并写入能力矩阵，另完成真实 `logslice` 交接试验与两轮 Token 复测（默认 `lean` resume；验收前置+最小读取集后真实 WorkBuddy AI B 一次通过 23/23，8 requests / 358,633 tokens、0 follow-up；操作接口是桌面 UI 自动化/本地只读，不是稳定原生 API）。它不替你做规划、编码或审查。
 你（宿主 Agent）负责理解用户意图、调用下面的命令/工具、把结果用人话讲清楚。默认情况下你不需要配置 API Key，也不应该主动要求用户启用独立 API 层。
 
 ## 本机入口、远程 MCP 入口与授权方式（会话审批 / 移动审批桥）
@@ -32,7 +32,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
    - `attempt progress` 是 Agent 自述（未核实）；
    - `attempt artifact` 只是“已登记”，不等于已核验；只有 `acc artifact verify` 之后才是“已核验”（且只代表该核验人当时的判断）；
    - 交接包里的“ACC 推断”只是推断，“未知”照实引用，不要补全。
-3. **接手先拿精简入口**：接手方第一步只运行 `acc resume --work <W>`（默认 `lean`；或读仓库里的 `.acc/resume.md`），严格按其中的接手约束只改工作目录内文件，不要先通读事件日志、整个仓库或工作目录外文件，不要创建任务清单；需要完整证据再 `acc handoff show --id <H>` 或 `acc resume --work <W> --profile full`。
+3. **接手先拿精简入口**：接手方第一步只运行 `acc resume --work <W>`（默认 `lean`；或读仓库里的 `.acc/resume.md`），严格按其中的接手执行约束与“最小读取集”：只改工作目录内文件，只读指定文件及需修改的目标，不列目录/递归搜索，不读 `__init__.py`/`__main__.py`/smoke/无关测试，不创建任务清单；除 `verify_cmd` 外不跑演示或额外验证命令，验收命令修改前后各跑一次；逐条满足“验收细则”，不要自行扩展验收口径。需要完整证据再 `acc handoff show --id <H>` 或 `acc resume --work <W> --profile full`。
 4. **不越级接管**：只有 `acc route` 给出路径、用户确认后，才 `handoff prepare → deliver`。不要自行假设某会话可以恢复。
 5. **验收有权限**：`work accept` / `work reject` / `handoff verify` 只能由工作项登记的 reviewer（或未指定 reviewer 时 role=reviewer/both 的 Agent）执行，且不能由交付该 Attempt 的执行者自验。
 6. **审批不越权（v0.2）**：
@@ -80,7 +80,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
 | PC 配对 Node（本机确认） | `acc node pair --core https://<host:port> --ca-cert <ca.crt> --node sora --pair-code <码> --state-dir <dir> --confirm-pc`；`acc node remote-status --state-dir <dir>` |
 | 运行 Node 主动出站 Agent | `acc node agent --state-dir <dir> --workdir <dir> --interval 2`（由 `acc_supervise.py --name acc-node -- python ...` 守护） |
 | 唤醒计划 / 执行 | `acc wake --agent <id> [--work W-1]`（只计划）；`acc wake --agent <id> --work W-1 --approval AP-1 --execute`；`acc wake --list [--work W-1]` |
-| 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao` |
+| 登记工作项（不拆解） | `acc work create --title "..." --goal "..." --acceptance "..." --reviewer doubao [--acceptance-check "机器可判定的验收细则" ...]`（可重复 `--acceptance-check`，会被 lean resume 继承） |
 | 登记会话（用户自开的 External） | `acc session register --agent <id> --title "..." --managed-by user` |
 | 开始一次尝试（拿到 Attempt 与 fence） | `acc attempt start --work W-1 --session S-1` |
 | 记录小步进度（自述） | `acc attempt progress --attempt A-1 --fence 1 --done "..." --next "..." --blocked "..."` |
@@ -92,14 +92,14 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
 | 诊断失效 / 记录基础设施故障（v0.7） | `acc attempt diagnose --work W-1 --format json`；`acc incident record --kind network_unreachable\|acc_service_fault --work W-1 --detail "..."`；`acc incident list [--work W-1]`（网络/ACC 故障不得用 attempt fail 归咎 Agent） |
 | 能力边界矩阵/声明/探测（v0.7） | `acc adapter matrix [--agent <id>] [--format json]`；`acc adapter declare --agent <id> --layer agent_integration\|session_control\|handoff --capability <cap> --state supported\|unsupported\|unknown --evidence "真实证据"`；`acc adapter probe --agent claude-code [--live] [--format json]`（只有真实成功拿到 session_id 才 supported） |
 | 路由建议（含配额可用性） | `acc route --work W-1` |
-| 生成交接包 | `acc handoff prepare --work W-1 --from-attempt A-1 --to-agent <接手者> [--entry-commit <sha>] [--next-action "..."] [--verify-cmd "..."] [--next ..] [--unknown ..] [--do-not-redo ..] [--constraint ..] [--decision ..] [--snapshot-path <项目目录>]` |
+| 生成交接包 | `acc handoff prepare --work W-1 --from-attempt A-1 --to-agent <接手者> [--entry-commit <sha>] [--next-action "..."] [--verify-cmd "..."] [--acceptance-check "补充验收细则" ...] [--file-to-read <仓库内相对路径> ...] [--next ..] [--unknown ..] [--do-not-redo ..] [--constraint ..] [--decision ..] [--snapshot-path <项目目录>]`（验收细则缺省继承工作项；`--file-to-read` 拒绝绝对路径/盘符/`..`） |
 | 查看完整交接包 | `acc handoff show --id H-1 --format md`（或 `--format json`） |
 | 交接追问（v0.7） | `acc handoff question --id H-1 --question "..." --asker <agent>` |
 | 连续性报告（v0.7） | `acc continuity report --work W-1 [--format md\|json]`（失效/检测延迟、各阶段耗时、失败后人工介入、追问、重复劳动、验证与结果） |
 | 资源/成本度量（v0.7/v0.8） | `acc metrics sample --component core\|core-supervisor\|node\|node-supervisor --pid <PID> [--note "..."]`；`acc metrics report [--format json]`（宿主驱动层默认零模型调用；仅显式 `acc agent run` 的调用/token 记入 `model_calls`；CPU 为进程累计平均值；traffic 为 JSON payload 字节，不含 HTTP/TLS 头） |
 | 查看 Agent 两层状态（v0.8） | `acc agent layers [--format json] [--api-key-env ENV] [--model M] [--base-url URL]`（只显示 `api_key_present` 布尔值与脱敏地址，不显示 key 值；默认宿主驱动层 `available`，独立 API 层 `configured\|unconfigured`） |
 | 显式运行独立 API Agent（v0.8） | 先由用户在本机环境设置 `ACC_API_KEY` 与 `ACC_API_MODEL`（可选 `ACC_API_BASE_URL`）；`acc agent run --prompt "..." [--work W-1] [--agent acc-standalone] [--max-steps 6] [--timeout 60] [--format json]`（OpenAI 兼容 API；仅白名单 10 工具：只读查询、`acc_work_create`、`acc_approval_request` 仅 pending、归属自己的 `acc_attempt_progress/artifact`；禁止审批决定/验收/核验/桌面执行/唤醒/任意 shell） |
-| **接手方精简入口** | `acc resume --work W-1`（默认 `lean`：只含目录内相对产物与接手约束，不含操作方命令/仓库外路径；`--profile full` 兼容完整证据；`--format json`；`--write <项目目录>` 写入 `<目录>/.acc/resume.md`） |
+| **接手方精简入口** | `acc resume --work W-1`（默认 `lean`：只含目录内相对产物、接手约束、验收细则与最小读取集，不含操作方命令/仓库外路径；`--profile full` 兼容完整证据；`--format json`；`--write <项目目录>` 写入 `<目录>/.acc/resume.md`） |
 | 接手者收件箱 | `acc inbox --agent workbuddy-2` |
 | 投递 / 确认 | `acc handoff deliver --id H-1 --to-attempt A-2` → `acc handoff ack --id H-1 --attempt A-2 --fence 2 --note "我理解：…"` |
 | 完成尝试（自述） | `acc attempt complete --attempt A-2 --fence 2 --summary "..."` |
@@ -119,7 +119,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
 2. `acc attempt fail --attempt <A> --fence <f> --reason quota_exhausted --detail "<用户贴回的原文>"`。
 3. `acc agent quota --id workbuddy-1 --state exhausted --reset-at "<已知重置时间或省略>"`。
 4. `acc route --work <W>` 把配额感知的路径讲给用户选（同 Agent 新会话 / 换 Agent / 等待重置 / 人工桥接）。
-5. 若换 Agent：`acc handoff prepare ... --to-agent <接手者> --entry-commit <sha> --next-action "..." --verify-cmd "..."`。
+5. 若换 Agent：`acc handoff prepare ... --to-agent <接手者> --entry-commit <sha> --next-action "..." --verify-cmd "..." --acceptance-check "<机器可判定的验收细则>" --file-to-read <最小读取集文件>`（把精确标题/退出码/哈希等可判定条件写进验收细则，避免接手方自行解释或验收后再追问）。
 6. 需要仓库可见入口时：`acc resume --work <W> --write <项目目录>`，生成 `<项目目录>/.acc/resume.md`（建议项目 `AGENTS.md` 写一句“接手前先读 `.acc/resume.md`”）。
 
 ### B. 你是接手者（知道 ACC，主动来拉取）

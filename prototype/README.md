@@ -228,6 +228,27 @@ acc resume --work W-1 --write <仓库目录>  # 写入 <仓库目录>/.acc/resum
 - 初跑单测 29 tests OK；独立验收首轮 22/23（验收脚本硬性要求 README 标题精确为 `## Usage examples`，B 写了 `## Usage`，内容已有完整用法示例），一次 60 字符 follow-up 改标题后 **23/23**。计入 follow-up 共 **18 requests / 757,810 tokens**，仍较 v0.9 B **-28.0% 请求、-40.1% Token**；但该宿主一次极短 follow-up 也花 102,422 tokens，说明把精确验收条件前置写入交接包仍重要。
 - 复测台账与证据：`trials/v09-resume-lean-2026-12-21/`（`REPORT.md`、`acc.db`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_lean.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_lean.txt`）；真实/模拟边界：桌面 UI 自动化发送、本地 JSONL 核算 Token，不是原生会话 API。
 
+### v0.9 验收前置与最小读取集复测（DEC-032）
+
+针对 lean 初跑仍存在的 `Glob`、读取包入口/smoke 测试、额外演示命令以及验收精确措辞导致 follow-up 的问题，把机器可判定的验收条件与最小读取集前置到工作项/交接包；完整报告见 [`trials/v09-lean-minread-2026-12-21/REPORT.md`](../trials/v09-lean-minread-2026-12-21/REPORT.md)。
+
+```bash
+acc work create --title "..." --goal "..." --acceptance "..." --reviewer acc-verifier \
+  --acceptance-check "运行 `python -m unittest discover -s tests -v` 退出码 0 且全部测试通过" \
+  --acceptance-check "README.md 精确包含 `## Usage examples` 且不得出现 `not implemented`"
+acc handoff prepare --work W-1 --from-attempt A-1 --to-agent workbuddy-ai-c \
+  --next-action "..." --verify-cmd "python -m unittest discover -s tests -v" \
+  --acceptance-check "补充的可判定条件" \
+  --file-to-read README.md --file-to-read logslice/cli.py --file-to-read tests/test_core.py
+acc resume --work W-1 --write <仓库目录>
+```
+
+- `work_items` 新增 `acceptance_checks`（旧库由 `ensure_columns` 自动迁移）；`handoff prepare --acceptance-check` 缺省继承工作项 checks 并与传入值去重合并，`--file-to-read` 只接受仓库内相对路径（拒绝绝对路径/盘符/`..`）。
+- `lean resume` 输出“验收细则（必须逐条满足）”“最小读取集”两节，并明确约束：不列目录/递归搜索；只读相关文件；不读 `__init__.py`/`__main__.py`/smoke/无关测试（除非它就是修改目标）；除 `verify_cmd` 外不跑演示或额外验证命令；验收命令修改前后各跑一次。`full` 兼容展示两节。
+- 真实 WorkBuddy AI 5.12.5 Agent B 同 `logslice` 基线复测：**8 requests / 358,633 tokens、0 follow-up、独立验收首轮 23/23、27 tests OK**；较 v0.9 B（25 / 1,265,184）**-68.0% 请求 / -71.65% Token**，较人工对照 B2（12 / 612,439）**-33.33% / -41.44%**，较上一轮 lean 初跑（16 / 655,388）**-50.0% / -45.28%**。
+- 工具调用 9 次（Read 4 = resume + 最小读取集 3 文件；Bash 2 = 验收命令修改前后各一次；Edit 2；Write 1），无 Glob、无包入口/smoke 读取、**0 次 TaskCreate/TaskUpdate**；`logslice/core.py` 与 `logslice/cli.py` sha256 与接手前一致。首次有效修改 61.139s（因先跑基线测试，比 lean 初跑慢），总时长 92.167s（仍低于 v0.9 B 135.3s 与 B2 107.9s）。
+- 复测台账与证据：`trials/v09-lean-minread-2026-12-21/`（`REPORT.md`、`acc.db`、`evidence/resume_lean.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_minread.json`、`evidence/retest_acceptance.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_minread.txt`）。
+
 ## v0.8 新增：Agent 两层能力（宿主驱动层默认 + 可选独立 API Agent 层）
 
 对应 `docs/DECISIONS.md` DEC-029；设计与安全边界详见 [`docs/AGENT_LAYERS.md`](../docs/AGENT_LAYERS.md)，实测见 [`trials/v08-agent-layers-2026-12-21/REPORT.md`](../trials/v08-agent-layers-2026-12-21/REPORT.md)。
@@ -429,7 +450,7 @@ acc metrics report [--format json]
 
 ## 哪些是真实的，哪些是模拟的
 
-- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）；v0.7 的真实子进程终止/PID 探针/文件交接/独立验证演示、Core 流量计数与 `poll_interval_s` 上报、Claude Code `--live` 未登录探测（不存在外部 Agent 或 LLM 调用）；v0.8 的两层状态/独立 Agent 工具循环/审计与 metrics 动态计数（端到端模型服务为本机假 OpenAI 兼容 HTTP 服务，不是真实外部模型）；v0.9 对豆包与 WorkBuddy AI 5.12.5 的真实桌面/本地接口操作与五项 Session 能力实测、真实 `logslice` 任务的 A 中断→ACC 交接→B 接续→独立验收，以及与人工交接分支 B2 的 Token/耗时对照（操作代理经桌面 UI 自动化执行；具体证据见 `trials/v09-real-objects-2026-12-21/`）。
+- **真实**：`acc.py` 全部逻辑与命令、豆包侧的所有读写、示例产物文件、v0.2 唤醒命令的本地子进程执行；v0.3 的 MCP stdio 测试、MCP 壳经 Supergateway 在本机回环暴露、`acc_host.py` 经官方 MCP Client 调用；v0.4 的本地 HTTP 移动审批桥（签名链接、GET 展示、POST 本人批准、单次/过期/指纹校验）；v0.6 的云主机 Core ↔ Sora Node 真实跨网络 mTLS 配对、心跳、远程白名单截图、任务自动关闭、进程被杀自动重启重连与撤销（经 Pinggy raw TCP 临时隧道，均在两台真实环境执行并由测试/数据库/日志核对）；v0.7 的真实子进程终止/PID 探针/文件交接/独立验证演示、Core 流量计数与 `poll_interval_s` 上报、Claude Code `--live` 未登录探测（不存在外部 Agent 或 LLM 调用）；v0.8 的两层状态/独立 Agent 工具循环/审计与 metrics 动态计数（端到端模型服务为本机假 OpenAI 兼容 HTTP 服务，不是真实外部模型）；v0.9 对豆包与 WorkBuddy AI 5.12.5 的真实桌面/本地接口操作与五项 Session 能力实测、真实 `logslice` 任务的 A 中断→ACC 交接→B 接续→独立验收，以及与人工交接分支 B2 的 Token/耗时对照（操作代理经桌面 UI 自动化执行；具体证据见 `trials/v09-real-objects-2026-12-21/`）；以及两轮同基线 Token 复测（lean 初跑与验收前置/最小读取集，共 3 次真实 WorkBuddy AI B 会话，证据见 `trials/v09-resume-lean-2026-12-21/` 与 `trials/v09-lean-minread-2026-12-21/`）。
 - **模拟/受控替身**：WorkBuddy-1/2 的进度、产物、确认与失效信号由演示脚本以“用户代为登记”的方式写入；演示脚本里的 Node 心跳是手工命令，演示里的“Sora”只是本地 SQLite 中的节点记录，唤醒命令在本机执行（v0.6 的真实跨网络 Node 见上，不在此模拟范围内）；v0.3 的“远程宿主”是 `acc_host.py` 替身，不是真实手机 App；v0.4 的“手机审批”若仅在电脑浏览器/脚本中验证，也只是本机客户端模拟，不冒充真实手机已完成；v0.7 的 `acc_worker.py` 是确定性受控测试执行器，演示中的 worker-a/worker-b 不是原生商业 Agent，不能据此宣称已接管 Claude Code/Codex/WorkBuddy 等真实会话；v0.8 独立 API 层的端到端测试使用本机假 OpenAI 兼容服务，不冒充真实厂商 API 联调。
 - 因此 v0.2/v0.3/v0.4 证明的是：**状态机、安全约束、MCP 传输封装与单次移动审批链接可以按预期工作**；v0.6 证明真实跨网络 Core↔Node mTLS 与受控桌面执行可行；v0.7 证明 ACC 自身的四层边界声明、失效检测、交接/续接/验收证据门与耗时/成本度量在受控执行器上闭环可行；v0.8 证明默认宿主层保持零模型调用，独立 API 层在同内核/白名单/审计约束下可独立完成只读查询、pending 审批发起与自有 Attempt 留痕（假 API 服务验证）；v0.9 证明豆包与 WorkBuddy AI 的真实会话五项能力可经桌面 UI/本地只读路径操作，ACC 能保存真实开发任务的中间状态并让接手 Agent 完成续接与独立验收，但当前仍是 UI 自动化桥接而非稳定原生 API，且交接 Token 成本高于人工对照。跨公网固定入口、真实手机宿主装载、稳定原生商业 Agent API 适配、真实外部模型 API 兼容性仍需单独验证。
 
@@ -453,6 +474,8 @@ acc metrics report [--format json]
 | DEC-028 v0.7 能力矩阵与接续闭环 | `acc_continuity.py` + `acc.py` 包装：`adapter matrix/declare/probe`、`attempt watch/heartbeat/monitor/diagnose`、`incident`、handoff constraints/decisions/snapshot、verify 证据门、`continuity report`、metrics/traffic、`poll_interval_s`；`acc_worker.py` + `demo_v07.py` 真实受控闭环 |
 | DEC-029 v0.8 Agent 两层能力 | `acc_agent_runtime.py` + `acc.py`：`agent layers`、`agent run`（OpenAI 兼容 API 最小 Agent loop + 10 工具白名单 + Attempt 归属校验 + API Key 脱敏）；`agent_runs`/`model_calls` 审计；`metrics report` 动态 token 计数；`adapter matrix` 附 `agent_layers`；默认宿主驱动层仍零模型调用 |
 | DEC-030 v0.9 真实对象验证 | 豆包/WorkBuddy AI 五项 Session 能力实测与证据化声明（`trials/v09-real-objects-2026-12-21/`）；真实 `logslice` 交接 `W-1/H-1/A-1/A-2`、独立验收与人工对照；矩阵/报告见 `docs/ADAPTER_MATRIX.md` 与同目录 `REPORT.md` |
+| DEC-031 v0.9 lean resume | `resume` 默认 `lean`、`--profile full` 兼容；过滤仓库外/绝对路径产物、移除操作方命令与自述块、显式接手约束；复测 `trials/v09-resume-lean-2026-12-21/` |
+| DEC-032 v0.9 验收前置与最小读取集 | `work create --acceptance-check`、`handoff prepare --acceptance-check/--file-to-read`、`work_items.acceptance_checks` 旧库迁移；`lean resume` 输出验收细则/最小读取集并禁止额外探索/演示命令；复测 `trials/v09-lean-minread-2026-12-21/` |
 
 ## 设计细节：为什么用 `--fence` 而不是“最后写入获胜”
 
@@ -465,7 +488,7 @@ acc metrics report [--format json]
 - **单 PC 执行器授权与结果回传边界**：`executor_enrolled_node` 仍为单值，多 Node 需后续拆分；结果回传 at-most-once（回传连续失败时 Core 侧动作停留 `running`），截图等产物仍在 Node 本机。
 - **移动审批桥尚未公网化**：默认 127.0.0.1，局域网需显式 `--host 0.0.0.0` 且依赖可信 Wi-Fi；没有 TLS、自动推送、设备配对与撤销列表。
 - **真实对象 Session 接入仍是 UI/本地只读桥接**：v0.9 已实测豆包与 WorkBuddy AI 的发现/读取/发送/恢复/取消，但 WorkBuddy AI 的发送/取消/恢复依赖桌面 UI 自动化（`codebuddy` CLI 独立运行认证失败、本地端口不是会话 API），豆包全部依赖桌面 UI/AX；尚无稳定原生 API / ACP adapter，UI 版本或窗口状态变化会使适配失效；豆包无 Token 用量接口，WorkBuddy AI `verify_handoff` 未验证。
-- **v0.9 交接成本对照暴露新的开销（已由 lean resume 部分优化）**：v0.9 ACC 分支首次有效修改快 27.519s、人工搬运 0 vs 1 次，但 total token 约 2.07 倍（1,265,184 vs 612,439）、requests 25 vs 12、tool calls 39 vs 18；主因是 B 额外任务管理、检查 ACC 项目/同级副本以及 `.acc/resume.md` 中命令提示引发探索。v0.9 lean 复测（DEC-031）将 ACC 分支初跑降到 16 requests / 655,388 tokens（较 v0.9 B -36.0% / -48.2%，较人工 B2 +7.0%），TaskCreate/TaskUpdate 为 0、首次修改 30.881s；计入一次 README 标题措辞 follow-up 为 18 / 757,810 tokens（仍 -28.0% / -40.1%）。仍需在后续任务中把精确验收条件前置，并复测豆包等其他宿主与更长任务。
+- **v0.9 交接成本对照暴露新的开销（已由 lean resume 与验收前置/最小读取集优化）**：v0.9 ACC 分支首次有效修改快 27.519s、人工搬运 0 vs 1 次，但 total token 约 2.07 倍（1,265,184 vs 612,439）、requests 25 vs 12、tool calls 39 vs 18；主因是 B 额外任务管理、检查 ACC 项目/同级副本以及 `.acc/resume.md` 中命令提示引发探索。v0.9 lean 复测（DEC-031）将 ACC 分支初跑降到 16 requests / 655,388 tokens（较 v0.9 B -36.0% / -48.2%，较人工 B2 +7.0%），TaskCreate/TaskUpdate 为 0、首次修改 30.881s；计入一次 README 标题措辞 follow-up 为 18 / 757,810 tokens（仍 -28.0% / -40.1%）。v0.9 验收前置/最小读取集复测（DEC-032）进一步降到 **8 requests / 358,633 tokens、0 follow-up、独立验收首轮 23/23**（较 v0.9 B -68.0% / -71.65%，较 lean 初跑 -50.0% / -45.28%）；仍需在豆包等其他宿主与更长任务上复测。
 - **失效信号半自动**：v0.7 已有 PID 探针、心跳超时、session closed 与 incident 分类，但无磁盘级持久化轮询守护（`attempt monitor` 是一次性扫描），也未采真人对照交接样本；交接耗时是秒级精度。
 - **只验证受控测试执行器**：`acc_worker.py` 是确定性脚本（零 LLM），不是外部 Agent；不能把 `demo_v07.py` 的 accepted 当作原生商业 Agent 能力证据。
 - **MCP 壳只覆盖 10 个窄工具**：没有暴露完整 CLI、会话/尝试/产物登记与 `events`；需要这些操作时仍走本机 CLI 或 Skill。
