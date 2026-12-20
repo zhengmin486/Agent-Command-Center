@@ -19,6 +19,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -1006,7 +1007,9 @@ class ApprovalBridgeHandler(BaseHTTPRequestHandler):
         self._send(status, body)
 
     def log_message(self, fmt, *args):
-        print(f"[bridge] {self.address_string()} - {fmt % args}", flush=True)
+        msg = fmt % args
+        msg = re.sub(r"/approve/[A-Za-z0-9._~%\-]+", "/approve/<redacted>", msg)
+        print(f"[bridge] {self.address_string()} - {msg}", flush=True)
 
 
 def cmd_bridge_serve(args):
