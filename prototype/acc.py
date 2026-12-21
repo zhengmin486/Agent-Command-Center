@@ -4306,6 +4306,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--max-sessions", type=int, default=200, help="单轮最多扫描会话数（默认 200）")
     x.add_argument("--max-tail-bytes", type=int, default=262144, help="JSONL 首轮尾部字节数（默认 256KB）")
     x.add_argument("--auto-handoff", action="store_true", help="观察到 needs_takeover 时自动生成 draft 交接提案（默认关闭；不自动接管）")
+    x.add_argument("--request-approval", action="store_true", help="配合 --auto-handoff：为 draft 交接提案自动创建 pending 接管审批（需用户批准；拒绝/过期不重试）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_observe_workbuddy)
     x = po.add_parser("list", help="查看已观察会话")

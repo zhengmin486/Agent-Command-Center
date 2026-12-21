@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v0.11/v0.12 WorkBuddy 本地只读观察层（workbuddy-local-v1）。
+"""ACC v0.11/v0.12/v0.14 WorkBuddy 本地只读观察层（workbuddy-local-v1）。
 
 只读取 WorkBuddy 本地 SQLite（mode=ro）与 projects/**/*.jsonl 的尾部/增量字节，
 不写 WorkBuddy 数据源、不调用模型、不把对话正文复制进 ACC。观察结果落 ACC 的
@@ -7,6 +7,9 @@ observed_sessions / observer_cursors / observer_file_cursors / observer_scans，
 事件写 events 并用 dedupe_key 幂等；只有显式终止信号才联动 Attempt。
 v0.12 可选 `--auto-handoff`：观察到 needs_takeover 时只生成 draft 交接提案，
 不自动交付/唤醒/执行接管。
+v0.14 可选 `--request-approval`（需配合 `--auto-handoff`）：为 draft/已有交接提案
+自动创建 pending 接管审批；同一交接包内容只自动请求一次，拒绝/过期后不自动重试，
+仍须用户批准后才会由 `acc takeover apply` 执行接管。
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acc as kernel
+import acc_takeover
 
 ADAPTER_ID = "workbuddy-local-v1"
 SOURCE_PRODUCT = "WorkBuddy"
@@ -668,10 +672,16 @@ def _propose_takeover(conn, *, observer_id: str, agent_id: str, external_id: str
 def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_dir: Path,
               observer_id: str, agent_id: str, since_hours: float, stale_seconds: int,
               active_seconds: int, max_sessions: int, max_tail_bytes: int,
-              auto_handoff: bool = False) -> dict:
+              auto_handoff: bool = False, request_approval: bool = False) -> dict:
+    if request_approval and not auto_handoff:
+        raise ValueError("request_approval 需要同时启用 auto_handoff。")
     started = time.time()
     stats = {"sessions_scanned": 0, "sessions_changed": 0, "files_read": 0, "bytes_read": 0,
-             "events_emitted": 0, "errors": 0, "llm_calls": 0}
+             "events_emitted": 0, "errors": 0, "llm_calls": 0,
+             "takeover_approvals_created": 0, "takeover_approvals_reused": 0,
+             "takeover_approvals_skipped": 0}
+    if request_approval:
+        stats["events_emitted"] += int(kernel.expire_approvals(conn) or 0)
     _ensure_agent(conn, agent_id, db_path)
 
     source_key = f"{ADAPTER_ID}:{db_path}"
@@ -791,6 +801,31 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
                     acc_session_id=sess["id"], result=result, linked=linked,
                 )
                 stats["events_emitted"] += takeover_events
+                if request_approval:
+                    for proposal in takeover_proposals:
+                        proposal_handoff = proposal.get("handoff")
+                        if not proposal_handoff:
+                            continue
+                        try:
+                            approval_result = acc_takeover.request_takeover(
+                                conn, proposal_handoff, auto=True, requested_by=observer_id,
+                                actor="adapter_observation", source="adapter_observation",
+                                note=f"observer {observer_id} auto request for {external_id}",
+                            )
+                        except (ValueError, sqlite3.Error, OSError) as exc:
+                            proposal["approval"] = {"outcome": "skipped", "reason": "error",
+                                                    "error": str(exc)}
+                            stats["takeover_approvals_skipped"] += 1
+                            continue
+                        proposal["approval"] = approval_result
+                        stats["events_emitted"] += int(approval_result.get("events_emitted", 0) or 0)
+                        outcome = approval_result.get("outcome")
+                        if outcome == "created":
+                            stats["takeover_approvals_created"] += 1
+                        elif outcome == "reused":
+                            stats["takeover_approvals_reused"] += 1
+                        else:
+                            stats["takeover_approvals_skipped"] += 1
             sessions_out.append({
                 "external_session_id": external_id, "acc_session": sess["id"],
                 "classification": result["classification"], "confidence": result["confidence"],
@@ -839,6 +874,10 @@ def _default_observer_id() -> str:
 def cmd_observe_workbuddy(args):
     _, db_path, projects_dir = _resolve_paths(args)
     observer_id = args.observer_id or _default_observer_id()
+    auto_handoff = bool(getattr(args, "auto_handoff", False))
+    request_approval = bool(getattr(args, "request_approval", False))
+    if request_approval and not auto_handoff:
+        kernel.die("--request-approval 需要与 --auto-handoff 一起使用。")
     conn = kernel.connect()
     if args.loop:
         try:
@@ -849,7 +888,7 @@ def cmd_observe_workbuddy(args):
                     agent_id=args.agent, since_hours=args.since_hours, stale_seconds=args.stale_seconds,
                     active_seconds=args.active_seconds, max_sessions=args.max_sessions,
                     max_tail_bytes=args.max_tail_bytes,
-                    auto_handoff=bool(getattr(args, "auto_handoff", False)),
+                    auto_handoff=auto_handoff, request_approval=request_approval,
                 )
                 _print_scan(result, args.format)
                 time.sleep(max(1, args.interval))
@@ -863,7 +902,7 @@ def cmd_observe_workbuddy(args):
         db_path=db_path, projects_dir=projects_dir, observer_id=observer_id, agent_id=args.agent,
         since_hours=args.since_hours, stale_seconds=args.stale_seconds, active_seconds=args.active_seconds,
         max_sessions=args.max_sessions, max_tail_bytes=args.max_tail_bytes,
-        auto_handoff=bool(getattr(args, "auto_handoff", False)),
+        auto_handoff=auto_handoff, request_approval=request_approval,
     )
     _print_scan(result, args.format)
     conn.close()
@@ -878,6 +917,10 @@ def _print_scan(result: dict, fmt: str):
           f"错误 {result['errors']}，LLM 调用 {result['llm_calls']}")
     if result.get("takeover_handoffs"):
         print(f"已生成 {result['takeover_handoffs']} 个 draft 交接提案（未自动交付或执行接管）。")
+    if result.get("takeover_approvals_created") or result.get("takeover_approvals_reused") \
+            or result.get("takeover_approvals_skipped"):
+        print(f"已自动发起 {result.get('takeover_approvals_created', 0)} 个 pending 接管审批"
+              f"（复用 {result.get('takeover_approvals_reused', 0)}，跳过 {result.get('takeover_approvals_skipped', 0)}）。")
     for s in result["sessions"]:
         if "error" in s:
             print(f"  [error] {s.get('external_session_id') or '?'}：{s['error']}")

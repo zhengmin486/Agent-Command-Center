@@ -179,6 +179,135 @@ class TakeoverTestCase(unittest.TestCase):
         self.assertIn("exhausted", out)
         self.assertEqual(self.rows("SELECT * FROM approvals"), [])
 
+    def add_running_attempt(self, session_id):
+        """夹具：在 W-1 上造一个由 session_id 对应 Agent 持有的 running Attempt。
+
+        attempt start 会把工作项改为 in_progress；接管 apply 要求工作项为 blocked，
+        因此这里把夹具状态复位为 blocked，以构造“blocked + 已有 running Attempt”边界。
+        """
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", session_id)
+        conn = sqlite3.connect(str(self.db))
+        try:
+            conn.execute("UPDATE work_items SET status='blocked' WHERE id='W-1'")
+            conn.commit()
+        finally:
+            conn.close()
+        return self.rows("SELECT * FROM attempts WHERE work_id='W-1' AND status='running'")[0]
+
+    def test_expired_approval_is_rejected_and_not_consumed(self):
+        self.prepare_handoff()
+        ap_id, _ = self.request()
+        self.approve_via_chat(ap_id)
+
+        # 模拟用户批准后迟迟未执行：审批已过期（expire_approvals 只回收 pending，
+        # 这里直接把 expires_at 调到过去，触发 apply 内的 _approval_expired 校验）。
+        conn = sqlite3.connect(str(self.db))
+        try:
+            conn.execute("UPDATE approvals SET expires_at=? WHERE id=?",
+                         ("2000-01-01T00:00:00Z", ap_id))
+            conn.commit()
+        finally:
+            conn.close()
+        before_ap = dict(self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0])
+
+        out = self.run_acc("takeover", "apply", "--handoff", "H-1", "--approval", ap_id, expect=1)
+        self.assertIn("已过期", out)
+        self.assertIn("不能用于接管", out)
+        self.assertEqual(dict(self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0]), before_ap)
+        self.assertEqual(self.rows("SELECT status FROM handoffs WHERE id='H-1'")[0]["status"], "draft")
+        self.assertEqual(self.rows("SELECT status FROM work_items WHERE id='W-1'")[0]["status"], "blocked")
+        self.assertEqual(len(self.rows("SELECT * FROM attempts")), 1)
+
+    def test_apply_reuses_running_attempt_of_same_target_agent(self):
+        self.prepare_handoff()
+        running = self.add_running_attempt("S-2")
+        self.assertEqual(running["agent_id"], "workai")
+        ap_id, _ = self.request()
+        self.approve_via_chat(ap_id)
+
+        out = self.run_acc("takeover", "apply", "--handoff", "H-1", "--approval", ap_id)
+        self.assertIn("复用 running Attempt", out)
+        self.assertNotIn("新建 Attempt", out)
+        self.assertIn(running["id"], out)
+
+        h = self.rows("SELECT * FROM handoffs WHERE id='H-1'")[0]
+        self.assertEqual(h["status"], "delivered")
+        self.assertEqual(h["to_attempt"], running["id"])
+        attempts = {a["id"]: a for a in self.rows("SELECT * FROM attempts")}
+        self.assertEqual(len(attempts), 2, "复用分支不应新建 Attempt")
+        after = attempts[running["id"]]
+        self.assertEqual(after["status"], "running")
+        self.assertEqual(after["agent_id"], "workai")
+        self.assertEqual(after["session_id"], "S-2")
+        self.assertEqual(after["fence"], running["fence"])
+        ap = self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0]
+        self.assertIsNotNone(ap["consumed_at"])
+        self.assertEqual(ap["consumed_by"], f"takeover:H-1:{running['id']}")
+
+    def test_apply_rejects_running_attempt_of_other_agent(self):
+        self.prepare_handoff()
+        other = self.add_running_attempt("S-1")
+        self.assertEqual(other["agent_id"], "workbuddy")
+        ap_id, _ = self.request()
+        self.approve_via_chat(ap_id)
+
+        h_before = dict(self.rows("SELECT * FROM handoffs WHERE id='H-1'")[0])
+        a_before = dict(self.rows("SELECT * FROM attempts WHERE id=?", (other["id"],))[0])
+        w_before = dict(self.rows("SELECT * FROM work_items WHERE id='W-1'")[0])
+
+        out = self.run_acc("takeover", "apply", "--handoff", "H-1", "--approval", ap_id, expect=1)
+        self.assertIn("其他 Agent", out)
+        self.assertIn(other["id"], out)
+        self.assertIn("与接管目标 workai 不一致", out)
+
+        self.assertEqual(dict(self.rows("SELECT * FROM handoffs WHERE id='H-1'")[0]), h_before)
+        self.assertEqual(dict(self.rows("SELECT * FROM attempts WHERE id=?", (other["id"],))[0]), a_before)
+        self.assertEqual(dict(self.rows("SELECT * FROM work_items WHERE id='W-1'")[0]), w_before)
+        self.assertEqual(len(self.rows("SELECT * FROM attempts")), 2)
+        ap = self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0]
+        self.assertIsNone(ap["consumed_at"])
+        self.assertIsNone(ap["consumed_by"])
+
+    def test_apply_with_explicit_session(self):
+        self.prepare_handoff()
+        # workai 名下另登记一个已关闭 Session，用于“非 active”拒绝分支。
+        self.run_acc("session", "register", "--agent", "workai", "--title", "workai 已关闭会话",
+                     "--ref", "workai-closed")
+        self.run_acc("session", "close", "--id", "S-3")
+        ap_id, _ = self.request()
+        self.approve_via_chat(ap_id)
+
+        # 显式指定别的 Agent 的 active Session → 拒绝，且不消费审批。
+        out = self.run_acc("takeover", "apply", "--handoff", "H-1", "--approval", ap_id,
+                           "--session", "S-1", expect=1)
+        self.assertIn("不是接管目标 workai", out)
+        self.assertEqual(self.rows("SELECT status FROM handoffs WHERE id='H-1'")[0]["status"], "draft")
+        self.assertEqual(len(self.rows("SELECT * FROM attempts")), 1)
+        self.assertIsNone(self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0]["consumed_at"])
+
+        # 显式指定目标 Agent 但非 active 的 Session → 拒绝。
+        out = self.run_acc("takeover", "apply", "--handoff", "H-1", "--approval", ap_id,
+                           "--session", "S-3", expect=1)
+        self.assertIn("不是 active", out)
+        self.assertEqual(self.rows("SELECT status FROM handoffs WHERE id='H-1'")[0]["status"], "draft")
+        self.assertEqual(len(self.rows("SELECT * FROM attempts")), 1)
+        self.assertIsNone(self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0]["consumed_at"])
+
+        # 显式指定目标 Agent 的 active Session → 成功。
+        out = self.run_acc("takeover", "apply", "--handoff", "H-1", "--approval", ap_id,
+                           "--session", "S-2")
+        self.assertIn("接管已执行", out)
+        self.assertIn("session=S-2", out)
+        a2 = self.rows("SELECT * FROM attempts WHERE id='A-2'")[0]
+        self.assertEqual(a2["session_id"], "S-2")
+        self.assertEqual(a2["agent_id"], "workai")
+        self.assertEqual(a2["status"], "running")
+        h = self.rows("SELECT * FROM handoffs WHERE id='H-1'")[0]
+        self.assertEqual(h["status"], "delivered")
+        self.assertEqual(h["to_attempt"], "A-2")
+        ap = self.rows("SELECT * FROM approvals WHERE id=?", (ap_id,))[0]
+        self.assertEqual(ap["consumed_by"], "takeover:H-1:A-2")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

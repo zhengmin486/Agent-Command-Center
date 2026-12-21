@@ -295,6 +295,117 @@ class TestObserverAutoHandoff(ObserverTestCase):
         self.assertEqual(self.acc_rows("SELECT * FROM handoffs"), [])
 
 
+class TestObserverAutoRequestApproval(ObserverTestCase):
+    def _session_id(self, ref):
+        rows = self.acc_rows("SELECT id FROM sessions WHERE external_ref=? AND agent_id='workbuddy'", (ref,))
+        return rows[-1]["id"]
+
+    def _prepare_cancelled_work(self):
+        self.run_acc("agent", "add", "--id", "workbuddy", "--name", "WorkBuddy")
+        self.run_acc("agent", "add", "--id", "workai", "--name", "WorkAI", "--role", "both")
+        self.run_acc("work", "create", "--title", "自动审批工作项", "--reviewer", "doubao")
+        self.run_acc("session", "register", "--agent", "workbuddy", "--title", CANCELLED, "--ref", CANCELLED)
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", self._session_id(CANCELLED))
+
+    def test_auto_creates_pending_approval_and_reuses_without_duplicates(self):
+        self._prepare_cancelled_work()
+        first = self.observe("--auto-handoff", "--request-approval")
+        self.assertEqual(first["takeover_handoffs"], 1)
+        self.assertEqual(first["takeover_approvals_created"], 1)
+        self.assertEqual(first["takeover_approvals_reused"], 0)
+        self.assertEqual(first["takeover_approvals_skipped"], 0)
+        cancelled = [s for s in first["sessions"] if s["external_session_id"] == CANCELLED][0]
+        proposal = cancelled["takeover_proposals"][0]
+        self.assertEqual(proposal["status"], "prepared")
+        self.assertEqual(proposal["approval"]["outcome"], "created")
+        self.assertEqual(proposal["approval"]["approval_id"], "AP-1")
+        self.assertEqual(proposal["approval"]["approval_status"], "pending")
+
+        approvals = self.acc_rows("SELECT * FROM approvals")
+        self.assertEqual(len(approvals), 1)
+        ap = approvals[0]
+        self.assertEqual(ap["action"], "takeover.execute")
+        self.assertEqual(ap["status"], "pending")
+        self.assertEqual(ap["work_id"], "W-1")
+        self.assertEqual(ap["agent_id"], "workai")
+        self.assertEqual(ap["requested_by"], "test-observer")
+        self.assertEqual(json.loads(ap["payload"])["handoff"], "H-1")
+        # 自动审批仍然只是 pending：交接包与工作项不被自动推进。
+        self.assertEqual(self.acc_rows("SELECT status FROM handoffs WHERE id='H-1'")[0]["status"], "draft")
+        self.assertEqual(self.acc_rows("SELECT status FROM work_items WHERE id='W-1'")[0]["status"], "blocked")
+        self.assertEqual(len(self.acc_rows("SELECT * FROM attempts WHERE work_id='W-1'")), 1)
+        self.assertEqual(len(self.acc_rows(
+            "SELECT * FROM events WHERE type='approval.requested'")), 1)
+        self.assertEqual(len(self.acc_rows(
+            "SELECT * FROM events WHERE type='takeover.requested'")), 1)
+
+        second = self.observe("--auto-handoff", "--request-approval")
+        self.assertEqual(second["takeover_approvals_created"], 0)
+        self.assertEqual(second["takeover_approvals_reused"], 1)
+        self.assertEqual(second["takeover_approvals_skipped"], 0)
+        self.assertEqual(second["events_emitted"], 0)
+        self.assertEqual(len(self.acc_rows("SELECT * FROM approvals")), 1)
+        cancelled2 = [s for s in second["sessions"] if s["external_session_id"] == CANCELLED][0]
+        self.assertEqual(cancelled2["takeover_proposals"][0]["status"], "existing")
+        self.assertEqual(cancelled2["takeover_proposals"][0]["approval"]["outcome"], "reused")
+        self.assertEqual(cancelled2["takeover_proposals"][0]["approval"]["approval_id"], "AP-1")
+
+    def test_rejected_approval_is_not_retried(self):
+        self._prepare_cancelled_work()
+        self.observe("--auto-handoff", "--request-approval")
+        conn = sqlite3.connect(str(self.db))
+        conn.execute("UPDATE approvals SET status='rejected', decided_by='user', decision_note='测试拒绝'"
+                     " WHERE id='AP-1'")
+        conn.commit()
+        conn.close()
+
+        result = self.observe("--auto-handoff", "--request-approval")
+        self.assertEqual(result["takeover_approvals_created"], 0)
+        self.assertEqual(result["takeover_approvals_reused"], 0)
+        self.assertEqual(result["takeover_approvals_skipped"], 1)
+        self.assertEqual(result["events_emitted"], 0)
+        cancelled = [s for s in result["sessions"] if s["external_session_id"] == CANCELLED][0]
+        approval = cancelled["takeover_proposals"][0]["approval"]
+        self.assertEqual(approval["outcome"], "skipped")
+        self.assertEqual(approval["reason"], "prior_rejected")
+        approvals = self.acc_rows("SELECT * FROM approvals")
+        self.assertEqual(len(approvals), 1)
+        self.assertEqual(approvals[0]["status"], "rejected")
+        self.assertEqual(len(self.acc_rows(
+            "SELECT * FROM events WHERE type='takeover.requested'")), 1)
+
+    def test_expired_approval_is_not_retried(self):
+        self._prepare_cancelled_work()
+        self.observe("--auto-handoff", "--request-approval")
+        conn = sqlite3.connect(str(self.db))
+        conn.execute("UPDATE approvals SET expires_at='2000-01-01T00:00:00Z' WHERE id='AP-1'")
+        conn.commit()
+        conn.close()
+
+        result = self.observe("--auto-handoff", "--request-approval")
+        self.assertEqual(result["takeover_approvals_created"], 0)
+        self.assertEqual(result["takeover_approvals_reused"], 0)
+        self.assertEqual(result["takeover_approvals_skipped"], 1)
+        self.assertEqual(result["events_emitted"], 1)  # 仅 approval.expired；不重新发起审批
+        cancelled = [s for s in result["sessions"] if s["external_session_id"] == CANCELLED][0]
+        approval = cancelled["takeover_proposals"][0]["approval"]
+        self.assertEqual(approval["outcome"], "skipped")
+        self.assertEqual(approval["reason"], "prior_expired")
+        approvals = self.acc_rows("SELECT * FROM approvals")
+        self.assertEqual(len(approvals), 1)
+        self.assertEqual(approvals[0]["status"], "expired")
+        self.assertEqual(len(self.acc_rows(
+            "SELECT * FROM events WHERE type='takeover.requested'")), 1)
+
+    def test_request_approval_requires_auto_handoff(self):
+        out = self.run_acc(
+            "observe", "workbuddy", "--home", str(self.home), "--db", str(self.wb_db),
+            "--projects-dir", str(self.projects), "--request-approval", expect=1,
+        )
+        self.assertIn("--auto-handoff", out)
+        self.assertFalse(self.db.exists())
+
+
 class TestObserverReporting(ObserverTestCase):
     def test_list_and_status_report_zero_llm_calls(self):
         self.observe()

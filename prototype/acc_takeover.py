@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""ACC v0.13 受控接管执行（审批门 + 新接手 Attempt + 交付 draft 交接包）。
+"""ACC v0.13/v0.14 受控接管执行（审批门 + 新接手 Attempt + 交付 draft 交接包）。
 
 设计边界：
 - `takeover request` 只创建 pending 审批，不改变 Work/Attempt/Handoff 状态。
 - `takeover apply` 必须拿到已批准、未过期、未消费且绑定同一交接包内容的审批；
   校验通过后才创建（或复用目标 Agent 的）running Attempt，并把 draft 交接包
   投递为 delivered，同时一次性消费审批。
+- v0.14 `request_takeover` 可由观察层 `observe --auto-handoff --request-approval`
+  复用：同一交接包内容只自动发起一次审批；用户拒绝/过期后不自动重试。
 - 不执行唤醒命令、不调用外部 Agent、不修改外部产品数据源。
 """
 from __future__ import annotations
@@ -40,62 +42,113 @@ def _expires_at(minutes: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _approval_result(row, outcome: str, extra: dict | None = None) -> dict:
+    out = {
+        "outcome": outcome,
+        "approval_id": row["id"],
+        "approval_status": row["status"],
+        "handoff": row["payload"] and json.loads(row["payload"]).get("handoff", ""),
+        "work": row["work_id"],
+        "to_agent": row["agent_id"],
+        "fingerprint": row["fingerprint"],
+        "expires_at": row["expires_at"],
+        "consumed_at": row["consumed_at"],
+        "events_emitted": 0,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def request_takeover(conn, handoff_id: str, *, risk: str = "medium", ttl_minutes: int = DEFAULT_TTL_MINUTES,
+                     note: str = "", requested_by: str = "acc", actor: str = "acc",
+                     source: str = "cli", auto: bool = False) -> dict:
+    """为 draft 交接包创建/复用 pending 审批；校验失败抛 ValueError（不退出进程）。
+
+    auto=True 供观察层使用：同一 scope+payload（即同一交接包内容哈希）只自动请求一次；
+    已有 pending/approved 则复用，已有 rejected/expired 则跳过，避免自动轮询反复打扰用户。
+    """
+    h = kernel.get_row(conn, "handoffs", handoff_id, "Handoff")
+    if h["status"] != "draft":
+        raise ValueError(f"Handoff {h['id']} 状态为 {h['status']}，只有 draft 才能发起接管审批。")
+    w = kernel.get_row(conn, "work_items", h["work_id"], "工作项")
+    if w["status"] != "blocked":
+        raise ValueError(f"工作项 {w['id']} 状态为 {w['status']}，只有 blocked 才能发起接管审批。")
+    ag = kernel.get_row(conn, "agents", h["to_agent"], "目标 Agent")
+    if ag["quota_state"] in kernel.UNAVAILABLE_QUOTA:
+        raise ValueError(f"目标 Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不能接管；"
+                         "请先更新配额状态或等待重置。")
+    if ttl_minutes <= 0:
+        raise ValueError("--ttl-minutes 必须大于 0。")
+    if risk not in RISK_LEVELS:
+        raise ValueError(f"未知风险级别 {risk}；可选：{', '.join(RISK_LEVELS)}")
+    payload = _approval_payload(h)
+    payload_text = kernel.canonical_payload(payload)
+    scope = _scope(h)
+    if auto:
+        latest = conn.execute(
+            "SELECT * FROM approvals WHERE action=? AND scope=? AND payload=? ORDER BY id DESC LIMIT 1",
+            (ACTION, scope, payload_text),
+        ).fetchone()
+        if latest is not None:
+            if latest["status"] in ("pending", "approved"):
+                return _approval_result(latest, "reused")
+            return _approval_result(latest, "skipped", {"reason": f"prior_{latest['status']}"})
+    existing = conn.execute(
+        "SELECT * FROM approvals WHERE work_id=? AND agent_id=? AND action=? AND scope=?"
+        " AND payload=? AND status='pending' ORDER BY id",
+        (h["work_id"], h["to_agent"], ACTION, scope, payload_text),
+    ).fetchone()
+    if existing is not None:
+        return _approval_result(existing, "reused")
+    expires_at = _expires_at(ttl_minutes)
+    fp = kernel.approval_fingerprint(h["work_id"], None, h["to_agent"], ACTION,
+                                     scope, risk, expires_at, payload_text)
+    apid = kernel.next_id(conn, "approvals", "AP")
+    ts = kernel.now()
+    conn.execute(
+        "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, payload, risk,"
+        " fingerprint, status, expires_at, note, requested_by, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (apid, h["work_id"], None, h["to_agent"], ACTION, scope, payload_text, risk,
+         fp, "pending", expires_at, note, requested_by, ts),
+    )
+    kernel.log(conn, "approval.requested", actor, work_id=h["work_id"], agent_id=h["to_agent"],
+               payload={"approval": apid, "action": ACTION, "scope": scope, "risk": risk,
+                        "fingerprint": fp, "expires_at": expires_at, "note": note,
+                        "payload": payload, "source": source, "requested_by": requested_by})
+    kernel.log(conn, "takeover.requested", actor, work_id=h["work_id"], agent_id=h["to_agent"],
+               payload={"approval": apid, "handoff": h["id"], "from_attempt": h["from_attempt"],
+                        "to_agent": h["to_agent"], "fingerprint": fp, "source": source})
+    conn.commit()
+    return {
+        "outcome": "created", "approval_id": apid, "approval_status": "pending",
+        "handoff": h["id"], "work": h["work_id"], "to_agent": h["to_agent"],
+        "fingerprint": fp, "expires_at": expires_at, "consumed_at": None, "events_emitted": 2,
+    }
+
+
 def cmd_takeover_request(args):
     conn = kernel.connect()
     try:
         kernel.expire_approvals(conn)
         conn.commit()
-        h = kernel.get_row(conn, "handoffs", args.handoff, "Handoff")
-        if h["status"] != "draft":
-            kernel.die(f"Handoff {h['id']} 状态为 {h['status']}，只有 draft 才能发起接管审批。")
-        w = kernel.get_row(conn, "work_items", h["work_id"], "工作项")
-        if w["status"] != "blocked":
-            kernel.die(f"工作项 {w['id']} 状态为 {w['status']}，只有 blocked 才能发起接管审批。")
-        ag = kernel.get_row(conn, "agents", h["to_agent"], "目标 Agent")
-        if ag["quota_state"] in kernel.UNAVAILABLE_QUOTA:
-            kernel.die(f"目标 Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不能接管；"
-                       "请先更新配额状态或等待重置。")
-        if args.ttl_minutes <= 0:
-            kernel.die("--ttl-minutes 必须大于 0。")
-        if args.risk not in RISK_LEVELS:
-            kernel.die(f"未知风险级别 {args.risk}；可选：{', '.join(RISK_LEVELS)}")
-        payload = _approval_payload(h)
-        payload_text = kernel.canonical_payload(payload)
-        scope = _scope(h)
-        expires_at = _expires_at(args.ttl_minutes)
-        fp = kernel.approval_fingerprint(h["work_id"], None, h["to_agent"], ACTION,
-                                         scope, args.risk, expires_at, payload_text)
-        existing = conn.execute(
-            "SELECT * FROM approvals WHERE work_id=? AND agent_id=? AND action=? AND scope=?"
-            " AND payload=? AND status='pending' ORDER BY id",
-            (h["work_id"], h["to_agent"], ACTION, scope, payload_text),
-        ).fetchone()
-        if existing is not None:
-            print(f"接管审批已存在：{existing['id']}（handoff={h['id']}，目标={h['to_agent']}，状态=pending）")
-            print(f"  fingerprint={existing['fingerprint']}；过期时间={existing['expires_at']}")
-            return
-        apid = kernel.next_id(conn, "approvals", "AP")
-        ts = kernel.now()
-        conn.execute(
-            "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, payload, risk,"
-            " fingerprint, status, expires_at, note, requested_by, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (apid, h["work_id"], None, h["to_agent"], ACTION, scope, payload_text, args.risk,
-             fp, "pending", expires_at, args.note, "acc", ts),
-        )
-        kernel.log(conn, "approval.requested", "acc", work_id=h["work_id"], agent_id=h["to_agent"],
-                   payload={"approval": apid, "action": ACTION, "scope": scope, "risk": args.risk,
-                            "fingerprint": fp, "expires_at": expires_at, "note": args.note,
-                            "payload": payload})
-        kernel.log(conn, "takeover.requested", "acc", work_id=h["work_id"], agent_id=h["to_agent"],
-                   payload={"approval": apid, "handoff": h["id"], "from_attempt": h["from_attempt"],
-                            "to_agent": h["to_agent"], "fingerprint": fp})
-        conn.commit()
-        print(f"已提交接管审批 {apid}：handoff={h['id']} → 目标 Agent {h['to_agent']}（[{args.risk}] {ACTION}）")
-        print(f"  work={h['work_id']}；fingerprint={fp}；状态=pending；过期时间={expires_at}")
-        print(f"  用户回复：acc approval ask --id {apid} 后，由用户明确回复「批准」或「拒绝」，"
-              f"再运行 acc approval reply --id {apid} --reply <原话> --fingerprint {fp}")
-        print(f"  批准后执行：acc takeover apply --handoff {h['id']} --approval {apid}")
+        try:
+            r = request_takeover(conn, args.handoff, risk=args.risk, ttl_minutes=args.ttl_minutes,
+                                 note=args.note, requested_by="acc", actor="acc", source="cli", auto=False)
+        except ValueError as e:
+            kernel.die(str(e))
+        if r["outcome"] == "created":
+            print(f"已提交接管审批 {r['approval_id']}：handoff={r['handoff']} → 目标 Agent {r['to_agent']}"
+                  f"（[{args.risk}] {ACTION}）")
+            print(f"  work={r['work']}；fingerprint={r['fingerprint']}；状态=pending；过期时间={r['expires_at']}")
+            print(f"  用户回复：acc approval ask --id {r['approval_id']} 后，由用户明确回复「批准」或「拒绝」，"
+                  f"再运行 acc approval reply --id {r['approval_id']} --reply <原话> --fingerprint {r['fingerprint']}")
+            print(f"  批准后执行：acc takeover apply --handoff {r['handoff']} --approval {r['approval_id']}")
+        else:
+            print(f"接管审批已存在：{r['approval_id']}（handoff={r['handoff']}，目标={r['to_agent']}，"
+                  f"状态={r['approval_status']}）")
+            print(f"  fingerprint={r['fingerprint']}；过期时间={r['expires_at']}")
     finally:
         conn.close()
 
@@ -153,6 +206,7 @@ def cmd_takeover_apply(args):
             if attempt["agent_id"] != h["to_agent"]:
                 kernel.die(f"工作项 {w['id']} 已有其他 Agent {attempt['agent_id']} 的 running Attempt "
                            f"{attempt['id']}，与接管目标 {h['to_agent']} 不一致。")
+            attempt_id = attempt["id"]
             sid = attempt["session_id"]
         else:
             if args.session:

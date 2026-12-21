@@ -335,6 +335,17 @@
 - 验证：`python prototype/test_acc_takeover.py` 5 个端到端用例通过（pending 门禁与聊天批准后 apply+ack、重复 request 复用、一次性审批防重放、拒绝审批、交接包内容变化失配、无 active Session、quota 排除）；`python prototype/test_acc.py` 33 tests OK / 1 skipped；`python prototype/test_acc_observe.py` 9 tests OK。
 - 边界：审批内容哈希绑定的是交接包原始 JSON 文本；artifact verify 更新交接包后需重新发起接管审批。当前仅支持同一 Work 单个 running Attempt 的严格模型；自动从观察层创建 pending 审批留待后续迭代。
 
+### DEC-038：v0.14 观察层自动发起接管审批
+- 状态：Accepted（2026-12-21；实现与 fixture 测试完成）
+- 背景：v0.12 观察层能自动生成 draft 交接提案，v0.13 已有受控接管审批门，但两者之间仍需人工运行 `takeover request`。个人 1.0 需要观察层在发现 `needs_takeover` 后直接把接管审批单准备好，同时保持“用户不批准就不执行”和“不重复打扰用户”的边界。
+- 决定：
+  1. `observe workbuddy` 增加可选 `--request-approval`（默认关闭，必须与 `--auto-handoff` 联用；`--loop` 透传）。
+  2. `acc_takeover.request_takeover(conn, handoff_id, ..., auto=True)` 供观察层复用：校验 draft 交接包、blocked Work、目标 Agent quota、TTL 与风险级别；以 `action=takeover.execute` + `scope` + `payload`（含交接包原始 payload SHA256）查找最新审批。已有 `pending`/`approved` 复用且不写新事件；已有 `rejected`/`expired` 返回 `skipped` 并带 `prior_<status>`，不自动重试；没有历史审批时创建 pending 审批并写 `approval.requested`/`takeover.requested`。
+  3. 观察层每轮在 `--request-approval` 模式下先执行 `expire_approvals` 清理过期审批并计入事件数；对带 handoff 的 proposal（`prepared` 或 `existing`）调用 `request_takeover(auto=True, requested_by=observer_id, actor/source=adapter_observation)`，结果写入 proposal 的 `approval` 字段；单个提案校验/数据库异常记为 `approval.outcome=skipped`，不中断整轮扫描。顶层统计新增 `takeover_approvals_created/reused/skipped`，创建审批的 2 个事件计入 `events_emitted`。
+  4. 安全边界：自动流程只创建 pending 审批，不替用户批准、不交付交接包、不创建接手 Attempt、不唤醒外部 Agent、不写 WorkBuddy 数据源；执行仍必须用户明确批准后由 `acc takeover apply` 完成。
+- 验证：`python prototype/test_acc_observe.py` 13 个用例通过（新增 4 个：自动创建 pending 且重复扫描复用不新增审批/事件、拒绝后跳过不重试、过期后标记 expired 且不重试、单独 `--request-approval` 报错且不建库）；`python prototype/test_acc_takeover.py` 9 个用例通过（含 ACC 并行分派给 WorkBuddy AI 补充的 4 个边界测试，其中发现并修复了 `takeover apply` 复用 running Attempt 分支缺少 `attempt_id` 赋值的实现缺陷）；`python prototype/test_acc.py` 33 tests OK / 1 skipped。真实只读扫描副本验证见 `trials/v14-auto-approval-2026-12-21/REPORT.md`。
+- 边界：自动请求复用同一份交接包内容哈希；若交接包后续被修改（如 artifact verify 更新），按 v0.13 语义旧审批失配，需要重新发起审批。自动创建审批的 `requested_by` 为 observer_id、actor/source 为 `adapter_observation`；用户批准/拒绝仍走会话审批原语。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
