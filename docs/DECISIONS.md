@@ -414,4 +414,12 @@
 - 资源冲突检测与隔离粒度。
 - 记忆数据结构、来源追踪和过期策略。
 - 自动执行与人工审批的风险边界。
-- 豆包 CLI 的事件流格式、退出码与额度耗尽表现；TRAE CLI 权益与桌面 IDE 会话的可接续范围。
+- 豆包 CLI 的事件流格式、退出码与额度耗尽表现；TRAE CLI 权益与桌面 IDE 会话的可接续范围。### DEC-041：控制通道按“真实入口 + 门禁”声明，不用 UI 自动化冒充会话控制（v1.2）
+- 状态：Accepted（2026-12-21；通道发现与受控调用骨架完成，端到端 send 仍被各 Agent 自身门禁挡住）
+- 背景：只读观察完成后，用户要求寻找不依赖桌面 UI 的控制通道（send / resume / cancel / read_status）。此前一度把桌面 AX 自动化视作兜底，但那既脆弱又无法交代失败原因。
+- 决定：
+  1. 新增 `acc_control.py` 与 `acc control matrix|plan|send|cancel`：按 Agent 登记 `transport`（`cli-headless` / `cli+app-server` / `none`）、入口脚本、解释器、必需环境变量、已知门禁；安装根发现顺序为 `--install-dir` → settings 缓存 → `ACC_<AGENT>_INSTALL` → Windows 卸载注册表项，禁止把个人绝对路径写进代码。
+  2. 能力只按证据声明：`cancel`/`read_status` 因为 ACC 自己 spawn 并持有 PID 与退出码，可 `supported`；`start`/`resume`/`send_message` 在真实 send 成功前一律 `unknown`，并把具体门禁（`auth_required` / `model_not_selected` / `quota_exhausted` / `config_missing`）写进 `adapter_capabilities.note`。没有非 UI 入口的 Agent（千问、豆包、TRAE CN）显式记 `unsupported` 并附结论依据。
+  3. 不代用户登录、不写外部应用配置/数据库、不逆向加密库；桌面授权继续走 ACC approval + executor。
+- 验证：`prototype/test_acc_control.py` 17 个合成 fixture 用例通过（发现/argv 组装/JSON 解析/门禁分类/超时/取消进程/矩阵落库）；原 `test_acc_first_batch` 8、`test_acc_observe` 13、`test_acc_v1` 5 全部通过。2026-12-21 本机实测：WorkBuddy 双版 CLI 2.185.0/2.181.0 可启动但 `-p` 报 `Authentication required`；ZCode 0.18.4 `-p` 报 `Select a model before sending a message`，`app-server --stdio` 可起且已探明信封与 `session/*` 方法面；千问/豆包/TRAE 无非 UI 入口。
+- 边界：`control send` 目前只在已登录/已选模型的 Agent 上能真正产生模型调用；ZCode app-server 还需实现反向请求 `session/requestRuntimePreferences` 应答才能建会话；WorkBuddy 后台会话面（`ps/attach/kill`）只覆盖 CLI 自己拉起的会话，不覆盖桌面 UI 会话。

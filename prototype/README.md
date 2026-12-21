@@ -21,6 +21,8 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_observe_zcode.py` | v1.1 ZCode 本地只读观察（`zcode-local-v1`）：只读 `~/.zcode/cli/db/db.sqlite` 的 session/turn_usage/model_usage 与运行进程存活检查，分类 completed/error/cancelled/running/stale/idle |
 | `acc_observe_qianwen.py` | v1.1 千问桌面本地只读观察（`qianwen-local-v1`）：只读 `qwen-agent/*/projects/*/sessions/sessions.json` 与 `thread-events.jsonl`，按轮次事件分类 |
 | `acc_observe_probe.py` | v1.1 首批 6 个 Agent 本地数据源探测（`observe first-batch`）：WorkBuddy 双版/ZCode/千问 ready，豆包/TRAE 本地库 encrypted，不改外部数据 |
+| `acc_control.py` | v1.2 控制通道：按 Agent 发现非桌面 UI 入口（CLI/协议服务）、组装 argv、受控调用与进程树取消；能力按证据写 `adapter_capabilities` |
+| `test_acc_control.py` | v1.2 控制通道测试（17 例：发现/argv/JSON 解析/门禁分类/超时/取消/矩阵落库） |
 | `acc_takeover.py` | v0.13/v0.14/v0.15 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包，不执行唤醒）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，幂等） |
 | `acc_daemon.py` | v1.0 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管，不替用户批准、不唤醒外部 Agent |
 | `acc_board.py` | v1.0 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/最近事件），零外部依赖、HTML 转义、只读生成 |
@@ -107,6 +109,20 @@ python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
 
+## v1.2 新增：控制通道（DEC-041）
+
+```bash
+python acc.py control matrix                       # 6 个 Agent 的入口/版本/门禁/能力矩阵
+python acc.py control matrix --agent zcode --format json
+python acc.py control plan --agent workbuddy --prompt "继续未完成的三件事" --resume sess_xxx
+python acc.py control send --agent workbuddy --prompt "ping" --timeout 60 --format json
+python acc.py control cancel --pid 12345
+```
+
+- `matrix` 会解析安装根（`--install-dir` → settings → `ACC_<AGENT>_INSTALL` → Windows 卸载注册表），跑一次 `--version` 确认入口可执行，并把 `session_control` 五项能力按证据落库；`--no-probe` 复用上次版本号。
+- `plan` 只打印 argv/环境不执行，用来核对不同 CLI 的参数形态：WorkBuddy `-p` 是布尔开关（提示词在末尾），ZCode `-p <text>` 自带参数（提示词紧跟其后）。
+- `send` 真正 spawn 子进程，解析 `--output-format json`，并按 `auth_required`/`model_not_selected`/`quota_exhausted`/`config_missing`/`timeout`/`agent_error` 分类失败原因；这一步不代替各 Agent 自己的登录/选模型门禁。
+- 2026-12-21 实测矩阵：WorkBuddy 双版有 CLI（2.185.0 / 2.181.0）但 `-p` 报 `Authentication required`；ZCode 0.18.4 `-p` 报 `Select a model before sending a message`，`app-server --stdio` 可起；千问/豆包/TRAE CN 无非 UI 入口，记 `unsupported`。
 ## v1.1 新增：首批 6 个 Agent 本地只读观察（DEC-040）
 
 - 首批范围锁定：WorkBuddy（国内版）、WorkBuddy AI（国际版）、豆包桌面、TRAE CN 免费版、千问桌面、ZCode。不把 Codex/Claude Code/OpenCode/Goose/Qwen Code CLI 混入首批。

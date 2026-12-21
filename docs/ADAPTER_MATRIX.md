@@ -104,3 +104,37 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 | Agent 显式 `attempt fail --reason ...` | 按原因映射 | 见上 | 记 `failure.detected` source=`explicit_report`；`process_exit` 等可由 watch 检测 source=`process_probe` |
 
 **降级路径**：原生 Agent 能力未验证时，ACC 只能提供：(1) 受控测试适配器/外部脚本执行续接；(2) 人工桥接（用户或宿主把 `acc resume`/`.acc/resume.md` 交给目标 Agent）；(3) API/CLI 探测成功后按证据逐项声明 supported。不得把 (1)/(2) 描述为原生 Agent 自动接续。
+## v1.2 控制通道（非桌面 UI 入口，2026-12-21 本机实测）
+
+目标：回答“ACC 能否不点桌面 UI 就向某个 Agent 发指令/读状态/取消”。结论来自本机真实进程、真实 CLI 与真实协议握手，`acc control matrix` 可复现。
+
+| Agent | 通道形态 | 入口 | 版本 | 门禁 / 结论 | session_control |
+| --- | --- | --- | --- | --- | --- |
+| WorkBuddy 国内版 | CLI + stdio 协议服务 | `<install>/versions/<ver>/resources/app.asar.unpacked/cli/bin/codebuddy` | CLI 2.185.0 | `-p` 报 `Authentication required`：CLI 与桌面端凭据不共享，需一次性 `codebuddy login` | cancel/read_status=supported，start/resume/send_message=unknown |
+| WorkBuddy AI 国际版 | 同上（独立 home） | 同上，`%USERPROFILE%\.workbuddy-ai` | CLI 2.181.0 | 同上 | 同上 |
+| ZCode | CLI + 自定义 stdio 协议 | `<install>/resources/glm/zcode.cjs` | 0.18.4 | `-p` 报 `Select a model before sending a message`；`app-server` 需客户端应答反向请求 | cancel/read_status=supported，其余 unknown |
+| 千问桌面 | 无 | — | — | `agent_host.exe` 为 Node SEA，仅命名管道 + 内部 ticket，无公开 CLI/HTTP 会话接口 | 全部 unsupported |
+| 豆包桌面 | 无 | — | — | 本地库非明文，本地端口只回 404 未知路由 | 全部 unsupported |
+| TRAE CN | 无 | — | 3.4.37 | `trae-cn` CLI 只能开窗口（`--mode ide|agent`），无会话子命令；无监听端口 | 全部 unsupported |
+
+### WorkBuddy 可用的控制面（已核对 `codebuddy --help`）
+
+- 无头调用：`-p/--print` + `--output-format text|json|stream-json`，`--input-format stream-json` 支持流式输入；
+- 续会话：`-r/--resume [sessionId]`、`-c/--continue`、`--session-id <uuid>`、`--fork-session`；
+- 协议服务：`--acp`（stdio ndJSON ACP）、`--acp-transport streamable-http`、`--serve`（Web UI + REST，`--port/--auth`）；
+- 后台会话：`--bg/--background`、`ps / logs / attach / kill / respawn / daemon`；
+- 注意：`ps` 在当前版本对宿主内部路由 `/internal/ps` 返回 `No mapping found`，后台会话面只覆盖 CLI 自己拉起的会话，不覆盖桌面 UI 里正在跑的会话。
+
+### ZCode app-server 协议形状（实测）
+
+- 传输：`node zcode.cjs app-server --stdio`，必须设 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=<install>/resources/config/provider/zcode-builtin.json`，否则报“无法定位 CLI ZCode Built-in Provider Config”。
+- 信封：`{"id":1,"method":"session/create","params":{...}}` —— **不是 JSON-RPC**，带 `jsonrpc` 字段会被 `-32600` 拒绝；参数不符会返回 Zod 明细（可据此反推 schema）。
+- 方法面：`session/create|send|resume|stop|setModel|list|read|events|subscribe|usage`、`session/lifecycle/getState`、`provider/refreshRegistry`。
+- `session/create` 必填 `params.workspace.workspacePath` 与 `workspaceKey`；创建过程中服务端会反向请求 `session/requestRuntimePreferences`，客户端 15s 内不应答即 `-32022 Client request timed out`。这是当前 ZCode 全自动控制的唯一缺口。
+
+### ACC 侧实现
+
+- `acc control matrix [--agent] [--no-probe] [--install-dir] [--format json]`：发现入口、跑 `--version` 确认可执行、把能力写进 `adapter_capabilities`（`supported` 必须带证据）。
+- `acc control plan`：只输出 argv/环境，不执行；`acc control send`：真正 spawn 并解析 `--output-format json`；`acc control cancel --pid`：终止自己拉起的进程树。
+- 门禁分类：`auth_required` / `model_not_selected` / `quota_exhausted` / `config_missing` / `timeout` / `agent_error`，与 `attempt diagnose` 的失效分类口径一致。
+- 边界：不代用户登录、不改外部应用配置与数据库、不做桌面 UI 自动化；桌面授权仍走 ACC approval + executor。

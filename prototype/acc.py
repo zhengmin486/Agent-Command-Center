@@ -3945,7 +3945,7 @@ def cmd_oauth_serve(args):
     acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
 
 
-ACC_VERSION = "1.1"
+ACC_VERSION = "1.2"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4377,6 +4377,9 @@ def build_parser() -> argparse.ArgumentParser:
     x = po.add_parser("status", help="查看观察计数、最近扫描与累计（llm_calls 恒为 0）")
     x.add_argument("--observer-id", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_observe_status)
+
+    # v1.2 控制通道：非桌面 UI 入口的发现与受控调用
+    _import_v06("acc_control").add_parser(sub)
 
     # v0.13 受控接管执行（审批门）
     ptk = sub.add_parser("takeover", help="受控接管：发起审批并在批准后创建接手 Attempt、交付 draft 交接包（v0.13）").add_subparsers(dest="sub", required=True)
