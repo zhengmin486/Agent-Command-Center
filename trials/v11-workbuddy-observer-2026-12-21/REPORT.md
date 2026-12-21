@@ -28,7 +28,7 @@
 
 ## 真实数据只读验证（交由 acc-verifier）
 
-独立试验库路径：`trials/v11-workbuddy-observer-2026-12-21/acc.db`。本轮按操作方指令未自行验收、未调用 ACC 命令，因此该库尚未生成；验证方执行：
+独立试验库路径：`trials/v11-workbuddy-observer-2026-12-21/acc.db`（已存在且含 v0.11 表结构，`observed_sessions=0`、`observer_scans=0`，本轮未写入观察数据）。按操作方指令未自行验收、未调用 ACC 命令；验证方执行：
 
 ```bash
 ACC_DB=trials/v11-workbuddy-observer-2026-12-21/acc.db \
