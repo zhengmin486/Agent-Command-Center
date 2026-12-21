@@ -319,6 +319,48 @@ class TestQianwenObserver(FirstBatchCase):
         self.assertEqual(second["events_emitted"], 0)
         self.assertEqual(after, before)
 
+    def test_incremental_event_read_and_partial_line(self):
+        sys.path.insert(0, str(HERE))
+        import acc_observe_qianwen as qw
+        old_db = os.environ.get("ACC_DB")
+        os.environ["ACC_DB"] = str(self.db)
+        qw._READ_CACHE.clear()
+        conn = qw.kernel.connect()
+        try:
+            kwargs = dict(home=self.home, project_filter=None, observer_id="inc-qw",
+                          agent_id="qianwen", since_hours=24, stale_seconds=900,
+                          active_seconds=120, max_sessions=200)
+            first = qw.scan_once(conn, **kwargs)
+            self.assertGreater(first["bytes_read"], 0)
+            second = qw.scan_once(conn, **kwargs)
+            self.assertEqual(second["bytes_read"], 0)
+
+            # qw-run 追加 turn_completed：先写半行（不能误解析），再补全
+            ev_path = self.project_dir / "qw-run" / "thread-events.jsonl"
+            now = time.time()
+            full_line = json.dumps({"timestamp": _iso(now), "type": "turn_completed",
+                                    "payload": {"status": "completed", "finishedAt": _iso(now)}},
+                                   ensure_ascii=False) + "\n"
+            half = len(full_line) // 2
+            with ev_path.open("a", encoding="utf-8", newline="") as fh:
+                fh.write(full_line[:half])
+            partial = qw.scan_once(conn, **kwargs)
+            by_id = {s["external_session_id"]: s for s in partial["sessions"]}
+            self.assertEqual(by_id["qw-run"]["classification"], "running")
+            with ev_path.open("a", encoding="utf-8", newline="") as fh:
+                fh.write(full_line[half:])
+            done = qw.scan_once(conn, **kwargs)
+            by_id = {s["external_session_id"]: s for s in done["sessions"]}
+            self.assertEqual(by_id["qw-run"]["classification"], "completed_normal")
+            self.assertLessEqual(done["bytes_read"], len(full_line.encode("utf-8")))
+        finally:
+            conn.close()
+            qw._READ_CACHE.clear()
+            if old_db is None:
+                os.environ.pop("ACC_DB", None)
+            else:
+                os.environ["ACC_DB"] = old_db
+
 
 class TestFirstBatchProbe(FirstBatchCase):
     def _sqlite(self, path: Path, script: str, rows_sql: str = ""):

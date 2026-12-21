@@ -178,7 +178,7 @@ python acc.py control cancel --pid 12345
 - `observe first-batch [--format json]`：一次性探测 6 个对象的本地只读数据源，输出 `ready/encrypted/missing/...`、适配器与可用命令；不调用模型、不写外部数据。
 - `observe workbuddy-ai`：与国内版共用经过验证的 SQLite+JSONL 观察内核，但使用独立 `agent_id=workbuddy-ai`、`product=WorkBuddy AI`、`adapter=workbuddy-ai-local-v1`，拒绝串库。
 - `observe zcode`：只读 `~/.zcode/cli/db/db.sqlite` 的 `session`/`turn_usage`/`model_usage`，结合 `session_runtime_presence` 进程存活检查分类；真实错误轮次（如余额不足）映射为 `needs_takeover/quota_exhausted`。
-- `observe qianwen`：只读 `%LOCALAPPDATA%/Qianwen/User Data/qwen-agent/*/projects/*/sessions/sessions.json` 与 `thread-events.jsonl`；未闭合的 `turn_started` 超时标 `stale`，`turn_completed(status=error)` 映射为 `needs_takeover`。
+- `observe qianwen`：只读 `%LOCALAPPDATA%/Qianwen/User Data/qwen-agent/*/projects/*/sessions/sessions.json` 与 `thread-events.jsonl`；未闭合的 `turn_started` 超时标 `stale`，`turn_completed(status=error)` 映射为 `needs_takeover`。进程内按 `(size, mtime_ns)` 缓存并用字节偏移增量读取（未写完的半行留到下一轮），daemon/`--loop` 每轮不再全量重读数 MB 事件文件；文件被截断/替换时自动从头重读。
 - 豆包与 TRAE CN 的本地会话库探测到非明文 SQLite，未实现本地读取、不做逆向绕过；控制路径仍按既有桌面 UI/AX 边界处理。以上新增均为**只读观察**，不代表会话控制能力已 supported。
 
 ## v1.0 新增：个人可用闭环（DEC-039）

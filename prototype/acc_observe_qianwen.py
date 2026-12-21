@@ -89,55 +89,104 @@ def _event_error(payload: dict) -> str:
     return ""
 
 
-def _read_events(events_path: Path | None) -> dict:
-    state = {
+# 进程内增量读取缓存：path -> {size, mtime_ns, offset, state}。
+# daemon/--loop 每 15 秒扫一轮，千问线程事件单文件可达数 MB；未变化时只 stat 不读，
+# 追加时只读新增字节（未写完的半行留到下一轮），避免每轮全量重读。
+_READ_CACHE: dict[str, dict] = {}
+_READ_CACHE_LIMIT = 256
+
+
+def _new_event_state() -> dict:
+    return {
         "last_event_type": None, "last_event_ts": None, "phase": None,
         "turn_status": None, "turn_started_ts": None, "turn_completed_ts": None,
         "error_text": "", "assistant_error": None,
     }
-    if events_path is None or not events_path.is_file():
+
+
+def _apply_event(state: dict, ev: dict) -> None:
+    ev_type = str(ev.get("type") or "")
+    ts = _parse_iso_ms(ev.get("timestamp"))
+    if ts:
+        state["last_event_ts"] = max(state["last_event_ts"] or 0, ts)
+    state["last_event_type"] = ev_type
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    if ev_type == "turn_started":
+        state["phase"] = "started"
+        state["turn_status"] = "running"
+        state["turn_started_ts"] = ts or state["turn_started_ts"]
+        state["turn_completed_ts"] = None
+        state["error_text"] = ""
+        state["assistant_error"] = None
+    elif ev_type in ("turn_completed", "turn_failed", "turn_cancelled", "turn_canceled", "turn_error"):
+        status = str(payload.get("status") or "").lower()
+        if not status:
+            status = {"turn_completed": "completed", "turn_failed": "error",
+                      "turn_error": "error", "turn_cancelled": "cancelled",
+                      "turn_canceled": "cancelled"}.get(ev_type, "unknown")
+        state["phase"] = status
+        state["turn_status"] = status
+        state["turn_completed_ts"] = _parse_iso_ms(payload.get("finishedAt")) or ts or state["turn_completed_ts"]
+        err = _event_error(payload)
+        state["error_text"] = err
+        if err:
+            state["assistant_error"] = _text(err, 160)
+    elif ev_type in ("turn_aborted", "turn_interrupted"):
+        state["phase"] = "cancelled"
+        state["turn_status"] = "cancelled"
+        state["turn_completed_ts"] = ts or state["turn_completed_ts"]
+
+
+def _parse_event_lines(state: dict, text: str) -> None:
+    for line in text.split("\n"):
+        line = line.lstrip("\ufeff").strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(ev, dict):
+            _apply_event(state, ev)
+
+
+def _read_events(events_path: Path | None, stats: dict | None = None) -> dict:
+    state = _new_event_state()
+    if events_path is None:
         return state
-    with events_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                continue
-            if not isinstance(ev, dict):
-                continue
-            ev_type = str(ev.get("type") or "")
-            ts = _parse_iso_ms(ev.get("timestamp"))
-            if ts:
-                state["last_event_ts"] = max(state["last_event_ts"] or 0, ts)
-            state["last_event_type"] = ev_type
-            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-            if ev_type == "turn_started":
-                state["phase"] = "started"
-                state["turn_status"] = "running"
-                state["turn_started_ts"] = ts or state["turn_started_ts"]
-                state["turn_completed_ts"] = None
-                state["error_text"] = ""
-                state["assistant_error"] = None
-            elif ev_type in ("turn_completed", "turn_failed", "turn_cancelled", "turn_canceled", "turn_error"):
-                status = str(payload.get("status") or "").lower()
-                if not status:
-                    status = {"turn_completed": "completed", "turn_failed": "error",
-                              "turn_error": "error", "turn_cancelled": "cancelled",
-                              "turn_canceled": "cancelled"}.get(ev_type, "unknown")
-                state["phase"] = status
-                state["turn_status"] = status
-                state["turn_completed_ts"] = _parse_iso_ms(payload.get("finishedAt")) or ts or state["turn_completed_ts"]
-                err = _event_error(payload)
-                state["error_text"] = err
-                if err:
-                    state["assistant_error"] = _text(err, 160)
-            elif ev_type in ("turn_aborted", "turn_interrupted"):
-                state["phase"] = "cancelled"
-                state["turn_status"] = "cancelled"
-                state["turn_completed_ts"] = ts or state["turn_completed_ts"]
+    try:
+        st = events_path.stat()
+    except OSError:
+        return state
+    if not events_path.is_file():
+        return state
+    key = str(events_path)
+    cached = _READ_CACHE.get(key)
+    if cached and cached["size"] == st.st_size and cached["mtime_ns"] == st.st_mtime_ns:
+        return dict(cached["state"])
+    start = 0
+    offset = 0
+    if cached and st.st_size >= cached["offset"] and st.st_mtime_ns >= cached["mtime_ns"]:
+        start = cached["offset"]
+        offset = cached["offset"]
+        state = dict(cached["state"])
+    try:
+        with events_path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return state
+    if stats is not None:
+        stats["bytes_read"] += len(data)
+    cut = data.rfind(b"\n")
+    if cut >= 0:
+        chunk = data[: cut + 1]
+        _parse_event_lines(state, chunk.decode("utf-8", errors="replace"))
+        offset = start + cut + 1
+    if len(_READ_CACHE) >= _READ_CACHE_LIMIT:
+        _READ_CACHE.pop(next(iter(_READ_CACHE)), None)
+    _READ_CACHE[key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                        "offset": offset, "state": dict(state)}
     return state
 
 
@@ -293,8 +342,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
                 st = events_path.stat()
                 size, mtime = st.st_size, st.st_mtime
                 stats["files_read"] += 1
-                stats["bytes_read"] += size
-            state = _read_events(events_path)
+            state = _read_events(events_path, stats)
             result, cursor_state = _classify_qianwen(thread, state, events_path,
                                                      stale_seconds, active_seconds)
             if cursor_state.get("jsonl_size") != size:
