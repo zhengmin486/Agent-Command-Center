@@ -298,6 +298,19 @@
 - 已完成的验证：`tunnel-client doctor --explain` 对本地 ACC 的关键检查全部 PASS（`mcp_server_reachable` 401、`oauth_metadata` 200）；`tunnel-client dev proxy` 本地控制面探测显示 ACC 的 `POST /mcp 401`、PRM `200`、AS metadata `200`；`acc_tunnel.py setup/doctor` 用临时 dummy 凭据通过。未验证真实 OpenAI 控制面与 ChatGPT Connector。
 - 安全边界与后续：授权服务器不被隧道自动代理，当前仅支持在 Sora 本机桌面浏览器完成 `/authorize` 的 OAuth 授权页；手机 ChatGPT 需要 Phase 2 公网 HTTPS 授权入口。runtime key 权限应为 Tunnels Read + Use，Admin key 不交给守护进程。待用户在 Sora 本机提供 tunnel ID 与非聊天暴露的 runtime key 后，继续执行真实 `doctor`、`run`、ChatGPT Connector 创建与端到端验收。
 
+### DEC-035：v0.11 WorkBuddy 本地只读观察层（规则分类 + 增量游标 + 幂等联动）
+- 状态：Accepted（2026-12-21；实现与 fixture 测试完成，真实数据只读验证由 acc-verifier 执行）
+- 背景：ACC 此前只能靠 Agent 自述或显式上报感知外部会话结束/失效，无法自动发现真实 WorkBuddy 会话；真实线索显示 DB `sessions.status=working` 可能仍与 JSONL 尾部 `acp-terminal-state stopReason=cancelled` / assistant `incomplete,error=true` 并存，单看 DB 会误判运行中。
+- 决定：
+  1. 新增 `prototype/acc_observe.py`，经 `acc.py` 的 `_import_v06` 接入 `acc observe workbuddy/list/status`，遵守单内核多入口；只用 Python 标准库，不接 LLM/外部 API。
+  2. 身份四元组：`product=WorkBuddy`、`host=local-pc`、`adapter=workbuddy-local-v1`、`data_source=<db path>`；ACC Session 逻辑唯一键 `(agent_id, external_ref)`。`workbuddy` 与 `workbuddy-ai` 不混用，拒绝把 `.workbuddy-ai` 当观察对象。
+  3. 只读边界：SQLite 以 `mode=ro` 打开，JSONL 首轮只读尾部 `--max-tail-bytes`（默认 256KB），后续按 `observer_file_cursors.offset` 读增量字节；截断重置、不完整末行留待下次；只存元数据/尾部状态/证据摘要，不复制对话正文。
+  4. 分类优先级：JSONL 尾部终止事件（与最后事件相差 ≤3000ms）优先于 DB `status`；`end_turn` + assistant completed/error=false → `completed_normal`（高置信度），`cancelled` / incomplete / error=true → `needs_takeover`（高置信度），限流/超时/协议错误映射到 `AGENT_FAILURE_REASONS`。无尾部终止信号时按 DB `status` 分类；`working` 超时只标 `stale`（中置信度），**纯时间阈值不自动失败或接管**。
+  5. 事件与游标：`events.dedupe_key` + 唯一部分索引 + `INSERT OR IGNORE` 保证重复扫描幂等；`observer_cursors` 水位带 5 分钟重叠，`observer_scans` 记录扫描/读取/事件/错误计数，`llm_calls` 恒为 0。
+  6. Attempt 联动仅针对该 ACC Session 上已存在的 `running` Attempt：`completed_normal` → `delivered` + Work `in_review`；`needs_takeover` → `failed` + Work `blocked` + watch `detected`，并记 `attempt.completed`/`attempt.failed`/`failure.detected`（source=`adapter_observation`）。不自动创建 Work/Attempt，不执行接管动作。
+- 验证：`python prototype/test_acc_observe.py` 6 个用例通过（身份隔离、终止信号/ stale 分类、增量游标零字节零重复事件、三种 Attempt 联动、list/status 与 `llm_calls=0`）；`python prototype/test_acc.py` 33 tests OK / 1 skip。真实数据只读验证命令见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
+- 边界：不写 WorkBuddy 数据源、不调用模型、不误接当前投递任务；旧事件可能不在尾部，后续如需更早证据按终止状态/哈希补读，不全量重读；`automation_runs.thread_id` 不是 session id，不作为主信号。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

@@ -3,6 +3,7 @@
 > 更新：2026-12-21。原则：**默认 unknown；只有真实接口/探测有证据才声明 supported；unsupported 表示明确不支持；降级路径必须说清楚，不把人工/脚本桥接包装成“自动接续”。**
 > v0.8 补充：Agent 能力分两层——默认**宿主驱动层**（豆包等宿主经 Skill/MCP/CLI 驱动 ACC，零模型调用、不需要 API Key）与显式启用的**独立 API Agent 层**（`acc agent run`，OpenAI 兼容 API + 10 工具白名单，默认 `acc-standalone`，`managed_by=acc`、`formats=api`、`capabilities=unknown`）。`acc adapter matrix` 新增 `agent_layers` 摘要（version=0.9）；独立层只是 ACC 内部受控的 API Agent，不是原生商业 Agent，也不改变本矩阵四层的 unknown 状态。详见 `docs/AGENT_LAYERS.md`。
 > v0.9 补充：在 `trials/v09-real-objects-2026-12-21/` 对**豆包**与 **WorkBuddy AI 5.12.5** 做真实会话接口验证（发现/读取/发送/恢复/取消），并跑通真实 `logslice` 交接试验；能力逐项写入该试验 DB 的 `adapter_capabilities`（`evidence/matrix_v09.json` 为导出快照）。**注意：两者的发送/取消/恢复均依赖桌面 UI 自动化桥接（WorkBuddy AI 可用本地 SQLite+JSONL 只读；豆包用 AX/坐标），没有拿到可直接控制既有会话的公开原生 API；supported 表示该真实路径已实测可用，不代表存在稳定编程接口。**
+> v0.11 补充：`workbuddy-local-v1` 是**只读观察适配器**，不是会话控制适配器。`acc observe workbuddy` 只读 `.workbuddy/workbuddy.db` 与 `projects/**/*.jsonl` 尾部/增量，用于 `session.list/read_status` 的被动观察与失效分类；不能发消息、恢复、取消或接管会话，也不把桌面 UI 自动化包装成原生 API。它只让层 2/3 的 `read_status` 多一条结构化只读证据，不改变四层能力的 supported 判定规则；stale 只标记不接管，Attempt 联动仅限已存在的 running Attempt。详见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
 
 ## 四层严格分开
 

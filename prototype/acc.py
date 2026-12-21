@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS agents (
   note TEXT,
   node_id TEXT,                           -- 绑定到哪个执行节点（Sora / 云主机）
   wake_command TEXT,                      -- 该 Agent 被唤醒时运行的无头命令（由用户配置，不由请求方传入）
+  host TEXT,                              -- v0.11 身份：运行宿主（local-pc / cloud-host / external）
+  adapter TEXT,                           -- v0.11 身份：观测/接入适配器 ID
+  data_source TEXT,                       -- v0.11 身份：可验证的数据源（路径/端点），区分同名产品
   created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS work_items (
@@ -98,11 +101,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
   title TEXT,
-  external_ref TEXT,
+  external_ref TEXT,                      -- 外部 Session ID；与 agent_id 组成逻辑唯一键
   managed_by TEXT DEFAULT 'user',         -- acc / user
   status TEXT DEFAULT 'active',           -- active / closed
   created_at TEXT,
-  closed_at TEXT
+  closed_at TEXT,
+  source_product TEXT,                    -- v0.11 来源产品（WorkBuddy / WorkBuddy AI 不混用）
+  observed_via TEXT,                      -- v0.11 观测适配器 ID
+  last_seen_at TEXT,                      -- v0.11 最近一次被观测到的时间
+  observed_status TEXT,                   -- v0.11 外部原始状态（如 completed/working/cancelled）
+  observed_classification TEXT,           -- v0.11 规则分类（completed_normal/needs_takeover/stale/running/...）
+  state_confidence TEXT,                  -- high / medium / low
+  observation_evidence TEXT               -- JSON 证据摘要（不含完整对话）
 );
 CREATE TABLE IF NOT EXISTS attempts (
   id TEXT PRIMARY KEY,
@@ -163,7 +173,8 @@ CREATE TABLE IF NOT EXISTS events (
   attempt_id TEXT,
   agent_id TEXT,
   actor TEXT,
-  payload TEXT
+  payload TEXT,
+  dedupe_key TEXT                         -- v0.11 观察事件幂等键（普通事件为 NULL）
 );
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
@@ -284,6 +295,75 @@ CREATE TABLE IF NOT EXISTS attempt_watches (
   last_check_at TEXT,
   last_heartbeat_at TEXT,
   status TEXT DEFAULT 'watching'           -- watching / detected
+);
+CREATE TABLE IF NOT EXISTS observed_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  observer_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,               -- ACC Session id
+  external_session_id TEXT NOT NULL,
+  source_product TEXT,
+  observed_via TEXT,
+  data_source TEXT,
+  title TEXT,
+  external_status TEXT,
+  classification TEXT,                    -- running / completed_normal / needs_takeover / stale / idle / closed / unknown
+  confidence TEXT,                        -- high / medium / low
+  failure_reason TEXT,
+  failure_detail TEXT,
+  external_created_at TEXT,
+  external_updated_at TEXT,
+  external_last_activity_at TEXT,
+  last_seen_at TEXT,
+  last_event_ts INTEGER,                  -- JSONL 最新事件时间（epoch ms）
+  last_stop_reason TEXT,                  -- JSONL acp-terminal-state.stopReason
+  last_stop_ts INTEGER,
+  last_assistant_status TEXT,
+  last_assistant_error INTEGER,
+  jsonl_path TEXT,
+  jsonl_size INTEGER,
+  jsonl_mtime TEXT,
+  evidence TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  UNIQUE(observer_id, agent_id, external_session_id)
+);
+CREATE TABLE IF NOT EXISTS observer_cursors (
+  observer_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  cursor TEXT,
+  updated_at TEXT,
+  PRIMARY KEY(observer_id, source_key)
+);
+CREATE TABLE IF NOT EXISTS observer_file_cursors (
+  observer_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  offset INTEGER DEFAULT 0,
+  size INTEGER DEFAULT 0,
+  mtime TEXT,
+  last_event_ts INTEGER,
+  last_stop_reason TEXT,
+  last_stop_ts INTEGER,
+  last_assistant_status TEXT,
+  last_assistant_error INTEGER,
+  updated_at TEXT,
+  PRIMARY KEY(observer_id, path)
+);
+CREATE TABLE IF NOT EXISTS observer_scans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  observer_id TEXT NOT NULL,
+  adapter TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  duration_ms REAL,
+  sessions_scanned INTEGER DEFAULT 0,
+  sessions_changed INTEGER DEFAULT 0,
+  files_read INTEGER DEFAULT 0,
+  bytes_read INTEGER DEFAULT 0,
+  events_emitted INTEGER DEFAULT 0,
+  errors INTEGER DEFAULT 0,
+  llm_calls INTEGER DEFAULT 0,
+  note TEXT
 );
 CREATE TABLE IF NOT EXISTS incidents (
   id TEXT PRIMARY KEY,
@@ -504,6 +584,21 @@ def ensure_columns(conn: sqlite3.Connection):
             ("quota_reset_at", "TEXT"),
             ("node_id", "TEXT"),
             ("wake_command", "TEXT"),
+            ("host", "TEXT"),
+            ("adapter", "TEXT"),
+            ("data_source", "TEXT"),
+        ],
+        "sessions": [
+            ("source_product", "TEXT"),
+            ("observed_via", "TEXT"),
+            ("last_seen_at", "TEXT"),
+            ("observed_status", "TEXT"),
+            ("observed_classification", "TEXT"),
+            ("state_confidence", "TEXT"),
+            ("observation_evidence", "TEXT"),
+        ],
+        "events": [
+            ("dedupe_key", "TEXT"),
         ],
         "work_items": [
             ("acceptance_checks", "TEXT"),
@@ -536,6 +631,23 @@ def ensure_columns(conn: sqlite3.Connection):
         for name, decl in cols:
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    # v0.11 逻辑唯一键：同一 Agent 的同一外部 Session 只应有一条 ACC Session。
+    # 为兼容旧库，若历史数据已有重复则降级为非唯一索引，不让连接直接失败。
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_agent_external_ref"
+            " ON sessions(agent_id, external_ref)"
+            " WHERE external_ref IS NOT NULL AND external_ref != ''"
+        )
+    except sqlite3.IntegrityError:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_agent_external_ref_nonunique"
+            " ON sessions(agent_id, external_ref)"
+        )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedupe_key"
+        " ON events(dedupe_key) WHERE dedupe_key IS NOT NULL"
+    )
 
 
 def connect() -> sqlite3.Connection:
@@ -3650,6 +3762,23 @@ def cmd_handoff_question(args):
 
 
 # --------------------------------------------------------------------------- #
+# v0.11 本地只读观察层命令入口（实现见 acc_observe.py）
+# --------------------------------------------------------------------------- #
+
+
+def cmd_observe_workbuddy(args):
+    _import_v06("acc_observe").cmd_observe_workbuddy(args)
+
+
+def cmd_observe_list(args):
+    _import_v06("acc_observe").cmd_observe_list(args)
+
+
+def cmd_observe_status(args):
+    _import_v06("acc_observe").cmd_observe_status(args)
+
+
+# --------------------------------------------------------------------------- #
 # v0.8 Agent 两层能力命令入口（实现见 acc_agent_runtime.py）
 # --------------------------------------------------------------------------- #
 
@@ -4113,6 +4242,31 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--public-url", default=None, help="对外/浏览器访问基地址（本地默认 http://127.0.0.1:<port>）")
     x.add_argument("--disable-dcr", action="store_true", help="关闭 Dynamic Client Registration（仅保留 CIMD）")
     x.set_defaults(func=cmd_oauth_serve)
+
+    # v0.11 本地只读观察层
+    po = sub.add_parser("observe", help="本地只读观察层（v0.11；不调用模型、不写外部数据源）").add_subparsers(dest="sub", required=True)
+    x = po.add_parser("workbuddy", help="单轮/常驻扫描真实 WorkBuddy 本地会话（workbuddy-local-v1）")
+    x.add_argument("--home", default=None, help="WorkBuddy 数据根目录（默认 ~/.workbuddy）")
+    x.add_argument("--db", default=None, help="覆盖 SQLite 路径（默认 <home>/workbuddy.db）")
+    x.add_argument("--projects-dir", default=None, help="覆盖 projects 目录（默认 <home>/projects）")
+    x.add_argument("--observer-id", default=None, help="观察者 ID（默认 workbuddy-local:<hostname>）")
+    x.add_argument("--agent", default="workbuddy", help="ACC Agent ID（默认 workbuddy；不观察 workbuddy-ai）")
+    x.add_argument("--once", action="store_true", help="单轮扫描（默认行为）")
+    x.add_argument("--loop", action="store_true", help="常驻循环扫描")
+    x.add_argument("--interval", type=int, default=15, help="循环间隔秒（默认 15）")
+    x.add_argument("--since-hours", type=float, default=24, help="首轮候选时间窗（默认 24 小时）")
+    x.add_argument("--stale-seconds", type=int, default=900, help="working 会话 stale 阈值（默认 900 秒）")
+    x.add_argument("--active-seconds", type=int, default=120, help="active 会话 running 阈值（默认 120 秒）")
+    x.add_argument("--max-sessions", type=int, default=200, help="单轮最多扫描会话数（默认 200）")
+    x.add_argument("--max-tail-bytes", type=int, default=262144, help="JSONL 首轮尾部字节数（默认 256KB）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_observe_workbuddy)
+    x = po.add_parser("list", help="查看已观察会话")
+    x.add_argument("--agent", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_observe_list)
+    x = po.add_parser("status", help="查看观察计数、最近扫描与累计（llm_calls 恒为 0）")
+    x.add_argument("--observer-id", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_observe_status)
 
     x = sub.add_parser("status", help="总览或单个工作项详情"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_status)
     return p

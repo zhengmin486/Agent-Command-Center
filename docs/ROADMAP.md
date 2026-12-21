@@ -2,6 +2,7 @@
 
 > 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027、DEC-028 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
+> v0.11 增补（DEC-035）：`acc observe workbuddy` 落地本地只读观察层——自动发现真实 WorkBuddy 会话、增量游标、规则分类（含 stale 不自动接管）、`dedupe_key` 幂等事件与已存在 running Attempt 的联动；零 LLM 调用、不写外部数据源。试验与边界见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
 
 ## Phase 0：产品定义与架构验证
 

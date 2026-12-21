@@ -15,7 +15,8 @@ ACC 具有**双重身份**（DEC-010）：
 
 ## 文档导航
 
-- [原型 ACC v0.9：真实对象验证（豆包 + WorkBuddy AI Session 能力实测、真实 logslice 交接与人工对照；叠加 v0.10 本地 OAuth MCP、v0.8 两层 Agent 能力、v0.7 能力边界矩阵与失效接续）](prototype/README.md)
+- [原型 ACC v0.11：WorkBuddy 本地只读观察层（自动发现 + 增量游标 + 规则分类 + Attempt 联动；叠加 v0.10 本地 OAuth MCP、v0.9 真实对象验证）](prototype/README.md)
+- [v0.11 WorkBuddy 本地观察层试验报告（只读 SQLite/JSONL、零 LLM 调用、事件幂等、stale 不自动接管）](trials/v11-workbuddy-observer-2026-12-21/REPORT.md)
 - [v0.10 本地 OAuth 2.1 + 远程 MCP 接入说明（内置 AS/RS、CIMD 优先 + DCR 兜底、配对码 + 聊天批准、12 个只读工具、本地启动/边界，以及 ChatGPT Secure MCP Tunnel 试点）](docs/MCP_OAUTH.md)
 - [v0.9 真实对象验证与交接试验报告（2026-12-21，豆包/WorkBuddy AI 五项能力实测 + logslice A→B 交接 + 人工对照指标）](trials/v09-real-objects-2026-12-21/REPORT.md)
 - [v0.9 lean resume Token 成本复测报告（2026-12-21，默认 lean / 兼容 full；初跑 16 req / 655,388 tokens，含一次 follow-up 18 / 757,810）](trials/v09-resume-lean-2026-12-21/REPORT.md)
@@ -57,6 +58,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v0.9 lean resume Token 复测（DEC-031）**：`acc resume` 默认 `lean`（只留目录内相对产物与接手约束，移除操作方命令/仓库外路径/自述块），`--profile full` 保留完整证据。真实 WorkBuddy AI Agent B 同 `logslice` 基线初跑 16 requests / 655,388 tokens（较 v0.9 B -36.0% / -48.2%，较人工对照 B2 +7.0%）、15 次工具调用且 0 次 TaskCreate/TaskUpdate、首次有效修改 30.881s（-38.1%）；单测 29 tests OK，独立验收首轮 22/23（验收脚本精确要求 README 标题 `## Usage examples`，B 写 `## Usage`），一次短 follow-up 改标题后 23/23；计入 follow-up 共 18 / 757,810 tokens（仍 -28.0% / -40.1%）。详见 `trials/v09-resume-lean-2026-12-21/REPORT.md`。
 - **v0.9 验收前置与最小读取集（DEC-032）**：`work create --acceptance-check` 与 `handoff prepare --acceptance-check/--file-to-read` 把机器可判定的验收细则与最小读取集写入工作项/交接包，`lean resume` 逐条展示并约束“不列目录/不递归搜索、不读包入口/smoke/无关测试、除验收命令外不跑演示/额外验证、验收命令修改前后各跑一次”。真实 WorkBuddy AI Agent B 同 `logslice` 基线一次跑完：**8 requests / 358,633 tokens、0 follow-up、独立验收首轮 23/23、27 tests OK**（较 v0.9 B -68.0% 请求 / -71.65% Token；较上一轮 lean 初跑 -50.0% / -45.28%）；9 次工具调用，0 次 TaskCreate/TaskUpdate，无 Glob/包入口/smoke 读取，core/cli sha256 与基线一致。详见 `trials/v09-lean-minread-2026-12-21/REPORT.md`。
 - **v0.10 本地 OAuth MCP（DEC-033，Phase 1）**：`acc oauth serve` 在 `127.0.0.1` 同时提供 OAuth 2.1 Authorization Server 与受保护的 Streamable HTTP MCP；CIMD 优先、DCR 兜底（注册客户端初始 pending），一次性配对码在授权页展示、由用户在当前聊天明确回复「批准/拒绝」后经 `acc oauth reply` 记账并绑定固定 `chatgpt`（`coordinator`）Agent 与显式 `--work` 授权范围；OAuth token 不透明且仅存哈希，支持 refresh 轮换/重放撤销与 CLI/`/revoke` 撤销，`/mcp` 只暴露 12 个只读工具并按 scope 与 Work allowlist 鉴权。详见 `docs/MCP_OAUTH.md`；当前仅本地完成测试，未接公网隧道、未联调真实 ChatGPT。ChatGPT 接入试点采用 OpenAI 官方 `tunnel-client` 作为本机传输层（不替代 OAuth、不放公网入站端口），已完成本地 `doctor` 兼容性预检，真实控制面连接待本机 runtime 凭据后继续（DEC-034）。
+- **v0.11 本地只读观察层（DEC-035）**：`acc observe workbuddy` 以 `workbuddy-local-v1` 只读打开 `~/.workbuddy/workbuddy.db`（SQLite `mode=ro`）与 `projects/**/*.jsonl` 尾部/增量字节，按 `(agent_id, external_ref)` 隔离 ACC Session，自动发现真实 WorkBuddy 会话并分类为 `running/completed_normal/needs_takeover/stale/idle/closed`；JSONL 尾部终止信号优先于 DB `status`，纯时间阈值只标 `stale` 不自动接管。事件用 `dedupe_key` 幂等，扫描/文件游标增量；`observe list/status` 可查，`llm_calls` 恒为 0。只有该 ACC Session 上已存在的 `running` Attempt 才联动（完结 → delivered/in_review，接管 → failed/blocked），不自动创建 Work/Attempt、不读写 WorkBuddy AI 的 `.workbuddy-ai`。详见 `prototype/README.md` 与 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
 - Session 分 Managed（ACC 拉起，可控）与 External（用户自开，仅登记/人工桥接）两类（DEC-011）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。
