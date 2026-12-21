@@ -26,9 +26,8 @@ ACC 具有**双重身份**（DEC-010）：
 - [v0.7 能力边界与 Adapter 矩阵（四层分开、默认 unknown、证据规则）](docs/ADAPTER_MATRIX.md)
 - [v0.7 实测与交付报告（2026-12-21，受控测试执行器端到端闭环 + 原生 CLI 探测 + 资源流量）](trials/v07-continuity-2026-12-21/REPORT.md)
 - [v0.6 常开部署指南（云主机 Core / Sora Node / TLS 与配对 / 进程守护）](deploy/README.md)（`python3 prototype/test_acc.py`、`python3 prototype/test_acc_mcp.py`、`bash prototype/demo.sh` 可直接跑）
-- [首次真实试用（2026-12-20）：demo-project 多平台改造试用与总结](trials/demo-project-2026-12-20/README.md)（ACC v0 协调豆包 + 两个 WorkBuddy 的离线验收；含发现的问题与 v0 缺口）
 - [v0.3 试运行（2026-12-21）：远程 MCP 链路 + WorkBuddy 每日签到](trials/workbuddy-checkin-2026-12-21/README.md)（本机回环 Supergateway + `acc_host.py` 走通创建工作项/审批/验收；**WorkBuddy 实际未签到成功**，界面文案不代表到账）
-- [ACC v0 首次试用评估报告](docs/ACC_V0_TRIAL_ASSESSMENT_2026-12-20.md)（评估 ACC 是否真正发挥跨 Agent 协调与接续作用）
+- [ACC v0 首次试用评估报告（内部工具项目，已脱敏）](docs/ACC_V0_TRIAL_ASSESSMENT_2026-12-20.md)（评估 ACC 是否真正发挥跨 Agent 协调与接续作用；原始试用记录与运行库不随公开仓库分发）
 - [调研：ACC 的双面——协调系统与 Agent](docs/RESEARCH_DUAL_ASPECTS.md)
 - [代码复用与移植清单](docs/CODE_REUSE_PLAN.md)
 - [讨论归档：ACC 的职责边界与核心价值](docs/DISCUSSION_LOG.md)

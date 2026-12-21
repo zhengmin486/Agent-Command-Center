@@ -164,3 +164,22 @@ prototype/.demo-v05/
 prototype/.acc-executor/
 __pycache__/
 *.pyc
+
+# ACC runtime data and private trial artifacts
+.acc/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+trials/**/desktop-out*/
+trials/**/evidence/
+trials/**/scan*.json
+trials/**/reuse*.json
+connector.json
+*.key
+*.pem
+*.p12
+
+# Local-only handoff drafts and trial scratch files
+docs/V11_WORKBUDDY_OBSERVER_HANDOFF.md
+trials/**/*.txt

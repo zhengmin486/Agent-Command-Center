@@ -128,7 +128,7 @@ python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc -
 ## v0.11 新增：WorkBuddy 本地只读观察层（DEC-035）
 
 ```bash
-ACC_DB=trials/v11-workbuddy-observer-2026-12-21/acc.db \
+ACC_DB=prototype/.demo/acc.db \
   python3 prototype/acc.py observe workbuddy --once --observer-id workbuddy-local:local-pc --since-hours 6
 ```
 
@@ -313,7 +313,7 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 - **真实对象能力（豆包 + WorkBuddy AI 5.12.5）**：逐项实测 `session.list / session.read / session.send / session.resume / session.cancel / result.read`，均在 `adapter matrix` 中按证据声明 supported。WorkBuddy AI 的发现/读取走本地 SQLite `sessions` + JSONL（包含 `providerData.rawUsage` Token），发送/取消/恢复走桌面 UI 自动化；豆包全部走桌面 UI/AX。`codebuddy` CLI 独立运行认证失败，未绕过；两者均**没有拿到稳定原生会话 API**。
 - **真实交接 `logslice`**：Agent A（WorkBuddy AI）运行 100.2s 后由 Stop 按钮中断，留下 `core.py`/`cli.py`/`tests/test_core.py` 与 1 个失败用例；ACC 保存产物、快照并生成 `H-1`/`.acc/resume.md`。Agent B（新会话 profile `workbuddy-ai-b`）读取 resume 后仅修测试、补 CLI 测试、更新 README，未重写 core/cli；**35 tests OK**，独立验收 **23/23**。人工对照分支 B2 用 428 字符人工整理 prompt，**30 tests OK**，独立验收 **23/23**。
 - **对照指标**：人工状态内容搬运 **0 vs 1 次**（164 字符路径指令 vs 428 字符、3 段状态搬运）；首次有效修改 **49.875s vs 77.394s（约 -35.6%）**；重复实现 A 已完成单元 **0 vs 0**；但总时长 135.3s vs 107.9s、total token **1,265,184 vs 612,439（约 2.07 倍）**、requests 25 vs 12、tool calls 39 vs 18。主因是 B 额外建任务清单、检查 ACC 项目/同级 `repo-manual`，以及 `.acc/resume.md` 中 ACC 命令提示引起探索；**交接减负成立但 Token 开销仍需优化**。
-- **试验台账**：`trials/v09-real-objects-2026-12-21/acc.db`（W-1 done、H-1 verified、A-1 failed、A-2 delivered、ART-1..9、能力声明 40 条）；能力证据 `evidence/capabilities_*.json`、矩阵 `evidence/matrix_v09.json`、用量 `evidence/agent_*_usage.json`、验收 `evidence/acceptance_*.json`、回归 `evidence/regression_v09.txt`。
+- **试验台账**：本地运行库（不随公开仓库分发；W-1 done、H-1 verified、A-1 failed、A-2 delivered、ART-1..9、能力声明 40 条）；能力证据 `evidence/capabilities_*.json`、矩阵 `evidence/matrix_v09.json`、用量 `evidence/agent_*_usage.json`、验收 `evidence/acceptance_*.json`、回归 `evidence/regression_v09.txt`。
 
 ### v0.9 lean resume 复测（Token 成本优化，DEC-031）
 
@@ -328,7 +328,7 @@ acc resume --work W-1 --write <仓库目录>  # 写入 <仓库目录>/.acc/resum
 - `lean` 仅保留工作目录内相对路径产物并记录 `artifacts_omitted`；不输出操作方 `acc handoff/attempt/status/approval/resume/route` 命令、仓库外绝对路径与 `snapshot:` 提示；去掉上一执行者自述块；显式写入“接手执行约束”（只改工作目录、不建任务清单、不读目录外、不调用交接命令行、不重做已有模块）。
 - 真实 WorkBuddy AI 5.12.5 Agent B 复测（同一 `logslice` 基线，初跑）：**16 requests / 655,388 tokens**，较 v0.9 B（25 / 1,265,184）**-36.0% 请求、-48.2% Token**，比人工对照 B2（612,439）仅高 7.0%；15 次工具调用、**0 次 TaskCreate/TaskUpdate**（v0.9 B 为 39/12）；首次有效修改 **30.881s**（v0.9 B 49.875s，-38.1%）；仍 0 重复实现（core/cli sha 与起点一致）。
 - 初跑单测 29 tests OK；独立验收首轮 22/23（验收脚本硬性要求 README 标题精确为 `## Usage examples`，B 写了 `## Usage`，内容已有完整用法示例），一次 60 字符 follow-up 改标题后 **23/23**。计入 follow-up 共 **18 requests / 757,810 tokens**，仍较 v0.9 B **-28.0% 请求、-40.1% Token**；但该宿主一次极短 follow-up 也花 102,422 tokens，说明把精确验收条件前置写入交接包仍重要。
-- 复测台账与证据：`trials/v09-resume-lean-2026-12-21/`（`REPORT.md`、`acc.db`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_lean.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_lean.txt`）；真实/模拟边界：桌面 UI 自动化发送、本地 JSONL 核算 Token，不是原生会话 API。
+- 复测台账与证据：`trials/v09-resume-lean-2026-12-21/`（`REPORT.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_lean.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_lean.txt`）；真实/模拟边界：桌面 UI 自动化发送、本地 JSONL 核算 Token，不是原生会话 API。
 
 ### v0.9 验收前置与最小读取集复测（DEC-032）
 
@@ -349,7 +349,7 @@ acc resume --work W-1 --write <仓库目录>
 - `lean resume` 输出“验收细则（必须逐条满足）”“最小读取集”两节，并明确约束：不列目录/递归搜索；只读相关文件；不读 `__init__.py`/`__main__.py`/smoke/无关测试（除非它就是修改目标）；除 `verify_cmd` 外不跑演示或额外验证命令；验收命令修改前后各跑一次。`full` 兼容展示两节。
 - 真实 WorkBuddy AI 5.12.5 Agent B 同 `logslice` 基线复测：**8 requests / 358,633 tokens、0 follow-up、独立验收首轮 23/23、27 tests OK**；较 v0.9 B（25 / 1,265,184）**-68.0% 请求 / -71.65% Token**，较人工对照 B2（12 / 612,439）**-33.33% / -41.44%**，较上一轮 lean 初跑（16 / 655,388）**-50.0% / -45.28%**。
 - 工具调用 9 次（Read 4 = resume + 最小读取集 3 文件；Bash 2 = 验收命令修改前后各一次；Edit 2；Write 1），无 Glob、无包入口/smoke 读取、**0 次 TaskCreate/TaskUpdate**；`logslice/core.py` 与 `logslice/cli.py` sha256 与接手前一致。首次有效修改 61.139s（因先跑基线测试，比 lean 初跑慢），总时长 92.167s（仍低于 v0.9 B 135.3s 与 B2 107.9s）。
-- 复测台账与证据：`trials/v09-lean-minread-2026-12-21/`（`REPORT.md`、`acc.db`、`evidence/resume_lean.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_minread.json`、`evidence/retest_acceptance.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_minread.txt`）。
+- 复测台账与证据：`trials/v09-lean-minread-2026-12-21/`（`REPORT.md`、`evidence/resume_lean.md`、`evidence/agent_b_usage.json`、`evidence/comparison_v09_minread.json`、`evidence/retest_acceptance.json`、`evidence/b_final_diff.patch`、`evidence/regression_v09_minread.txt`）。
 
 ## v0.8 新增：Agent 两层能力（宿主驱动层默认 + 可选独立 API Agent 层）
 

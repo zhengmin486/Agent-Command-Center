@@ -34,7 +34,7 @@ acc adapter probe --agent claude-code [--live] [--cli <path>] --format json
 
 ## 2026-12-21 v0.9 真实对象快照（`trials/v09-real-objects-2026-12-21/`）
 
-证据文件：`evidence/capabilities_workbuddy_ai.json`、`evidence/capabilities_doubao.json`、`evidence/matrix_v09.json`、`evidence/continuity_report_w1.json`；试验 DB `trials/v09-real-objects-2026-12-21/acc.db`。完整报告见同目录 `REPORT.md`。
+证据文件：`evidence/capabilities_workbuddy_ai.json`、`evidence/capabilities_doubao.json`、`evidence/matrix_v09.json`、`evidence/continuity_report_w1.json`；试验 DB（运行库，不随公开仓库分发）。完整报告见同目录 `REPORT.md`。
 
 | 能力（agent_integration） | WorkBuddy AI 5.12.5 | 豆包 Windows 桌面版 | 证据摘要 |
 | --- | --- | --- | --- |
