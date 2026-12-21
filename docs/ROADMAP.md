@@ -3,6 +3,7 @@
 > 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027、DEC-028 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
 > v1.0 个人可用闭环（DEC-039）：`takeover sweep` 只执行用户已批准的接管审批；`daemon run/status` 跨天值守（单实例锁、心跳、单轮异常回滚退避，默认观察→自动提案/请求 pending 审批→自动执行已批准接管，绝不代批）；`acc board` 单文件 HTML/JSON 基础工作台；`acc --version` = ACC 1.0。发布说明与诚实边界见 `docs/V1_RELEASE.md`。
+> v1.1 首批 6 个 Agent 本地只读观察（DEC-040）：范围锁定 WorkBuddy 双版、豆包桌面、TRAE CN 免费版、千问桌面、ZCode；新增 `observe workbuddy-ai`、`observe zcode`、`observe qianwen` 与 `observe first-batch` 探测，零 LLM、只读、事件幂等。豆包/TRAE 本地会话库非明文 SQLite，保留 UI/AX 边界；本增量不新增会话控制能力。
 > v0.14 增补（DEC-038）：`observe workbuddy --auto-handoff --request-approval` 为观察层生成的 draft 交接提案自动创建 pending 接管审批（复用 `request_takeover(auto=True)`）；同一交接包内容只自动请求一次，已有 pending/approved 复用，rejected/expired 跳过不重试；仍必须用户明确批准后由 `acc takeover apply` 执行，不自动批准/交付/唤醒。
 > v0.13 增补（DEC-037）：`acc takeover request/apply` 落地受控接管审批门——为 draft 交接包生成绑定内容哈希的 pending `takeover.execute` 审批；用户批准后才创建接手 Attempt 并交付交接包，一次性消费审批；拒绝/过期/内容变化/目标无 active Session/quota 不可用均拒绝执行；不执行唤醒或外部 Agent 调用。
 > v0.12 增补（DEC-036）：`observe workbuddy --auto-handoff` 在观察到 `needs_takeover` 且联动失败 Attempt 后，自动选择可用执行者生成 `draft` 交接提案并写 `takeover.handoff_prepared` 事件；无候选时写 `takeover.unassigned`。默认关闭，不自动交付/唤醒/执行接管；重复扫描幂等。

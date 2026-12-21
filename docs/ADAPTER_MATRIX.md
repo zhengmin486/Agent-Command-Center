@@ -4,6 +4,7 @@
 > v0.8 补充：Agent 能力分两层——默认**宿主驱动层**（豆包等宿主经 Skill/MCP/CLI 驱动 ACC，零模型调用、不需要 API Key）与显式启用的**独立 API Agent 层**（`acc agent run`，OpenAI 兼容 API + 10 工具白名单，默认 `acc-standalone`，`managed_by=acc`、`formats=api`、`capabilities=unknown`）。`acc adapter matrix` 新增 `agent_layers` 摘要（version=0.9）；独立层只是 ACC 内部受控的 API Agent，不是原生商业 Agent，也不改变本矩阵四层的 unknown 状态。详见 `docs/AGENT_LAYERS.md`。
 > v0.9 补充：在 `trials/v09-real-objects-2026-12-21/` 对**豆包**与 **WorkBuddy AI 5.12.5** 做真实会话接口验证（发现/读取/发送/恢复/取消），并跑通真实 `logslice` 交接试验；能力逐项写入该试验 DB 的 `adapter_capabilities`（`evidence/matrix_v09.json` 为导出快照）。**注意：两者的发送/取消/恢复均依赖桌面 UI 自动化桥接（WorkBuddy AI 可用本地 SQLite+JSONL 只读；豆包用 AX/坐标），没有拿到可直接控制既有会话的公开原生 API；supported 表示该真实路径已实测可用，不代表存在稳定编程接口。**
 > v0.11 补充：`workbuddy-local-v1` 是**只读观察适配器**，不是会话控制适配器。`acc observe workbuddy` 只读 `.workbuddy/workbuddy.db` 与 `projects/**/*.jsonl` 尾部/增量，用于 `session.list/read_status` 的被动观察与失效分类；不能发消息、恢复、取消或接管会话，也不把桌面 UI 自动化包装成原生 API。它只让层 2/3 的 `read_status` 多一条结构化只读证据，不改变四层能力的 supported 判定规则；stale 只标记不接管，Attempt 联动仅限已存在的 running Attempt。详见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
+> v1.1 补充：首批范围锁定 6 个 Agent（WorkBuddy、WorkBuddy AI、豆包桌面、TRAE CN 免费版、千问桌面、ZCode）。本版只增加**本地只读观察**与**数据源可读性探测**，不扩张为控制适配器：WorkBuddy/WorkBuddy AI/ZCode/千问已有本地只读适配器；豆包与 TRAE CN 的本地会话库为非明文/加密存储，暂只能继续走桌面 UI/AX，不伪造本地观察结果。
 
 ## 四层严格分开
 
@@ -31,6 +32,31 @@ acc adapter probe --agent claude-code [--live] [--cli <path>] --format json
   - `handoff`: `receive`, `continue`, `verify_handoff`
 - `declare --state supported` 必须带非空 `--evidence`，否则报错；证据写入 `adapter_capabilities` 并记 `adapter.capability_declared` 事件。
 - `probe` 先找本机可执行文件并跑 `--version`，只能据此声明 `agent_integration.discover=supported`；`--live` 才做一次最小真实调用（如 Claude Code `-p --output-format json --max-turns 1 --session-id <uuid>`），**只有返回成功且拿到 session_id 才声明 `session_control.start` / `agent_integration.result.read` supported**；凭据不足/报错只把 `start` 记为 `unknown` 并保存失败证据，不把“CLI 存在”当“Session 可控”。`session.resume`、`session.list`、`session.send`、`session.cancel` 等未实测前保持 unknown。
+
+## 2026-12-21 v1.1 首批 6 个 Agent 本地只读观察
+
+范围锁定为 6 个：WorkBuddy（国内版）、WorkBuddy AI（国际版）、豆包桌面、TRAE CN 免费版、千问桌面、ZCode。命令：
+
+```bash
+acc observe first-batch --format json     # 只读探测 6 个数据源（不写外部数据）
+acc observe workbuddy --format json       # workbuddy-local-v1
+acc observe workbuddy-ai --format json    # workbuddy-ai-local-v1（与国内版独立 Agent/产品/适配器）
+acc observe zcode --format json           # zcode-local-v1
+acc observe qianwen --format json         # qianwen-local-v1（sessions.json + thread-events.jsonl）
+```
+
+| Agent | 本地数据源 | 当前只读观察 | 2026-12-21 本机探测 | 控制/接续边界 |
+| --- | --- | --- | --- | --- |
+| WorkBuddy（国内版） | `.workbuddy/workbuddy.db` + `projects/**/*.jsonl` | `workbuddy-local-v1`：SQLite `mode=ro` + JSONL 增量 | ready（明文 SQLite） | 只读；控制另立适配器 |
+| WorkBuddy AI（国际版） | `.workbuddy-ai/workbuddy.db` + `projects/**/*.jsonl` | `workbuddy-ai-local-v1`：与国内版隔离，不共用 Agent/产品四元组 | ready（明文 SQLite） | 只读；v0.9 的桌面 UI 控制证据保持原样 |
+| 豆包桌面 | `sdk_storage/*/im.db`、`messages.db` | 未实现本地适配器（非明文 SQLite，读取失败） | encrypted | 仅保留桌面 UI/AX 路径；不把 UI 自动化包装为原生 API |
+| TRAE CN 免费版 | `ModularData/ai-agent/database.db`、`Local Storage/config.db` | 未实现本地适配器（非明文 SQLite） | encrypted | `state.vscdb` 仅配置无会话；免费版无 ACP CLI |
+| 千问桌面 | `qwen-agent/*/projects/*/sessions/sessions.json` + `thread-events.jsonl` | `qianwen-local-v1`：事件尾部分类（completed/error/started） | ready（JSON + JSONL） | 只读；控制另立适配器 |
+| ZCode | `.zcode/cli/db/db.sqlite`（`session`/`turn_usage`/`model_usage` 等） | `zcode-local-v1`：SQLite `mode=ro` + 运行进程存活检查 | ready（明文 SQLite） | 只读；控制另立适配器 |
+
+- 真实本机扫描结果（临时试验 DB，不写外部数据）：WorkBuddy 5 个会话、WorkBuddy AI 11 个会话、千问 2 个窗口内会话、ZCode 1 个会话均完成分类；ZCode 真实会话因 `turn_usage=error` 且错误文本为余额不足，被分类为 `needs_takeover/quota_exhausted`；千问一个未闭合的 `turn_started` 会话被分类为 `stale`；所有适配器 `llm_calls=0`。
+- 只读适配器只写 ACC 自己的 `observed_sessions`/`observer_scans`/`events`（事件幂等），不修改任何外部应用数据库/JSON/配置文件；`--auto-handoff` 与 `--request-approval` 仍沿用既有边界（只生成 draft/待批，不自动批准或执行接管）。
+- 合成 fixture 测试：`prototype/test_acc_first_batch.py` 8 个用例通过（WorkBuddy AI 隔离、ZCode 分类/幂等/自动交接、千问分类/幂等、6 源探测）；原 `test_acc_observe.py` 13 个用例保持通过。豆包/TRAE 的本地库编码方式未做逆向或绕过。
 
 ## 2026-12-21 v0.9 真实对象快照（`trials/v09-real-objects-2026-12-21/`）
 

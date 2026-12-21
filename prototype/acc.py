@@ -3770,6 +3770,22 @@ def cmd_observe_workbuddy(args):
     _import_v06("acc_observe").cmd_observe_workbuddy(args)
 
 
+def cmd_observe_workbuddy_ai(args):
+    _import_v06("acc_observe").cmd_observe_workbuddy_ai(args)
+
+
+def cmd_observe_zcode(args):
+    _import_v06("acc_observe_zcode").cmd_observe_zcode(args)
+
+
+def cmd_observe_qianwen(args):
+    _import_v06("acc_observe_qianwen").cmd_observe_qianwen(args)
+
+
+def cmd_observe_first_batch(args):
+    _import_v06("acc_observe_probe").cmd_observe_first_batch(args)
+
+
 def cmd_observe_list(args):
     _import_v06("acc_observe").cmd_observe_list(args)
 
@@ -3929,11 +3945,11 @@ def cmd_oauth_serve(args):
     acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
 
 
-ACC_VERSION = "1.0"
+ACC_VERSION = "1.1"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v1.0 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v1.1 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台 + 首批 6 个 Agent 本地只读观察）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -4334,6 +4350,27 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--request-approval", action="store_true", help="配合 --auto-handoff：为 draft 交接提案自动创建 pending 接管审批（需用户批准；拒绝/过期不重试）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_observe_workbuddy)
+    x = po.add_parser("workbuddy-ai", help="单轮/常驻扫描真实 WorkBuddy AI 本地会话（workbuddy-ai-local-v1）")
+    x.add_argument("--home", default=None, help="WorkBuddy AI 数据根目录（默认 ~/.workbuddy-ai）")
+    x.add_argument("--db", default=None, help="覆盖 SQLite 路径（默认 <home>/workbuddy.db）")
+    x.add_argument("--projects-dir", default=None, help="覆盖 projects 目录（默认 <home>/projects）")
+    x.add_argument("--observer-id", default=None, help="观察者 ID（默认 workbuddy-ai-local:<hostname>）")
+    x.add_argument("--agent", default="workbuddy-ai", help="ACC Agent ID（默认 workbuddy-ai）")
+    x.add_argument("--once", action="store_true", help="单轮扫描（默认行为）")
+    x.add_argument("--loop", action="store_true", help="常驻循环扫描")
+    x.add_argument("--interval", type=int, default=15, help="循环间隔秒（默认 15）")
+    x.add_argument("--since-hours", type=float, default=24, help="首轮候选时间窗（默认 24 小时）")
+    x.add_argument("--stale-seconds", type=int, default=900, help="working 会话 stale 阈值（默认 900 秒）")
+    x.add_argument("--active-seconds", type=int, default=120, help="active 会话 running 阈值（默认 120 秒）")
+    x.add_argument("--max-sessions", type=int, default=200, help="单轮最多扫描会话数（默认 200）")
+    x.add_argument("--max-tail-bytes", type=int, default=262144, help="JSONL 首轮尾部字节数（默认 256KB）")
+    x.add_argument("--auto-handoff", action="store_true", help="观察到 needs_takeover 时自动生成 draft 交接提案")
+    x.add_argument("--request-approval", action="store_true", help="配合 --auto-handoff 创建 pending 接管审批")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_observe_workbuddy_ai)
+    _import_v06("acc_observe_zcode").add_parser(po)
+    _import_v06("acc_observe_qianwen").add_parser(po)
+    _import_v06("acc_observe_probe").add_parser(po)
     x = po.add_parser("list", help="查看已观察会话")
     x.add_argument("--agent", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_observe_list)

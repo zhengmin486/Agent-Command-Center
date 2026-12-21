@@ -357,6 +357,16 @@
 - 验证：`python prototype/test_acc_v1.py` 5 tests OK（sweep 仅执行 approved、pending/rejected/expired 跳过、幂等与一次性消费；daemon `--once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁拒绝重复实例、状态/心跳落库；board HTML 转义/工作项范围/JSON）。全量相关回归：`test_acc.py` 33 tests OK/1 skipped（缺 openssl）、`test_acc_observe.py` 13 OK、`test_acc_takeover.py` 9 OK、`test_acc_v14_auto_approval_edges.py` 3 OK、`test_acc_v14_takeover_e2e.py` 4 OK、`test_acc_v1.py` 5 OK，合计 67 tests：66 通过、1 跳过；明细见 `docs/V1_RELEASE.md`。
 - 边界：守护是前台进程（可配 `--max-cycles`/`--once` 或交给 `acc_supervise.py` 托管），v1.0 未做真实 24h+ 墙钟长跑；静态工作台不是实时 Web UI；固定公网 HTTPS 入口与真实 ChatGPT/豆包自定义连接器宿主装载仍依赖用户提供固定 tunnel/域名凭据，未包含在本次代码收口内。
 
+### DEC-040：首批 6 个 Agent 本地只读观察适配器（v1.1）
+- 状态：Accepted（2026-12-21；只读观察与探测完成，控制能力不在本决策内）
+- 背景：用户收敛首批接入范围为 6 个 Agent（WorkBuddy 国内版、WorkBuddy AI、豆包桌面、TRAE CN 免费版、千问桌面、ZCode），并要求先从不依赖桌面 UI 的本地只读观察开始推进。
+- 决定：
+  1. 将 `acc_observe.py` 内核参数化，支持 WorkBuddy 双版隔离：`observe workbuddy` 保持 `workbuddy-local-v1`（product=WorkBuddy、agent=workbuddy），新增 `observe workbuddy-ai`（`workbuddy-ai-local-v1`、product=WorkBuddy AI、agent=workbuddy-ai），拒绝跨产品串库；两者共用 SQLite `mode=ro` + JSONL 尾部/增量扫描与既有分类/联动逻辑。
+  2. 新增 `acc_observe_common.py` 共享只读投影（observed_sessions、幂等事件、已存在 running Attempt 联动、draft 交接/待批审批），新增 `acc_observe_zcode.py`（`zcode-local-v1`，只读 `~/.zcode/cli/db/db.sqlite` 的 session/turn_usage/model_usage 与 session_runtime_presence 进程存活）和 `acc_observe_qianwen.py`（`qianwen-local-v1`，只读 `qianwen-agent/*/projects/*/sessions/sessions.json` + `thread-events.jsonl`）。
+  3. 新增 `acc_observe_probe.py` 与 `acc observe first-batch`：只读探测 6 个数据源的明文可读性与会话数量，不写外部数据；豆包与 TRAE CN 本地消息/会话库探测到非明文 SQLite 时明确标 `encrypted`，不逆向、不绕过，继续保留桌面 UI/AX 路径。
+- 验证：`prototype/test_acc_first_batch.py` 8 个合成 fixture 用例通过；原 `test_acc_observe.py` 13 个用例通过。2026-12-21 本机只读验证：6 源探测 4 ready（WorkBuddy 双版、千问、ZCode）/2 encrypted（豆包、TRAE）；真实扫描 WorkBuddy 5、WorkBuddy AI 11、千问 2、ZCode 1 个会话，ZCode 余额不足错误分类为 `needs_takeover/quota_exhausted`，千问未闭合轮次分类为 `stale`，全部 `llm_calls=0`。
+- 边界：以上全部是只读观察，不声明 `session.send/resume/cancel` 等控制能力；不修改外部应用文件/数据库；`--auto-handoff`/`--request-approval` 仍只生成 draft 与 pending 审批，不自动批准/执行接管；千问未自动纳入 Qwen Code CLI。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

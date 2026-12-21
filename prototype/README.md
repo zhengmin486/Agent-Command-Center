@@ -16,7 +16,11 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_node_agent.py` | v0.6 Node 主动出站：`node pair`（`--confirm-pc`）、`node agent`（心跳/轮询/本地白名单复检/执行/回传）、`node remote-status` |
 | `acc_supervise.py` | v0.6 跨平台进程守护薄壳：指数退避重启、日志/pid、退出码 2 不重启、SIGTERM 清理子进程 |
 | `acc_continuity.py` | v0.7 能力矩阵/声明/探测、Attempt 看护与失效检测、诊断分类、incident、资源/流量度量、continuity 报告（由 `acc.py` 包装调用） |
-| `acc_observe.py` | v0.11/v0.12/v0.14 WorkBuddy 本地只读观察层：SQLite `mode=ro` + JSONL 尾部/增量读取、规则分类、幂等事件、Attempt 联动、`--auto-handoff` draft 接管提案/无候选降级、`--request-approval` 自动创建 pending 接管审批、`observe workbuddy/list/status`（由 `acc.py` 包装调用） |
+| `acc_observe.py` | v0.11/v0.12/v0.14 本地只读观察内核：WorkBuddy（国内版）`workbuddy-local-v1` 与 WorkBuddy AI `workbuddy-ai-local-v1`；SQLite `mode=ro` + JSONL 尾部/增量读取、规则分类、幂等事件、Attempt 联动、`--auto-handoff`/`--request-approval`、`observe workbuddy/workbuddy-ai/list/status` |
+| `acc_observe_common.py` | v1.1 本地只读观察共享投影：observed_sessions 写入、幂等事件、Attempt 联动、draft 交接/待批审批（零 LLM） |
+| `acc_observe_zcode.py` | v1.1 ZCode 本地只读观察（`zcode-local-v1`）：只读 `~/.zcode/cli/db/db.sqlite` 的 session/turn_usage/model_usage 与运行进程存活检查，分类 completed/error/cancelled/running/stale/idle |
+| `acc_observe_qianwen.py` | v1.1 千问桌面本地只读观察（`qianwen-local-v1`）：只读 `qwen-agent/*/projects/*/sessions/sessions.json` 与 `thread-events.jsonl`，按轮次事件分类 |
+| `acc_observe_probe.py` | v1.1 首批 6 个 Agent 本地数据源探测（`observe first-batch`）：WorkBuddy 双版/ZCode/千问 ready，豆包/TRAE 本地库 encrypted，不改外部数据 |
 | `acc_takeover.py` | v0.13/v0.14/v0.15 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包，不执行唤醒）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，幂等） |
 | `acc_daemon.py` | v1.0 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管，不替用户批准、不唤醒外部 Agent |
 | `acc_board.py` | v1.0 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/最近事件），零外部依赖、HTML 转义、只读生成 |
@@ -36,6 +40,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
 | `test_acc_takeover.py` | v0.13 受控接管端到端测试（9 个用例：pending 门禁/聊天批准/apply+ack/防重放、拒绝、内容变化失配、无 active Session、quota 排除；WorkBuddy AI 经 ACC 并行补充 4 个边界：审批过期拒绝且不消费、同目标 running Attempt 复用、其他 Agent running 拒绝且状态不变、显式 `--session` 成功/拒绝分支） |
 | `test_acc_observe.py` | v0.11/v0.12/v0.14 只读观察层端到端测试（13 个用例：身份隔离、终止信号/ stale 分类、增量游标幂等、Attempt 联动、自动接管 draft 提案幂等、无候选降级、quota 排除、自动创建 pending 审批与重复扫描复用、拒绝/过期后不重试、参数门禁、list/status 零 LLM 调用） |
+| `test_acc_first_batch.py` | v1.1 首批 6 个 Agent 本地只读适配器测试（8 个用例：WorkBuddy AI 独立 adapter/产品隔离、ZCode 分类/幂等/自动交接、千问事件分类/幂等、6 源探测 ready/encrypted） |
 | `test_acc_v14_auto_approval_edges.py` | v0.14 自动审批边界测试（TRAE CN 经 ACC 并行补充，3 个用例：已有 approved 审批复用不新建/不发事件、非 draft 交接包降级 skipped/error 且不中断扫描、unassigned 不创建审批） |
 | `test_acc_v14_takeover_e2e.py` | v0.14 自动审批到受控接管端到端测试（千问经 ACC 并行生成，4 个用例：自动审批→聊天批准→takeover apply 新建/复用/一次性消费；自动审批被拒→apply 被拒且状态不变/不自动重试） |
 | `test_acc_v1.py` | v1.0 个人可用闭环端到端测试（5 个用例：`takeover sweep` 只执行已批准审批且幂等、拒绝/过期跳过不消费；`daemon --once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁；`board` HTML 转义/范围/JSON） |
@@ -85,10 +90,15 @@ python3 prototype/acc.py daemon run --home ~/.workbuddy --observer-id workbuddy-
 python3 prototype/acc.py daemon status --observer-id workbuddy-local:local-pc --format json  # 查看守护心跳与最近循环
 python3 prototype/acc.py takeover sweep --format json             # 一次性执行已批准接管审批（也可由 daemon 每轮自动执行）
 python3 prototype/acc.py board --output board.html                # 生成单文件静态工作台
-python3 prototype/acc.py --version                                # ACC 1.0
+python3 prototype/acc.py --version                                # ACC 1.1
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
+python3 prototype/acc.py observe first-batch --format json      # v1.1 首批 6 个 Agent 本地数据源探测
+python3 prototype/acc.py observe workbuddy-ai --once --format json  # WorkBuddy AI 只读观察（workbuddy-ai-local-v1）
+python3 prototype/acc.py observe zcode --once --format json          # ZCode 只读观察（zcode-local-v1）
+python3 prototype/acc.py observe qianwen --once --format json        # 千问桌面只读观察（qianwen-local-v1）
+python3 prototype/test_acc_first_batch.py                            # v1.1 首批 6 个 Agent 观察测试 8 个
 python3 prototype/acc.py observe workbuddy --once --observer-id workbuddy-local:local-pc --since-hours 6
 python3 prototype/acc.py observe workbuddy --loop --interval 15 --format json  # 常驻；Ctrl+C 安全停止
 python3 prototype/acc.py observe workbuddy --once --auto-handoff            # needs_takeover 时生成 draft 交接提案（默认关闭）
@@ -96,6 +106,15 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.1 新增：首批 6 个 Agent 本地只读观察（DEC-040）
+
+- 首批范围锁定：WorkBuddy（国内版）、WorkBuddy AI（国际版）、豆包桌面、TRAE CN 免费版、千问桌面、ZCode。不把 Codex/Claude Code/OpenCode/Goose/Qwen Code CLI 混入首批。
+- `observe first-batch [--format json]`：一次性探测 6 个对象的本地只读数据源，输出 `ready/encrypted/missing/...`、适配器与可用命令；不调用模型、不写外部数据。
+- `observe workbuddy-ai`：与国内版共用经过验证的 SQLite+JSONL 观察内核，但使用独立 `agent_id=workbuddy-ai`、`product=WorkBuddy AI`、`adapter=workbuddy-ai-local-v1`，拒绝串库。
+- `observe zcode`：只读 `~/.zcode/cli/db/db.sqlite` 的 `session`/`turn_usage`/`model_usage`，结合 `session_runtime_presence` 进程存活检查分类；真实错误轮次（如余额不足）映射为 `needs_takeover/quota_exhausted`。
+- `observe qianwen`：只读 `%LOCALAPPDATA%/Qianwen/User Data/qwen-agent/*/projects/*/sessions/sessions.json` 与 `thread-events.jsonl`；未闭合的 `turn_started` 超时标 `stale`，`turn_completed(status=error)` 映射为 `needs_takeover`。
+- 豆包与 TRAE CN 的本地会话库探测到非明文 SQLite，未实现本地读取、不做逆向绕过；控制路径仍按既有桌面 UI/AX 边界处理。以上新增均为**只读观察**，不代表会话控制能力已 supported。
 
 ## v1.0 新增：个人可用闭环（DEC-039）
 

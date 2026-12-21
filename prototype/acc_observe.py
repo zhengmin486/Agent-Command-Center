@@ -119,15 +119,22 @@ def _pick(cols: set, names):
     return None
 
 
-def _resolve_paths(args) -> tuple[Path, Path, Path]:
-    home = Path(args.home or os.path.expanduser("~/.workbuddy")).expanduser()
-    if home.name.lower() in ("workbuddy-ai", ".workbuddy-ai"):
-        kernel.die("workbuddy-local-v1 不观察 WorkBuddy AI 的 .workbuddy-ai 数据目录。")
+def _resolve_paths(args, *, profile: str = "workbuddy") -> tuple[Path, Path, Path]:
+    is_ai = profile == "workbuddy-ai"
+    default_home = "~/.workbuddy-ai" if is_ai else "~/.workbuddy"
+    home = Path(args.home or os.path.expanduser(default_home)).expanduser()
+    if not is_ai and home.name.lower() in ("workbuddy-ai", ".workbuddy-ai"):
+        kernel.die("workbuddy-local-v1 不观察 WorkBuddy AI 的 .workbuddy-ai 数据目录；请使用 observe workbuddy-ai。")
+    if is_ai and home.name.lower() == ".workbuddy":
+        kernel.die("workbuddy-ai-local-v1 不观察 WorkBuddy 国内版的 .workbuddy 数据目录；请使用 observe workbuddy。")
     db = Path(args.db).expanduser() if args.db else home / "workbuddy.db"
     projects = Path(args.projects_dir).expanduser() if args.projects_dir else home / "projects"
     for label, path in (("数据源", db), ("projects 目录", projects)):
-        if ".workbuddy-ai" in path.parts or ".workbuddy-ai" in str(path):
+        parts = {p.lower() for p in path.parts}
+        if not is_ai and ".workbuddy-ai" in parts:
             kernel.die(f"{label} 指向 WorkBuddy AI 数据目录，拒绝观察：{path}")
+        if is_ai and ".workbuddy" in parts:
+            kernel.die(f"{label} 指向 WorkBuddy 国内版数据目录，拒绝观察：{path}")
     return home, db, projects
 
 
@@ -321,11 +328,12 @@ def _failure_reason(reason: str, mapping: dict) -> str:
 # --------------------------------------------------------------------------- #
 
 def _classify(cand: dict, state: dict, reasons: list, jsonl_mtime,
-              stale_seconds: int, active_seconds: int) -> dict:
+              stale_seconds: int, active_seconds: int, *,
+              adapter_id: str = ADAPTER_ID, data_source_label: str = "workbuddy-local") -> dict:
     now_ts = time.time()
     evidence = {
-        "adapter": ADAPTER_ID,
-        "data_source": "workbuddy-local",
+        "adapter": adapter_id,
+        "data_source": data_source_label,
         "db_status": cand["status"],
         "cwd": cand["cwd"],
         "activity_ts": cand["activity_ts"],
@@ -399,22 +407,24 @@ def _classify(cand: dict, state: dict, reasons: list, jsonl_mtime,
 # ACC 投影与事件
 # --------------------------------------------------------------------------- #
 
-def _ensure_agent(conn, agent_id: str, db_path: Path) -> None:
+def _ensure_agent(conn, agent_id: str, db_path: Path, *, display_name: str = SOURCE_PRODUCT,
+                  product: str = SOURCE_PRODUCT, adapter_id: str = ADAPTER_ID) -> None:
     ag = conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
     if ag is None:
         conn.execute(
             "INSERT INTO agents(id,name,product,plan,managed_by,formats,role,capabilities,quota_state,host,adapter,data_source,created_at)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (agent_id, "WorkBuddy", SOURCE_PRODUCT, "free", "user", "manual", "executor", "unknown",
-             "unknown", DEFAULT_HOST, ADAPTER_ID, str(db_path), kernel.now()),
+            (agent_id, display_name, product, "free", "user", "manual", "executor", "unknown",
+             "unknown", DEFAULT_HOST, adapter_id, str(db_path), kernel.now()),
         )
     else:
         # 只写身份四元组，不覆盖用户自定义的 quota/role/capabilities。
         conn.execute("UPDATE agents SET product=?, host=?, adapter=?, data_source=? WHERE id=?",
-                     (SOURCE_PRODUCT, DEFAULT_HOST, ADAPTER_ID, str(db_path), agent_id))
+                     (product, DEFAULT_HOST, adapter_id, str(db_path), agent_id))
 
 
-def _ensure_session(conn, agent_id: str, cand: dict) -> sqlite3.Row:
+def _ensure_session(conn, agent_id: str, cand: dict, *, product: str = SOURCE_PRODUCT,
+                    adapter_id: str = ADAPTER_ID) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM sessions WHERE agent_id=? AND external_ref=?",
                        (agent_id, cand["id"])).fetchone()
     if row is not None:
@@ -424,7 +434,7 @@ def _ensure_session(conn, agent_id: str, cand: dict) -> sqlite3.Row:
         "INSERT INTO sessions(id,agent_id,title,external_ref,managed_by,status,created_at,source_product,observed_via)"
         " VALUES (?,?,?,?,?,?,?,?,?)",
         (sid, agent_id, cand["title"] or cand["id"], cand["id"], "user", "active", kernel.now(),
-         SOURCE_PRODUCT, ADAPTER_ID),
+         product, adapter_id),
     )
     return conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
 
@@ -521,7 +531,8 @@ def _json_list(value) -> list:
 
 
 def _propose_takeover(conn, *, observer_id: str, agent_id: str, external_id: str,
-                      acc_session_id: str, result: dict, linked: list) -> tuple[list, int]:
+                      acc_session_id: str, result: dict, linked: list,
+                      adapter_id: str = ADAPTER_ID) -> tuple[list, int]:
     """needs_takeover 的失败 Attempt 后生成 draft 交接提案（不自动接管）。
 
     有可用执行者时写入 handoffs(draft) + takeover.handoff_prepared 事件；
@@ -636,7 +647,7 @@ def _propose_takeover(conn, *, observer_id: str, agent_id: str, external_id: str
             "decisions": [],
             "acceptance_checks": _json_list(w["acceptance_checks"]),
             "files_to_read": [],
-            "source": {"observer_id": observer_id, "adapter": ADAPTER_ID,
+            "source": {"observer_id": observer_id, "adapter": adapter_id,
                        "external_session_id": external_id, "confidence": result["confidence"],
                        "failure_reason": result["failure_reason"], "failure_detail": failure_detail},
         }
@@ -672,9 +683,12 @@ def _propose_takeover(conn, *, observer_id: str, agent_id: str, external_id: str
 def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_dir: Path,
               observer_id: str, agent_id: str, since_hours: float, stale_seconds: int,
               active_seconds: int, max_sessions: int, max_tail_bytes: int,
-              auto_handoff: bool = False, request_approval: bool = False) -> dict:
+              auto_handoff: bool = False, request_approval: bool = False,
+              adapter_id: str = ADAPTER_ID, source_product: str = SOURCE_PRODUCT,
+              display_name: str | None = None, data_source_label: str = "workbuddy-local") -> dict:
     if request_approval and not auto_handoff:
         raise ValueError("request_approval 需要同时启用 auto_handoff。")
+    display_name = display_name or source_product
     started = time.time()
     stats = {"sessions_scanned": 0, "sessions_changed": 0, "files_read": 0, "bytes_read": 0,
              "events_emitted": 0, "errors": 0, "llm_calls": 0,
@@ -682,9 +696,10 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
              "takeover_approvals_skipped": 0}
     if request_approval:
         stats["events_emitted"] += int(kernel.expire_approvals(conn) or 0)
-    _ensure_agent(conn, agent_id, db_path)
+    _ensure_agent(conn, agent_id, db_path, display_name=display_name,
+                  product=source_product, adapter_id=adapter_id)
 
-    source_key = f"{ADAPTER_ID}:{db_path}"
+    source_key = f"{adapter_id}:{db_path}"
     cursor = conn.execute("SELECT * FROM observer_cursors WHERE observer_id=? AND source_key=?",
                           (observer_id, source_key)).fetchone()
     cursor_ts = _parse_ts(cursor["cursor"]) if cursor and cursor["cursor"] else None
@@ -708,7 +723,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
         stats["sessions_scanned"] += 1
         try:
             external_id = cand["id"]
-            sess = _ensure_session(conn, agent_id, cand)
+            sess = _ensure_session(conn, agent_id, cand, product=source_product, adapter_id=adapter_id)
             jsonl = _find_jsonl(projects_dir, cand["cwd"], external_id)
             fc = None
             if jsonl is not None:
@@ -718,7 +733,8 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
                 ).fetchone()
             state, size, mtime, bytes_read, next_offset = _read_jsonl(jsonl, fc, max_tail_bytes, stats)
             reasons = interruptions.get(external_id, [])
-            result = _classify(cand, state, reasons, mtime, stale_seconds, active_seconds)
+            result = _classify(cand, state, reasons, mtime, stale_seconds, active_seconds,
+                               adapter_id=adapter_id, data_source_label=data_source_label)
             result["evidence"]["data_source"] = str(db_path)
             result["evidence"]["jsonl_path"] = str(jsonl) if jsonl else None
             result["evidence"]["jsonl_size"] = size
@@ -731,7 +747,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
             details = {
                 "observer_id": observer_id, "agent_id": agent_id,
                 "session_id": sess["id"], "external_session_id": external_id,
-                "source_product": SOURCE_PRODUCT, "observed_via": ADAPTER_ID, "data_source": str(db_path),
+                "source_product": source_product, "observed_via": adapter_id, "data_source": str(db_path),
                 "title": cand["title"], "external_status": cand["status"],
                 "classification": result["classification"], "confidence": result["confidence"],
                 "failure_reason": result["failure_reason"], "failure_detail": result["failure_detail"],
@@ -757,7 +773,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
             conn.execute(
                 "UPDATE sessions SET source_product=?, observed_via=?, last_seen_at=?, observed_status=?,"
                 " observed_classification=?, state_confidence=?, observation_evidence=? WHERE id=?",
-                (SOURCE_PRODUCT, ADAPTER_ID, details["last_seen_at"], cand["status"],
+                (source_product, adapter_id, details["last_seen_at"], cand["status"],
                  result["classification"], result["confidence"], details["evidence"], sess["id"]),
             )
             if jsonl is not None:
@@ -784,11 +800,11 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
                 "evidence": result["evidence"],
             }
             if existing is None:
-                emitted = _emit(conn, "observation.session_discovered", ADAPTER_ID, payload,
+                emitted = _emit(conn, "observation.session_discovered", adapter_id, payload,
                                 f"observe-discovered:{observer_id}:{agent_id}:{external_id}",
                                 agent_id=agent_id)
                 stats["events_emitted"] += emitted
-            emitted = _emit(conn, f"observation.{result['classification']}", ADAPTER_ID, payload,
+            emitted = _emit(conn, f"observation.{result['classification']}", adapter_id, payload,
                             _event_key(observer_id, agent_id, external_id, result, cand), agent_id=agent_id)
             stats["events_emitted"] += emitted
             if emitted:
@@ -798,7 +814,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
             if auto_handoff and result["classification"] == "needs_takeover":
                 takeover_proposals, takeover_events = _propose_takeover(
                     conn, observer_id=observer_id, agent_id=agent_id, external_id=external_id,
-                    acc_session_id=sess["id"], result=result, linked=linked,
+                    acc_session_id=sess["id"], result=result, linked=linked, adapter_id=adapter_id,
                 )
                 stats["events_emitted"] += takeover_events
                 if request_approval:
@@ -850,7 +866,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
         "INSERT INTO observer_scans(observer_id,adapter,started_at,finished_at,duration_ms,sessions_scanned,"
         "sessions_changed,files_read,bytes_read,events_emitted,errors,llm_calls,note)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (observer_id, ADAPTER_ID, _iso(started), _iso(finished), round((finished - started) * 1000, 3),
+        (observer_id, adapter_id, _iso(started), _iso(finished), round((finished - started) * 1000, 3),
          stats["sessions_scanned"], stats["sessions_changed"], stats["files_read"], stats["bytes_read"],
          stats["events_emitted"], stats["errors"], 0, stats.get("note", "")),
     )
@@ -858,7 +874,7 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
     takeover_handoffs = sum(
         1 for s in sessions_out for p in s.get("takeover_proposals", []) if p.get("status") == "prepared"
     )
-    return {"observer_id": observer_id, "adapter": ADAPTER_ID, "agent": agent_id,
+    return {"observer_id": observer_id, "adapter": adapter_id, "agent": agent_id,
             "data_source": str(db_path), "projects_dir": str(projects_dir),
             "sessions": sessions_out, "takeover_handoffs": takeover_handoffs, **stats}
 
@@ -871,41 +887,54 @@ def _default_observer_id() -> str:
     return f"{OBSERVER_PREFIX}:{socket.gethostname()}"
 
 
-def cmd_observe_workbuddy(args):
-    _, db_path, projects_dir = _resolve_paths(args)
-    observer_id = args.observer_id or _default_observer_id()
+def _run_observe_workbuddy(args, *, profile: str = "workbuddy"):
+    is_ai = profile == "workbuddy-ai"
+    adapter_id = "workbuddy-ai-local-v1" if is_ai else ADAPTER_ID
+    source_product = "WorkBuddy AI" if is_ai else SOURCE_PRODUCT
+    data_source_label = "workbuddy-ai-local" if is_ai else "workbuddy-local"
+    observer_prefix = "workbuddy-ai-local" if is_ai else OBSERVER_PREFIX
+    home, db_path, projects_dir = _resolve_paths(args, profile=profile)
+    if not db_path.is_file():
+        kernel.die(f"找不到 {source_product} 数据源：{db_path}（先运行一次 {source_product} 让它建库）")
+    agent_id = args.agent
+    if is_ai and agent_id == "workbuddy":
+        kernel.die("observe workbuddy-ai 不使用 --agent workbuddy；请使用 workbuddy-ai 或独立 ID。")
+    observer_id = args.observer_id or f"{observer_prefix}:{socket.gethostname()}"
     auto_handoff = bool(getattr(args, "auto_handoff", False))
     request_approval = bool(getattr(args, "request_approval", False))
     if request_approval and not auto_handoff:
         kernel.die("--request-approval 需要与 --auto-handoff 一起使用。")
+    if args.once and args.loop:
+        kernel.die("--once 与 --loop 不能同时使用。")
     conn = kernel.connect()
-    if args.loop:
-        try:
-            while True:
-                result = scan_once(
-                    conn, home=Path(args.home or os.path.expanduser("~/.workbuddy")).expanduser(),
-                    db_path=db_path, projects_dir=projects_dir, observer_id=observer_id,
-                    agent_id=args.agent, since_hours=args.since_hours, stale_seconds=args.stale_seconds,
-                    active_seconds=args.active_seconds, max_sessions=args.max_sessions,
-                    max_tail_bytes=args.max_tail_bytes,
-                    auto_handoff=auto_handoff, request_approval=request_approval,
-                )
-                _print_scan(result, args.format)
-                time.sleep(max(1, args.interval))
-        except KeyboardInterrupt:
+    try:
+        while True:
+            result = scan_once(
+                conn, home=home, db_path=db_path, projects_dir=projects_dir, observer_id=observer_id,
+                agent_id=agent_id, since_hours=args.since_hours, stale_seconds=args.stale_seconds,
+                active_seconds=args.active_seconds, max_sessions=args.max_sessions,
+                max_tail_bytes=args.max_tail_bytes, auto_handoff=auto_handoff,
+                request_approval=request_approval, adapter_id=adapter_id,
+                source_product=source_product, display_name=source_product,
+                data_source_label=data_source_label,
+            )
+            _print_scan(result, args.format)
+            if not args.loop:
+                return
+            time.sleep(max(1, args.interval))
+    except KeyboardInterrupt:
+        if args.loop:
             print("\n观察循环已停止（ACC 数据已落库）。")
-        finally:
-            conn.close()
-        return
-    result = scan_once(
-        conn, home=Path(args.home or os.path.expanduser("~/.workbuddy")).expanduser(),
-        db_path=db_path, projects_dir=projects_dir, observer_id=observer_id, agent_id=args.agent,
-        since_hours=args.since_hours, stale_seconds=args.stale_seconds, active_seconds=args.active_seconds,
-        max_sessions=args.max_sessions, max_tail_bytes=args.max_tail_bytes,
-        auto_handoff=auto_handoff, request_approval=request_approval,
-    )
-    _print_scan(result, args.format)
-    conn.close()
+    finally:
+        conn.close()
+
+
+def cmd_observe_workbuddy(args):
+    return _run_observe_workbuddy(args, profile="workbuddy")
+
+
+def cmd_observe_workbuddy_ai(args):
+    return _run_observe_workbuddy(args, profile="workbuddy-ai")
 
 
 def _print_scan(result: dict, fmt: str):
