@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.7"
+ACC_VERSION = "1.8"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -4389,6 +4389,10 @@ def cmd_board(args):
     _import_v06("acc_board").cmd_board(args)
 
 
+def cmd_board_serve(args):
+    _import_v06("acc_board").cmd_board_serve(args)
+
+
 # --------------------------------------------------------------------------- #
 # v0.8 Agent 两层能力命令入口（实现见 acc_agent_runtime.py）
 # --------------------------------------------------------------------------- #
@@ -4507,7 +4511,7 @@ def cmd_oauth_serve(args):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底 + 本地环境补丁账本）")
+    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底 + 本地环境补丁账本 + 实时工作台）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -5060,13 +5064,22 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_daemon_status)
 
-    # v1.0 基础工作台（静态 HTML / JSON 快照）
-    pb = sub.add_parser("board", help="v1.0 基础工作台：生成单文件 HTML/JSON 快照（工作项/会话/交接/审批/事件）")
+    # v1.0/v1.8 工作台：静态 HTML / JSON 快照 + 本地只读 HTTP 服务（自动刷新）
+    pb = sub.add_parser("board", help="工作台：生成单文件 HTML/JSON 快照，或 serve 启动本地只读服务")
     pb.add_argument("--work", default=None, help="只展示指定工作项")
     pb.add_argument("--limit", type=int, default=20, help="列表/事件条数上限（默认 20）")
     pb.add_argument("--output", default=None, help="写入 HTML 文件（省略则输出到 stdout）")
     pb.add_argument("--format", default="html", choices=["html", "json"])
     pb.set_defaults(func=cmd_board)
+    pb_subs = pb.add_subparsers(dest="board_cmd")
+    pbs = pb_subs.add_parser("serve", help="启动本地只读工作台服务（页面自动刷新，默认 127.0.0.1:8767）")
+    pbs.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅回环；非回环需 --allow-remote）")
+    pbs.add_argument("--port", type=int, default=8767, help="监听端口（0 表示系统分配）")
+    pbs.add_argument("--work", default=argparse.SUPPRESS, help="只展示指定工作项")
+    pbs.add_argument("--limit", type=int, default=argparse.SUPPRESS, help="列表/事件条数上限（默认 20）")
+    pbs.add_argument("--interval", type=int, default=5, help="页面自动刷新秒数（0 关闭，默认 5）")
+    pbs.add_argument("--allow-remote", action="store_true", help="允许绑定非回环地址（无鉴权，谨慎使用）")
+    pbs.set_defaults(func=cmd_board_serve)
 
     # v1.7 本地环境补丁账本：Agent 宿主补丁登记 + 升级/覆盖后失效校验
     _import_v06("acc_patch").add_parser(sub)

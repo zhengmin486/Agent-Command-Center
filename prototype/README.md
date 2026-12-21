@@ -29,7 +29,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_executor_autoprovision.py` | v1.3/v1.4 桌面执行器自动就绪 + 登录自启 + 守护兜底测试（10 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示、`autostart` 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason） |
 | `acc_takeover.py` | v0.13/v0.14/v0.15/v1.6 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求；`--with-continue` 同时发起 `takeover.continue` 续接审批）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包；`--continue-approval` 交付后立即派发续接）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，并清扫已批准的续接审批，幂等） |
 | `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权） |
-| `acc_board.py` | v1.0/v1.6 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/接管续接派发/最近事件），零外部依赖、HTML 转义、只读生成 |
+| `acc_board.py` | v1.0/v1.8 工作台：`board` 生成单文件 HTML/JSON 快照（待处理事项、工作项/Attempt/Handoff/Approval/Artifact、Agents/控制通道、会话与观察层、补丁账本、守护状态、接管续接、最近事件）；`board serve` 启动本地只读 HTTP 服务（默认 `127.0.0.1:8767`，页面自动刷新、可搜索/按工作项筛选、服务每次请求重新读库）；零外部依赖、无 CDN、HTML 转义、只读生成 |
 | `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
@@ -51,6 +51,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_v14_auto_approval_edges.py` | v0.14 自动审批边界测试（TRAE CN 经 ACC 并行补充，3 个用例：已有 approved 审批复用不新建/不发事件、非 draft 交接包降级 skipped/error 且不中断扫描、unassigned 不创建审批） |
 | `test_acc_v14_takeover_e2e.py` | v0.14 自动审批到受控接管端到端测试（千问经 ACC 并行生成，4 个用例：自动审批→聊天批准→takeover apply 新建/复用/一次性消费；自动审批被拒→apply 被拒且状态不变/不自动重试） |
 | `test_acc_v1.py` | v1.0 个人可用闭环端到端测试（5 个用例：`takeover sweep` 只执行已批准审批且幂等、拒绝/过期跳过不消费；`daemon --once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁；`board` HTML 转义/范围/JSON） |
+| `test_acc_board.py` | v1.8 工作台测试（3 个用例：待处理聚合/补丁失效可见与 HTML 转义、`board serve` 首页/`/api/board`/`/partial` 与新增数据即时反映、非回环绑定需显式 `--allow-remote`） |
 | `test_acc.py` | v0.2–v0.9 端到端回归测试（标准库 unittest，33 个用例：原 25 个 + `TestAgentLayers` 8 个：两层状态/密钥不打印、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、仅 pending 审批与进度/产物、Attempt 归属拒绝、缺配置零调用、HTTP 401 脱敏、max_steps；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
@@ -93,11 +94,13 @@ python3 prototype/test_acc_takeover.py                            # v0.13 受控
 python3 prototype/test_acc_v14_auto_approval_edges.py             # v0.14 自动审批边界测试 3 个（TRAE CN 并行补充）
 python3 prototype/test_acc_v14_takeover_e2e.py                    # v0.14 自动审批到接管端到端测试 4 个（千问并行生成）
 python3 prototype/test_acc_v1.py                                  # v1.0 个人可用闭环 5 个端到端测试
+python3 prototype/test_acc_board.py                               # v1.8 工作台 3 个测试（静态快照 + 只读 HTTP 服务）
 python3 prototype/acc.py daemon run --home ~/.workbuddy --observer-id workbuddy-local:local-pc --interval 15  # 跨天值守守护（默认自动提案/请求审批/执行已批准接管）
 python3 prototype/acc.py daemon status --observer-id workbuddy-local:local-pc --format json  # 查看守护心跳与最近循环
 python3 prototype/acc.py takeover sweep --format json             # 一次性执行已批准接管审批（也可由 daemon 每轮自动执行）
 python3 prototype/acc.py board --output board.html                # 生成单文件静态工作台
-python3 prototype/acc.py --version                                # ACC 1.6
+python3 prototype/acc.py board serve                              # 启动本地只读工作台 http://127.0.0.1:8767/（自动刷新）
+python3 prototype/acc.py --version                                # ACC 1.8
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
@@ -115,6 +118,13 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.8 新增：实时工作台
+
+- `acc board`：在原有单文件 HTML/JSON 快照上重构前端——顶部工具栏（搜索/按工作项筛选/刷新/暂停自动刷新）、分区页签（总览 / 工作项 / Agents 与控制通道 / 续接 / 会话与观察层 / 补丁账本 / 值守 / 最近事件）、待处理事项聚合（待审批、失效补丁、需接管会话、blocked/failed 续接），每个工作项卡片含统计标签与可折叠明细。
+- `acc board serve [--host 127.0.0.1 --port 8767 --work W --limit 20 --interval 5]`：标准库 `ThreadingHTTPServer` 本地只读服务，`GET /` 页面、`GET /api/board` JSON、`GET /partial` 片段（前端每 `interval` 秒拉取并原位更新，不丢失页签/搜索/筛选状态）；每次请求重新打开只读连接（`PRAGMA query_only=ON`），无需重启即可看到新数据。默认只允许回环地址，绑定非回环需显式 `--allow-remote`（无鉴权，仅本地使用）。
+- 补丁账本进工作台：展示 `agent_patches` 的补丁编号/状态/基线版本/目标文件/最近校验/重打脚本；失效补丁会同时出现在“需要你处理”与“失效补丁”统计卡中。
+- 保持零外部依赖、无 CDN、全字段 HTML 转义；静态模式（`--output`/stdout）不发起网络请求，仅保留页签/搜索/筛选交互。
 
 ## v1.7 新增：本地环境补丁账本
 
@@ -692,7 +702,7 @@ acc usage sync --agent zcode [--format json]      # v1.5 从 ZCode app-server se
 
 ## 局限与下一步
 
-- **v1.0 的边界（诚实说明）**：`daemon` 的跨天稳定性用 `--once`/`--max-cycles`、单实例锁、心跳与单轮异常退避测试验证，尚未做真实 24h+ 墙钟长跑；`board` 是只读静态快照，不是实时 Web 服务；`daemon` 只执行已批准的接管（`takeover.execute`），不代用户批准，也不执行 `wake_command`（仍需独立 wake 审批）；固定公网 HTTPS 入口与真实 ChatGPT/豆包自定义连接器宿主装载仍待用户提供固定 tunnel/域名凭据后联调。
+- **v1.0 的边界（诚实说明）**：`daemon` 的跨天稳定性用 `--once`/`--max-cycles`、单实例锁、心跳与单轮异常退避测试验证，尚未做真实 24h+ 墙钟长跑；`board` 静态模式是只读快照，`board serve`（v1.8）是仅回环、无鉴权、只读的本地页面服务（不是多用户 Web 后台，也不能在页面上执行审批/接管等写操作）；`daemon` 只执行已批准的接管（`takeover.execute`），不代用户批准，也不执行 `wake_command`（仍需独立 wake 审批）；固定公网 HTTPS 入口与真实 ChatGPT/豆包自定义连接器宿主装载仍待用户提供固定 tunnel/域名凭据后联调。
 - **固定入口尚未实测**：v0.6 已通过 Pinggy raw TCP 临时隧道（60 分钟租约、重连换端口）验证 Core↔Node 的 mTLS 协议栈，但尚未在真实 Tailscale/Headscale/frp 账号上验证固定入口；Pinggy 不能作为生产入口。
 - **设备身份已按 Node 证书落地，其他入口仍是共享 token/签名链接**：`/v1/node/*` 使用私有 CA 签发的 mTLS 客户端证书（可撤销），v0.3 MCP 远程入口仍是 Bearer token，v0.4 移动审批桥仍是签名链接；尚无移动端 UI/真实手机宿主 App，也无 HARP 式对等签名。
 - **单 PC 执行器授权与结果回传边界**：`executor_enrolled_node` 仍为单值，多 Node 需后续拆分；结果回传 at-most-once（回传连续失败时 Core 侧动作停留 `running`），截图等产物仍在 Node 本机。
