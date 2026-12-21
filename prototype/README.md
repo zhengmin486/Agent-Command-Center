@@ -18,6 +18,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_continuity.py` | v0.7 能力矩阵/声明/探测、Attempt 看护与失效检测、诊断分类、incident、资源/流量度量、continuity 报告（由 `acc.py` 包装调用） |
 | `acc_host_usage.py` | v1.5 宿主 Agent 真实 token/额度/成本采集：`host_usage` 表、`usage record/list/summary/sync`、`metrics report` 集成；未知字段存 NULL、无记录 Agent 标 unknown，不按 0 计；`dedupe_key` 幂等（累计值变化更新同一行）；ZCode app-server `session/usage` 只读同步 |
 | `acc_continue.py` | v1.6 接管续接派发（DEC-046）：`continuations` 表与 `continue plan/request/list/show/sweep`；独立 `takeover.continue` 审批（绑定交接包 payload SHA256 与提示词 SHA256、一次性消费）；按能力选择 `control`/`wake_command`/`manual`；控制通道门禁记 `blocked+manual_bridge` 与 masked 回执；`wake_command` 注入 `ACC_*` 环境变量与临时提示词文件 |
+| `acc_patch.py` | v1.7 本地环境补丁账本（`agent_patches` 表，`P-n`）：`patch add/list/check/remove`；登记目标文件/版本基线/版本标记/期望 sha256/重打脚本/回滚备份/幂等自检；校验失效为 `stale`/`version_changed`/`missing` 并写 `patch.invalidated`（恢复写 `patch.verified`）；仅存本地 ACC DB，不改宿主文件 |
 | `acc_observe.py` | v0.11/v0.12/v0.14 本地只读观察内核：WorkBuddy（国内版）`workbuddy-local-v1` 与 WorkBuddy AI `workbuddy-ai-local-v1`；SQLite `mode=ro` + JSONL 尾部/增量读取、规则分类、幂等事件、Attempt 联动、`--auto-handoff`/`--request-approval`、`observe workbuddy/workbuddy-ai/list/status` |
 | `acc_observe_common.py` | v1.1 本地只读观察共享投影：observed_sessions 写入、幂等事件、Attempt 联动、draft 交接/待批审批（零 LLM） |
 | `acc_observe_zcode.py` | v1.1 ZCode 本地只读观察（`zcode-local-v1`）：只读 `~/.zcode/cli/db/db.sqlite` 的 session/turn_usage/model_usage 与运行进程存活检查，分类 completed/error/cancelled/running/stale/idle |
@@ -46,6 +47,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_takeover.py` | v0.13 受控接管端到端测试（9 个用例：pending 门禁/聊天批准/apply+ack/防重放、拒绝、内容变化失配、无 active Session、quota 排除；WorkBuddy AI 经 ACC 并行补充 4 个边界：审批过期拒绝且不消费、同目标 running Attempt 复用、其他 Agent running 拒绝且状态不变、显式 `--session` 成功/拒绝分支） |
 | `test_acc_observe.py` | v0.11/v0.12/v0.14 只读观察层端到端测试（13 个用例：身份隔离、终止信号/ stale 分类、增量游标幂等、Attempt 联动、自动接管 draft 提案幂等、无候选降级、quota 排除、自动创建 pending 审批与重复扫描复用、拒绝/过期后不重试、参数门禁、list/status 零 LLM 调用） |
 | `test_acc_first_batch.py` | v1.1 首批 6 个 Agent 本地只读适配器测试（12 个用例：WorkBuddy AI 独立 adapter/产品隔离、ZCode 分类/幂等/自动交接、千问事件分类/幂等/增量读取/重启中断/长工具 timeout/进程退出、6 源探测 ready/encrypted） |
+| `test_acc_patch.py` | v1.7 本地环境补丁账本测试（4 个用例：登记→目标 sha256 变化 stale→恢复 verified 的事件状态机、版本标记变化 `version_changed` 与目标缺失 `missing`、千问观察器自动校验并带出 `patches_invalidated`、重复登记/缺目标拒绝与 remove） |
 | `test_acc_v14_auto_approval_edges.py` | v0.14 自动审批边界测试（TRAE CN 经 ACC 并行补充，3 个用例：已有 approved 审批复用不新建/不发事件、非 draft 交接包降级 skipped/error 且不中断扫描、unassigned 不创建审批） |
 | `test_acc_v14_takeover_e2e.py` | v0.14 自动审批到受控接管端到端测试（千问经 ACC 并行生成，4 个用例：自动审批→聊天批准→takeover apply 新建/复用/一次性消费；自动审批被拒→apply 被拒且状态不变/不自动重试） |
 | `test_acc_v1.py` | v1.0 个人可用闭环端到端测试（5 个用例：`takeover sweep` 只执行已批准审批且幂等、拒绝/过期跳过不消费；`daemon --once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁；`board` HTML 转义/范围/JSON） |
@@ -103,6 +105,8 @@ python3 prototype/acc.py observe first-batch --format json      # v1.1 首批 6 
 python3 prototype/acc.py observe workbuddy-ai --once --format json  # WorkBuddy AI 只读观察（workbuddy-ai-local-v1）
 python3 prototype/acc.py observe zcode --once --format json          # ZCode 只读观察（zcode-local-v1）
 python3 prototype/acc.py observe qianwen --once --format json        # 千问桌面只读观察（qianwen-local-v1）
+python3 prototype/acc.py patch list --format json                    # 查看本地环境补丁账本
+python3 prototype/acc.py patch check --agent qianwen --format text   # 校验补丁是否仍有效（升级/覆盖后提示重打）
 python3 prototype/test_acc_first_batch.py                            # v1.1 首批 6 个 Agent 观察测试 12 个
 python3 prototype/acc.py observe workbuddy --once --observer-id workbuddy-local:local-pc --since-hours 6
 python3 prototype/acc.py observe workbuddy --loop --interval 15 --format json  # 常驻；Ctrl+C 安全停止
@@ -111,6 +115,16 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.7 新增：本地环境补丁账本
+
+背景：此前对宿主应用做本地补丁（如千问 5.5.0.349 的 asar 等长原位修复）只存在于临时脚本和口头记录里，应用一升级/覆盖就会静默失效。v1.7 把补丁登记进 ACC，升级或覆盖后由校验自动判定失效并指向重打脚本。
+
+- 数据表 `agent_patches`（`P-n`）：`agent_id`、`name`（同 Agent 内唯一）、`target_path`、`baseline_version`、`version_marker`、`patched_sha256`、`baseline_sha256`、`patch_script`、`rollback_backup`、`idempotent_check`、`status`、`last_check_at`、`last_check_detail`、`note`。
+- `acc patch add --agent --name --target [--baseline-version --version-marker --patched-sha256 --baseline-sha256 --patch-script --rollback-backup --idempotent-check --note --format]`：登记后立即校验；省略 `--patched-sha256` 时按当前目标文件计算。
+- `acc patch list [--agent]` / `acc patch check [--agent --id]` / `acc patch remove --id`：`check` 为幂等校验，状态为 `verified` / `stale`（目标文件 sha256 不匹配）/ `version_changed`（版本标记缺失或与基线不一致）/ `missing`（目标不存在或不可读）；状态变化才发事件（`patch.verified` / `patch.invalidated`），失效详情附带“请重新执行补丁脚本：…”提示。
+- `acc observe qianwen` 每轮扫描自动调用补丁校验，结果返回 `patches_checked` 与 `patches_invalidated`，文本输出以 `[patch:<status>] <id> <name>：<detail>` 提示；`patch.registered` / `patch.removed` 记录登记与移除审计。
+- 边界：账本只写本地 ACC SQLite，不读写宿主二进制；校验只比对版本标记与文件 sha256，不自动重打、不自动回滚。
 
 ## v1.4 新增：桌面执行器登录自启与值守兜底（DEC-043）
 

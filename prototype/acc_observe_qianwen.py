@@ -23,6 +23,7 @@ from pathlib import Path
 import acc as kernel
 import acc_observe as ao
 import acc_observe_common as common
+import acc_patch
 
 ADAPTER_ID = "qianwen-local-v1"
 SOURCE_PRODUCT = "千问"
@@ -544,6 +545,24 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
             stats["errors"] += 1
             sessions_out.append({"error": str(exc), "external_session_id": thread.get("id")})
 
+    # 每轮扫描同步校验该 Agent 登记的本地宿主补丁：升级/覆盖后自动标失效并写 patch.invalidated。
+    patch_checked = 0
+    patch_invalidated = []
+    try:
+        for patch_result in acc_patch.check_patches(conn, agent_id=agent_id, actor=observer_id):
+            patch_checked += 1
+            if patch_result.get("event_emitted"):
+                stats["events_emitted"] += 1
+            if patch_result["status"] != "verified":
+                patch_invalidated.append({
+                    "id": patch_result["id"], "name": patch_result["name"],
+                    "status": patch_result["status"], "detail": patch_result["detail"],
+                    "patch_script": patch_result.get("patch_script"),
+                })
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        stats["errors"] += 1
+        stats["note"] = (stats.get("note", "") + f" 补丁校验失败：{exc}").strip()
+
     finished = time.time()
     conn.execute(
         "INSERT INTO observer_scans(observer_id,adapter,started_at,finished_at,duration_ms,sessions_scanned,"
@@ -560,7 +579,8 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
     )
     return {"observer_id": observer_id, "adapter": ADAPTER_ID, "agent": agent_id,
             "data_source": data_source, "sessions": sessions_out,
-            "takeover_handoffs": takeover_handoffs, **stats}
+            "takeover_handoffs": takeover_handoffs,
+            "patches_checked": patch_checked, "patches_invalidated": patch_invalidated, **stats}
 
 
 def cmd_observe_qianwen(args):

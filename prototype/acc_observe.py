@@ -946,6 +946,8 @@ def _print_scan(result: dict, fmt: str):
           f"错误 {result['errors']}，LLM 调用 {result['llm_calls']}")
     if result.get("takeover_handoffs"):
         print(f"已生成 {result['takeover_handoffs']} 个 draft 交接提案（未自动交付或执行接管）。")
+    for p in result.get("patches_invalidated") or []:
+        print(f"  [patch:{p.get('status')}] {p.get('id')} {p.get('name')}：{p.get('detail')}")
     if result.get("takeover_approvals_created") or result.get("takeover_approvals_reused") \
             or result.get("takeover_approvals_skipped"):
         print(f"已自动发起 {result.get('takeover_approvals_created', 0)} 个 pending 接管审批"

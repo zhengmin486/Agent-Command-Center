@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.6"
+ACC_VERSION = "1.7"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -298,6 +298,26 @@ CREATE TABLE IF NOT EXISTS attempt_watches (
   last_check_at TEXT,
   last_heartbeat_at TEXT,
   status TEXT DEFAULT 'watching'           -- watching / detected
+);
+CREATE TABLE IF NOT EXISTS agent_patches (
+  id TEXT PRIMARY KEY,                      -- P-n
+  agent_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  target_path TEXT NOT NULL,                -- 被补丁的本地文件（仅存本地 ACC DB，不进公开仓库）
+  baseline_version TEXT,                    -- 打补丁时的 Agent 版本
+  version_marker TEXT,                      -- 版本标记路径：目录取 basename，文件取首行
+  patched_sha256 TEXT,                      -- 补丁生效时目标文件 sha256
+  baseline_sha256 TEXT,                     -- 补丁前原始文件 sha256
+  patch_script TEXT,                        -- 升级后重打补丁的脚本路径
+  rollback_backup TEXT,                     -- 回滚备份路径
+  idempotent_check TEXT,                    -- 幂等自检说明/命令
+  status TEXT DEFAULT 'active',             -- active / verified / stale / version_changed / missing
+  last_check_at TEXT,
+  last_check_detail TEXT,
+  note TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  UNIQUE(agent_id, name)
 );
 CREATE TABLE IF NOT EXISTS observed_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4487,7 +4507,7 @@ def cmd_oauth_serve(args):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底）")
+    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底 + 本地环境补丁账本）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -5047,6 +5067,9 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--output", default=None, help="写入 HTML 文件（省略则输出到 stdout）")
     pb.add_argument("--format", default="html", choices=["html", "json"])
     pb.set_defaults(func=cmd_board)
+
+    # v1.7 本地环境补丁账本：Agent 宿主补丁登记 + 升级/覆盖后失效校验
+    _import_v06("acc_patch").add_parser(sub)
 
     x = sub.add_parser("status", help="总览或单个工作项详情"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_status)
     return p
