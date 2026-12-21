@@ -34,6 +34,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `demo.sh` | 一键演示（重建 `prototype/.demo/acc.db` 并跑完整场景，含 v0.2 审批/唤醒） |
 | `test_acc_takeover.py` | v0.13 受控接管端到端测试（9 个用例：pending 门禁/聊天批准/apply+ack/防重放、拒绝、内容变化失配、无 active Session、quota 排除；WorkBuddy AI 经 ACC 并行补充 4 个边界：审批过期拒绝且不消费、同目标 running Attempt 复用、其他 Agent running 拒绝且状态不变、显式 `--session` 成功/拒绝分支） |
 | `test_acc_observe.py` | v0.11/v0.12/v0.14 只读观察层端到端测试（13 个用例：身份隔离、终止信号/ stale 分类、增量游标幂等、Attempt 联动、自动接管 draft 提案幂等、无候选降级、quota 排除、自动创建 pending 审批与重复扫描复用、拒绝/过期后不重试、参数门禁、list/status 零 LLM 调用） |
+| `test_acc_v14_auto_approval_edges.py` | v0.14 自动审批边界测试（TRAE CN 经 ACC 并行补充，3 个用例：已有 approved 审批复用不新建/不发事件、非 draft 交接包降级 skipped/error 且不中断扫描、unassigned 不创建审批） |
 | `test_acc.py` | v0.2–v0.9 端到端回归测试（标准库 unittest，33 个用例：原 25 个 + `TestAgentLayers` 8 个：两层状态/密钥不打印、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、仅 pending 审批与进度/产物、Attempt 归属拒绝、缺配置零调用、HTTP 401 脱敏、max_steps；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
@@ -73,6 +74,7 @@ python3 prototype/acc_tunnel.py setup && python3 prototype/acc_tunnel.py doctor 
 python3 prototype/acc_tunnel.py run                               # 预检通过后启动隧道守护进程（需本机 tunnel ID + runtime key）
 python3 prototype/test_acc_observe.py                             # v0.11/v0.12/v0.14 只读观察层 13 个端到端测试
 python3 prototype/test_acc_takeover.py                            # v0.13 受控接管 9 个端到端测试
+python3 prototype/test_acc_v14_auto_approval_edges.py             # v0.14 自动审批边界测试 3 个（TRAE CN 并行补充）
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
