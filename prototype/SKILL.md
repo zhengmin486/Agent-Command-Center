@@ -59,6 +59,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
 |---|---|
 | 总览 / 单个工作项 | `acc status` / `acc status --work W-1` |
 | 工作台（静态/实时） | `acc board [--work W] [--output board.html] [--format json]`；`acc board serve [--host 127.0.0.1 --port 8767 --interval 5]` 本地只读页面，自动刷新、搜索与按工作项筛选（默认仅回环；非回环需 `--allow-remote`） |
+| 一键工作台 / 登录自启（v1.9） | `acc workbench [--port 8767 --no-open --no-restart --quiet]` 单实例守护 + 自动打开浏览器 + 服务崩溃自动拉起；`acc workbench status [--format json]`、`acc workbench stop`；`acc workbench autostart enable\|disable\|status` |
 | 本地补丁账本 | `acc patch add\|list\|check\|remove`；`observe qianwen` 每轮自动校验并在失效时提示重打脚本 |
 | 登记 Agent（能力默认 unknown） | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both [--node sora]` |
 | 验证后声明能力 | `acc agent capabilities --id <id> --capabilities observe,resume,wake --note "经…验证"` |

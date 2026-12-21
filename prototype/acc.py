@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.8"
+ACC_VERSION = "1.9"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -4393,6 +4393,22 @@ def cmd_board_serve(args):
     _import_v06("acc_board").cmd_board_serve(args)
 
 
+def cmd_workbench(args):
+    _import_v06("acc_workbench").cmd_workbench(args)
+
+
+def cmd_workbench_status(args):
+    _import_v06("acc_workbench").cmd_workbench_status(args)
+
+
+def cmd_workbench_stop(args):
+    _import_v06("acc_workbench").cmd_workbench_stop(args)
+
+
+def cmd_workbench_autostart(args):
+    _import_v06("acc_workbench").cmd_workbench_autostart(args)
+
+
 # --------------------------------------------------------------------------- #
 # v0.8 Agent 两层能力命令入口（实现见 acc_agent_runtime.py）
 # --------------------------------------------------------------------------- #
@@ -4511,7 +4527,7 @@ def cmd_oauth_serve(args):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底 + 本地环境补丁账本 + 实时工作台）")
+    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底 + 本地环境补丁账本 + 实时工作台 + 一键工作台/登录自启）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -5080,6 +5096,32 @@ def build_parser() -> argparse.ArgumentParser:
     pbs.add_argument("--interval", type=int, default=5, help="页面自动刷新秒数（0 关闭，默认 5）")
     pbs.add_argument("--allow-remote", action="store_true", help="允许绑定非回环地址（无鉴权，谨慎使用）")
     pbs.set_defaults(func=cmd_board_serve)
+
+    # v1.9 一键工作台：单实例守护只读服务 + 自动打开浏览器 + 异常自动重启 + 登录自启
+    pw = sub.add_parser("workbench", help="v1.9 一键工作台：启动/守护只读服务并打开浏览器；支持 status/stop/autostart")
+    pw.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅回环；非回环需 --allow-remote）")
+    pw.add_argument("--port", type=int, default=8767, help="监听端口（默认 8767）")
+    pw.add_argument("--interval", type=int, default=5, help="页面自动刷新秒数（0 关闭，默认 5）")
+    pw.add_argument("--work", default=None, help="只展示指定工作项")
+    pw.add_argument("--limit", type=int, default=20, help="列表/事件条数上限（默认 20）")
+    pw.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
+    pw.add_argument("--no-restart", action="store_true", help="服务异常退出后不自动重启")
+    pw.add_argument("--quiet", action="store_true", help="不输出常规日志（登录自启用）")
+    pw.add_argument("--allow-remote", action="store_true", help="允许绑定非回环地址（无鉴权，谨慎使用）")
+    pw.set_defaults(func=cmd_workbench)
+    pws = pw.add_subparsers(dest="workbench_cmd")
+    x = pws.add_parser("status", help="查看工作台运行状态与登录自启")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_workbench_status)
+    x = pws.add_parser("stop", help="停止当前工作台守护与服务")
+    x.set_defaults(func=cmd_workbench_stop)
+    pwa = pws.add_parser("autostart", help="工作台登录自启管理：enable/disable/status")
+    pwa_sub = pwa.add_subparsers(dest="action", required=True)
+    for act, hlp in (("enable", "开启登录自启（后台静默运行，不自动打开浏览器）"),
+                     ("disable", "关闭登录自启"),
+                     ("status", "查看登录自启")):
+        x = pwa_sub.add_parser(act, help=hlp)
+        x.set_defaults(func=cmd_workbench_autostart)
 
     # v1.7 本地环境补丁账本：Agent 宿主补丁登记 + 升级/覆盖后失效校验
     _import_v06("acc_patch").add_parser(sub)

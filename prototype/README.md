@@ -30,6 +30,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_takeover.py` | v0.13/v0.14/v0.15/v1.6 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求；`--with-continue` 同时发起 `takeover.continue` 续接审批）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包；`--continue-approval` 交付后立即派发续接）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，并清扫已批准的续接审批，幂等） |
 | `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权） |
 | `acc_board.py` | v1.0/v1.8 工作台：`board` 生成单文件 HTML/JSON 快照（待处理事项、工作项/Attempt/Handoff/Approval/Artifact、Agents/控制通道、会话与观察层、补丁账本、守护状态、接管续接、最近事件）；`board serve` 启动本地只读 HTTP 服务（默认 `127.0.0.1:8767`，页面自动刷新、可搜索/按工作项筛选、服务每次请求重新读库）；零外部依赖、无 CDN、HTML 转义、只读生成 |
+| `acc_workbench.py` | v1.9 一键工作台：`workbench` 启动单实例守护（`~/.acc/workbench/` 状态/锁 + `~/.acc/logs/workbench.log` 子进程日志），自动打开浏览器，子进程异常退出指数退避自动拉起；`workbench status/stop`；`workbench autostart enable\|disable\|status`（Windows `HKCU\...\Run\ACCWorkbench`、Linux `~/.config/autostart`） |
 | `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
@@ -52,6 +53,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_v14_takeover_e2e.py` | v0.14 自动审批到受控接管端到端测试（千问经 ACC 并行生成，4 个用例：自动审批→聊天批准→takeover apply 新建/复用/一次性消费；自动审批被拒→apply 被拒且状态不变/不自动重试） |
 | `test_acc_v1.py` | v1.0 个人可用闭环端到端测试（5 个用例：`takeover sweep` 只执行已批准审批且幂等、拒绝/过期跳过不消费；`daemon --once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁；`board` HTML 转义/范围/JSON） |
 | `test_acc_board.py` | v1.8 工作台测试（3 个用例：待处理聚合/补丁失效可见与 HTML 转义、`board serve` 首页/`/api/board`/`/partial` 与新增数据即时反映、非回环绑定需显式 `--allow-remote`） |
+| `test_acc_workbench.py` | v1.9 一键工作台测试（3 个用例：启动/幂等重复启动/杀子进程后自动重启/停止、登录自启 enable/status/disable 与事件、非回环需显式 `--allow-remote`） |
 | `test_acc.py` | v0.2–v0.9 端到端回归测试（标准库 unittest，33 个用例：原 25 个 + `TestAgentLayers` 8 个：两层状态/密钥不打印、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、仅 pending 审批与进度/产物、Attempt 归属拒绝、缺配置零调用、HTTP 401 脱敏、max_steps；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
@@ -95,12 +97,17 @@ python3 prototype/test_acc_v14_auto_approval_edges.py             # v0.14 自动
 python3 prototype/test_acc_v14_takeover_e2e.py                    # v0.14 自动审批到接管端到端测试 4 个（千问并行生成）
 python3 prototype/test_acc_v1.py                                  # v1.0 个人可用闭环 5 个端到端测试
 python3 prototype/test_acc_board.py                               # v1.8 工作台 3 个测试（静态快照 + 只读 HTTP 服务）
+python3 prototype/test_acc_workbench.py                           # v1.9 一键工作台 3 个测试（启动/自动重启/自启）
 python3 prototype/acc.py daemon run --home ~/.workbuddy --observer-id workbuddy-local:local-pc --interval 15  # 跨天值守守护（默认自动提案/请求审批/执行已批准接管）
 python3 prototype/acc.py daemon status --observer-id workbuddy-local:local-pc --format json  # 查看守护心跳与最近循环
 python3 prototype/acc.py takeover sweep --format json             # 一次性执行已批准接管审批（也可由 daemon 每轮自动执行）
 python3 prototype/acc.py board --output board.html                # 生成单文件静态工作台
 python3 prototype/acc.py board serve                              # 启动本地只读工作台 http://127.0.0.1:8767/（自动刷新）
-python3 prototype/acc.py --version                                # ACC 1.8
+python3 prototype/acc.py workbench                                # v1.9 一键启动工作台（单实例守护 + 自动打开浏览器 + 崩溃自动拉起）
+python3 prototype/acc.py workbench status --format json           # 工作台状态（含子进程 PID/重启次数/自启）
+python3 prototype/acc.py workbench stop                           # 停止工作台（含子进程）
+python3 prototype/acc.py workbench autostart enable               # 登录自启（disable / status）
+python3 prototype/acc.py --version                                # ACC 1.9
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
@@ -118,6 +125,14 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.9 新增：一键工作台（轻量桌面化第 1 步）
+
+- `acc workbench [--host 127.0.0.1 --port 8767 --interval 5 --work W --limit 20 --no-open --no-restart --quiet --allow-remote]`：一条命令启动单实例守护 `acc board serve` 并自动打开浏览器；已在运行时幂等返回现有地址（不重复起进程）。状态/锁放 `~/.acc/workbench/`（可用 `ACC_WORKBENCH_DIR` 覆盖），子进程日志追加到 `~/.acc/logs/workbench.log`（可用 `ACC_WORKBENCH_LOG` 覆盖）。首次启动会先初始化数据库（空环境也不会因 DB 不存在失败）；启动前对 `/api/board` 做健康检查，最多等 8 秒。
+- 守护与自动拉起：守护每 0.25 秒检查服务子进程；异常退出时写 `status=restarting` / `last_error`、`restarts+1`，按 1/2/4/8/16/30 秒上限指数退避重新拉起（`--no-restart` 可关闭）。Windows 使用 venv 背后的真实 base 解释器启动服务子进程，避免重定向器造成 PID 错位或杀不干净；退出时清理子进程、状态与锁文件。
+- `acc workbench status [--format text|json]` 输出 running/status/pid/child_pid/host/port/url/interval/restarts/started_at/last_error/log/autostart；`acc workbench stop` 停止守护及服务子进程并清理状态（Windows 用 `taskkill /T /F` 杀进程树）。
+- `acc workbench autostart enable|disable|status`：Windows 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ACCWorkbench`（测试可用 `ACC_WORKBENCH_REG_PATH` 隔离），Linux 写 `~/.config/autostart/acc-workbench.desktop`；登录命令为 `<pythonw> <acc.py> workbench --no-open --quiet`，enable/disable 会写入 `workbench.autostart` 事件。`status` 会提示登记命令与当前环境不一致。
+- 边界：仍是本地只读页面、无鉴权（非回环需显式 `--allow-remote`）；守护本身被强杀需重新 `acc workbench` 或等下次登录自启；本步不含托盘图标与安装包。
 
 ## v1.8 新增：实时工作台
 
