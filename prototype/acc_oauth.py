@@ -6,10 +6,12 @@
   本模块只实现 provider、CIMD/DCR 客户端校验、一次性配对码 + 当前聊天批准、
   不透明 token 存储/轮换/撤销与 scope/work allowlist。
 - 不透明 access/refresh token 只存 sha256 哈希；不存明文 token。
-- ChatGPT 固定映射到预置的 coordinator Agent（id=chatgpt）；客户端注册不等于授权，
+- 外部协调者映射到预置的 coordinator Agent（如 chatgpt / doubao-cloud）；客户端注册不等于授权，
   必须经配对码在当前聊天里由用户明确回复「批准」后才产生 grant。
 - CIMD 优先，DCR 仅作兼容兜底；CIMD 拉取严格 HTTPS（本地测试可显式放开 loopback）、
   禁止内网/保留地址、禁止重定向并限制响应体与超时。
+- 只支持自定义 Authorization 头的宿主（如豆包工作自定义连接器）可使用本机签发的可撤销
+  connector token；它同样绑定独立 coordinator Agent、scope、Work allowlist 与审计。
 """
 from __future__ import annotations
 
@@ -46,6 +48,13 @@ from pydantic import AnyUrl
 
 DEFAULT_AGENT_ID = "chatgpt"
 DEFAULT_AGENT_NAME = "ChatGPT"
+COORDINATOR_PROFILES = {
+    "chatgpt": ("ChatGPT", "ChatGPT", "External Coordinator Agent（OAuth 2.1 / remote MCP）"),
+    "doubao": ("豆包", "Doubao", "External Coordinator Agent（豆包 / remote MCP）"),
+    "doubao-cloud": ("豆包（云端）", "Doubao", "External Coordinator Agent（云端豆包 / remote MCP）"),
+}
+CONNECTOR_CLIENT_PREFIX = "connector:"
+AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 
 READ_SCOPES = (
     "core:read",
@@ -619,7 +628,8 @@ class AccOAuthProvider(OAuthAuthorizationServerProvider[AccAuthorizationCode, Ac
                 conn.rollback()
                 raise TokenError("invalid_grant", "grant is revoked or expired")
             client_row = conn.execute("SELECT * FROM oauth_clients WHERE client_id=?", (client.client_id,)).fetchone()
-            if client_row is None or client_row["status"] != "approved" or client_row["agent_id"] != DEFAULT_AGENT_ID:
+            if (client_row is None or client_row["status"] != "approved"
+                    or client_row["agent_id"] != authorization_code.agent_id):
                 conn.rollback()
                 raise TokenError("unauthorized_client", "client is not approved")
             token = self._issue_tokens(
@@ -628,7 +638,7 @@ class AccOAuthProvider(OAuthAuthorizationServerProvider[AccAuthorizationCode, Ac
                 authorization_code.subject,
                 include_refresh="refresh_token" in _client_grant_types(client_row),
             )
-            kernel.log(conn, "oauth.token_issued", "oauth", agent_id=DEFAULT_AGENT_ID, payload={
+            kernel.log(conn, "oauth.token_issued", "oauth", agent_id=authorization_code.agent_id, payload={
                 "client_id": client.client_id, "grant_id": authorization_code.grant_id,
                 "scopes": authorization_code.scopes, "grant": "authorization_code",
             })
@@ -654,7 +664,7 @@ class AccOAuthProvider(OAuthAuthorizationServerProvider[AccAuthorizationCode, Ac
                         "UPDATE oauth_tokens SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
                         (kernel.now(), row["grant_id"]),
                     )
-                    audit(conn, DEFAULT_AGENT_ID, "oauth.refresh_reuse", client_id=row["client_id"],
+                    audit(conn, row["agent_id"], "oauth.refresh_reuse", client_id=row["client_id"],
                           grant_id=row["grant_id"], allowed=1, ok=0, detail="refresh token reuse detected")
                     conn.commit()
                 return None
@@ -726,6 +736,9 @@ class AccOAuthProvider(OAuthAuthorizationServerProvider[AccAuthorizationCode, Ac
             client_row = conn.execute("SELECT * FROM oauth_clients WHERE client_id=?", (row["client_id"],)).fetchone()
             if client_row is None or client_row["status"] != "approved":
                 return None
+            agent_row = conn.execute("SELECT role FROM agents WHERE id=?", (row["agent_id"],)).fetchone()
+            if agent_row is None or agent_row["role"] != "coordinator":
+                return None
             try:
                 allowed_works = json.loads(grant["allowed_work_ids"] or "[]")
             except json.JSONDecodeError:
@@ -759,7 +772,7 @@ class AccOAuthProvider(OAuthAuthorizationServerProvider[AccAuthorizationCode, Ac
                 "UPDATE oauth_tokens SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
                 (kernel.now(), row["grant_id"]),
             )
-            audit(conn, DEFAULT_AGENT_ID, "oauth.revoke", client_id=row["client_id"],
+            audit(conn, row["agent_id"], "oauth.revoke", client_id=row["client_id"],
                   grant_id=row["grant_id"], allowed=1, ok=1, detail="token revoked")
             kernel.log(conn, "oauth.token_revoked", "oauth", agent_id=row["agent_id"], payload={
                 "client_id": row["client_id"], "grant_id": row["grant_id"],
@@ -852,27 +865,35 @@ def pending_summary(code: str) -> dict:
         conn.close()
 
 
-def _ensure_coordinator_agent(conn) -> None:
-    ag = conn.execute("SELECT * FROM agents WHERE id=?", (DEFAULT_AGENT_ID,)).fetchone()
+def _ensure_coordinator_agent(conn, agent_id: str = DEFAULT_AGENT_ID) -> None:
+    agent_id = (agent_id or "").strip()
+    if not AGENT_ID_RE.match(agent_id):
+        raise ValueError("Agent id 需为 2–32 位小写字母、数字、短横线或下划线（例如 doubao-cloud）。")
+    name, product, note = COORDINATOR_PROFILES.get(
+        agent_id, (agent_id, "", "External Coordinator Agent（remote MCP）")
+    )
+    ag = conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
     if ag is None:
         conn.execute(
             "INSERT INTO agents(id, name, product, plan, managed_by, formats, role, capabilities, note, created_at)"
             " VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (DEFAULT_AGENT_ID, DEFAULT_AGENT_NAME, "ChatGPT", "free", "user", "mcp",
-             "coordinator", "unknown", "External Coordinator Agent（OAuth 2.1 / remote MCP）", kernel.now()),
+            (agent_id, name, product, "free", "user", "mcp",
+             "coordinator", "unknown", note, kernel.now()),
         )
-        kernel.log(conn, "agent.registered", "user", agent_id=DEFAULT_AGENT_ID, payload={
-            "name": DEFAULT_AGENT_NAME, "formats": "mcp", "role": "coordinator",
+        kernel.log(conn, "agent.registered", "user", agent_id=agent_id, payload={
+            "name": name, "formats": "mcp", "role": "coordinator",
             "capabilities": "unknown", "capabilities_source": "declared", "managed_by": "user",
             "via": "oauth.approval",
         })
     elif ag["role"] != "coordinator":
         raise ValueError(
-            f"Agent {DEFAULT_AGENT_ID} 已存在但 role={ag['role']}；OAuth 协调者要求 role=coordinator，拒绝覆盖既有权限。"
+            f"Agent {agent_id} 已存在但 role={ag['role']}；OAuth 协调者要求 role=coordinator，拒绝覆盖既有权限。"
+            "请换一个独立 Agent id（如 doubao-cloud），不要覆盖既有豆包/执行者身份。"
         )
 
 
-def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | None = None) -> dict:
+def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | None = None,
+                      agent_id: str = DEFAULT_AGENT_ID) -> dict:
     try:
         decision = kernel._parse_chat_reply(reply)
     except ValueError as e:
@@ -892,7 +913,7 @@ def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | No
         if _expired(row["expires_at"]):
             conn.execute("UPDATE oauth_auth_requests SET status='expired', pairing_code_hash=NULL WHERE id=?", (row["id"],))
             conn.commit()
-            raise ValueError("该 OAuth 请求已过期；请回到 ChatGPT 重新发起连接。")
+            raise ValueError("该 OAuth 请求已过期；请回到客户端重新发起连接。")
         client = conn.execute("SELECT * FROM oauth_clients WHERE client_id=?", (row["client_id"],)).fetchone()
         if client is None or client["status"] == "revoked":
             raise ValueError("该 OAuth 客户端已撤销，不能授权。")
@@ -954,18 +975,18 @@ def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | No
         for wid in works:
             if conn.execute("SELECT 1 FROM work_items WHERE id=?", (wid,)).fetchone() is None:
                 raise ValueError(f"允许的工作项不存在：{wid}")
-        _ensure_coordinator_agent(conn)
+        _ensure_coordinator_agent(conn, agent_id)
         grant_id = kernel.next_id(conn, "agent_grants", "G")
         conn.execute(
             "INSERT INTO agent_grants(id, agent_id, client_id, scopes, allowed_work_ids, status,"
             " created_at, approved_by, approved_via) VALUES (?,?,?,?,?,?,?,?,?)",
-            (grant_id, DEFAULT_AGENT_ID, row["client_id"], " ".join(scopes),
+            (grant_id, agent_id, row["client_id"], " ".join(scopes),
              json.dumps(works, ensure_ascii=False), "active", now, "user", "chat"),
         )
         conn.execute(
             "UPDATE oauth_clients SET status='approved', agent_id=?, approved_at=?, revoked_at=NULL"
             " WHERE client_id=?",
-            (DEFAULT_AGENT_ID, now, row["client_id"]),
+            (agent_id, now, row["client_id"]),
         )
         cfg = _settings()
         auth_code = _new_secret(32)
@@ -975,8 +996,8 @@ def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | No
             "INSERT INTO oauth_codes(code_hash, request_id, client_id, grant_id, agent_id, scopes, code_challenge,"
             " redirect_uri, redirect_uri_explicit, resource, subject, expires_at, created_at)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (code_hash, row["id"], row["client_id"], grant_id, DEFAULT_AGENT_ID, " ".join(scopes), row["code_challenge"],
-             row["redirect_uri"], row["redirect_uri_explicit"], row["resource"], f"agent:{DEFAULT_AGENT_ID}",
+            (code_hash, row["id"], row["client_id"], grant_id, agent_id, " ".join(scopes), row["code_challenge"],
+             row["redirect_uri"], row["redirect_uri_explicit"], row["resource"], f"agent:{agent_id}",
              code_exp, now),
         )
         redirect_url = _build_redirect_url(row["redirect_uri"], {
@@ -996,15 +1017,15 @@ def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | No
             "INSERT INTO oauth_consents(id, request_id, grant_id, client_id, agent_id, scopes,"
             " allowed_work_ids, decision, decided_by, via, reply_text, summary, decided_at)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (consent_id, _ref(row["id"]), grant_id, row["client_id"], DEFAULT_AGENT_ID, " ".join(scopes),
+            (consent_id, _ref(row["id"]), grant_id, row["client_id"], agent_id, " ".join(scopes),
              json.dumps(works, ensure_ascii=False), "approved", "user", "chat", raw[:400],
              json.dumps(summary, ensure_ascii=False), now),
         )
-        kernel.log(conn, "oauth.approved", "user", agent_id=DEFAULT_AGENT_ID, payload={
+        kernel.log(conn, "oauth.approved", "user", agent_id=agent_id, payload={
             "request_ref": _ref(row["id"]), "client_id": row["client_id"], "grant_id": grant_id,
             "scopes": scopes, "allowed_work_ids": works, "via": "chat",
         })
-        kernel.log(conn, "grant.created", "user", agent_id=DEFAULT_AGENT_ID, payload={
+        kernel.log(conn, "grant.created", "user", agent_id=agent_id, payload={
             "grant_id": grant_id, "client_id": row["client_id"], "scopes": scopes,
             "allowed_work_ids": works, "via": "chat", "approved_by": "user",
         })
@@ -1013,7 +1034,7 @@ def record_chat_reply(code: str, reply: str, *, allowed_work_ids: list[str] | No
               detail={"decision": "approved", "request_ref": _ref(row["id"])})
         conn.commit()
         return {
-            "status": "approved", "client_id": row["client_id"], "agent_id": DEFAULT_AGENT_ID,
+            "status": "approved", "client_id": row["client_id"], "agent_id": agent_id,
             "grant_id": grant_id, "scopes": scopes, "allowed_work_ids": works,
             "decided_by": "user", "via": "chat", "reply_text": raw, "request_ref": _ref(row["id"]),
         }
@@ -1062,6 +1083,108 @@ def revoke_grant(grant_id: str, reason: str = "") -> dict:
               allowed=1, ok=1, detail={"reason": reason})
         conn.commit()
         return {"grant_id": grant_id, "revoked_tokens": cur.rowcount, "reason": reason}
+    finally:
+        conn.close()
+
+
+def issue_connector_token(agent_id: str = "doubao-cloud", *, allowed_work_ids: list[str] | None = None,
+                          scopes: list[str] | None = None, ttl_days: int = 30,
+                          public_url: str | None = None, note: str = "") -> dict:
+    """为只支持自定义 Authorization 头的宿主签发可撤销的静态 Bearer 凭证。
+
+    仍然使用独立 coordinator Agent、grant、scope、Work allowlist 与审计；
+    明文 token 只在本次返回值中出现一次，数据库只存 sha256。
+    """
+    agent_id = (agent_id or "").strip()
+    requested = [str(s).strip() for s in (scopes or READ_SCOPES) if str(s).strip()]
+    bad = [s for s in requested if s not in ALLOWED_SCOPES]
+    if bad:
+        raise ValueError(f"不支持的 scope：{', '.join(bad)}")
+    requested = list(dict.fromkeys(requested)) or list(READ_SCOPES)
+    base = (public_url or os.environ.get("ACC_OAUTH_PUBLIC_URL") or "").strip().rstrip("/")
+    parsed_base = urllib.parse.urlparse(base)
+    if not (base.startswith("https://") or (
+        base.startswith("http://") and parsed_base.hostname in LOOPBACK_HOSTS
+    )):
+        raise ValueError("签发 connector token 需要 HTTPS 的 --public-url 或 ACC_OAUTH_PUBLIC_URL，用于绑定 resource /mcp。")
+    try:
+        ttl_days = int(ttl_days)
+    except (TypeError, ValueError) as e:
+        raise ValueError("--ttl-days 必须是正整数。") from e
+    if ttl_days < 1 or ttl_days > 3650:
+        raise ValueError("--ttl-days 需在 1–3650 天之间。")
+    conn = kernel.connect()
+    try:
+        _ensure_coordinator_agent(conn, agent_id)
+        name = COORDINATOR_PROFILES.get(agent_id, (agent_id,))[0]
+        works: list[str] = []
+        for wid in (allowed_work_ids or []):
+            wid = str(wid).strip()
+            if wid and wid not in works:
+                works.append(wid)
+        for wid in works:
+            if conn.execute("SELECT 1 FROM work_items WHERE id=?", (wid,)).fetchone() is None:
+                raise ValueError(f"允许的工作项不存在：{wid}")
+        now = kernel.now()
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=ttl_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        resource = base + "/mcp"
+        client_id = CONNECTOR_CLIENT_PREFIX + agent_id
+        # 同一 Agent 只保留最新一个 connector token：重签即轮换并使旧 token 失效。
+        old_grants = conn.execute(
+            "SELECT id FROM agent_grants WHERE client_id=? AND status='active'", (client_id,)
+        ).fetchall()
+        for old in old_grants:
+            conn.execute(
+                "UPDATE agent_grants SET status='revoked', revoked_at=?, revoked_reason=? WHERE id=?",
+                (now, "replaced by new connector token", old["id"]),
+            )
+            conn.execute(
+                "UPDATE oauth_tokens SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL", (now, old["id"])
+            )
+        existing = conn.execute("SELECT 1 FROM oauth_clients WHERE client_id=?", (client_id,)).fetchone()
+        metadata = json.dumps({"client_type": "connector", "agent_id": agent_id, "note": note[:200]}, ensure_ascii=False)
+        if existing is None:
+            conn.execute(
+                "INSERT INTO oauth_clients(client_id, client_type, client_name, metadata, redirect_uris,"
+                " client_secret, token_endpoint_auth_method, grant_types, scopes, agent_id, status,"
+                " approved_at, revoked_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (client_id, "connector", f"{name} 自定义连接器", metadata, "[]", None, "none",
+                 "[]", " ".join(requested), agent_id, "approved", now, None, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE oauth_clients SET client_type='connector', client_name=?, metadata=?, scopes=?,"
+                " agent_id=?, status='approved', approved_at=?, revoked_at=NULL WHERE client_id=?",
+                (f"{name} 自定义连接器", metadata, " ".join(requested), agent_id, now, client_id),
+            )
+        grant_id = kernel.next_id(conn, "agent_grants", "G")
+        conn.execute(
+            "INSERT INTO agent_grants(id, agent_id, client_id, scopes, allowed_work_ids, status,"
+            " expires_at, created_at, approved_by, approved_via) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (grant_id, agent_id, client_id, " ".join(requested), json.dumps(works, ensure_ascii=False),
+             "active", expires_at, now, "user", "cli"),
+        )
+        token_plain = "acc_conn_" + _new_secret(32)
+        token_hash = _hash_secret(token_plain)
+        conn.execute(
+            "INSERT INTO oauth_tokens(token_hash, token_type, client_id, grant_id, agent_id, scopes,"
+            " resource, subject, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (token_hash, "access", client_id, grant_id, agent_id, " ".join(requested),
+             resource, f"agent:{agent_id}", expires_at, now),
+        )
+        kernel.log(conn, "oauth.connector_token_issued", "user", agent_id=agent_id, payload={
+            "client_id": client_id, "grant_id": grant_id, "scopes": requested,
+            "allowed_work_ids": works, "expires_at": expires_at, "note": note[:200],
+        })
+        audit(conn, "user", "oauth.connector_token_issued", client_id=client_id, grant_id=grant_id,
+              scope=" ".join(requested), work_id=",".join(works), allowed=1, ok=1,
+              detail={"agent_id": agent_id, "expires_at": expires_at})
+        conn.commit()
+        return {
+            "token": token_plain, "grant_id": grant_id, "agent_id": agent_id, "client_id": client_id,
+            "scopes": requested, "allowed_work_ids": works, "resource": resource,
+            "expires_at": expires_at, "note": note[:200],
+        }
     finally:
         conn.close()
 
@@ -1170,7 +1293,7 @@ def render_consent_html(view: dict) -> str:
         body = '<p class="ok">已批准，正在跳回客户端…</p>' if status == "approved" else '<p class="bad">已拒绝，正在跳回客户端…</p>'
         script = f"<script>const target = {redirect_json}; if (target) window.location.replace(target);</script>"
     else:
-        body = '<p class="bad">该授权请求已过期或已失效；请回到 ChatGPT 重新发起连接。</p>'
+        body = '<p class="bad">该授权请求已过期或已失效；请回到客户端重新发起连接。</p>'
         script = ""
     return f"""<!doctype html>
 <html lang="zh-CN">

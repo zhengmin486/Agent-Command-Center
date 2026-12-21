@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -503,6 +504,149 @@ class OAuthHttpTestCase(unittest.TestCase):
             self.assertEqual(ag["formats"], "mcp")
         finally:
             conn.close()
+
+    def test_connector_token_doubao_cloud_scope_work_revoke_and_audit(self):
+        self.seed()
+        out = json.loads(self.run_acc(
+            "oauth", "connector-token", "--agent", "doubao-cloud", "--work", "W-1",
+            "--scope", "work:read", "--ttl-days", "30", "--public-url", self.base,
+            "--note", "豆包工作自定义连接器", "--format", "json",
+        ))
+        token = out["token"]
+        self.assertEqual(out["agent_id"], "doubao-cloud")
+        self.assertEqual(out["allowed_work_ids"], ["W-1"])
+        self.assertEqual(out["resource"], f"{self.base}/mcp")
+
+        async def call(tok: str, tool: str, args: dict | None = None):
+            async with Client(f"{self.base}/mcp", auth=BearerAuth(tok)) as c:
+                r = await c.call_tool(tool, args or {})
+                return "\n".join(getattr(x, "text", "") for x in r.content), bool(r.is_error)
+
+        text, is_err = asyncio.run(call(token, "acc_work_list"))
+        self.assertFalse(is_err, text)
+        self.assertIn("W-1", text)
+        self.assertNotIn("W-2", text)
+        text, is_err = asyncio.run(call(token, "acc_work_show", {"work": "W-1"}))
+        self.assertFalse(is_err, text)
+        text, is_err = asyncio.run(call(token, "acc_work_show", {"work": "W-2"}))
+        self.assertTrue(is_err, text)
+        text, is_err = asyncio.run(call(token, "acc_status"))
+        self.assertTrue(is_err, text)
+        self.assertIn("insufficient_scope", text)
+
+        grants = json.loads(self.run_acc("oauth", "grants", "--format", "json"))
+        g = [x for x in grants if x["id"] == out["grant_id"]][0]
+        self.assertEqual(g["agent_id"], "doubao-cloud")
+        self.assertEqual(g["client_id"], "connector:doubao-cloud")
+        self.assertEqual(g["status"], "active")
+        conn = acc_oauth.kernel.connect()
+        try:
+            ag = conn.execute("SELECT * FROM agents WHERE id='doubao-cloud'").fetchone()
+            self.assertEqual(ag["role"], "coordinator")
+            doubao = conn.execute("SELECT * FROM agents WHERE id='doubao'").fetchone()
+            self.assertEqual(doubao["role"], "reviewer")
+        finally:
+            conn.close()
+
+        # 重签即轮换：旧 token 立即失效，新 token 可用
+        out2 = json.loads(self.run_acc(
+            "oauth", "connector-token", "--agent", "doubao-cloud", "--work", "W-1",
+            "--scope", "work:read", "--public-url", self.base, "--format", "json",
+        ))
+        self.assertNotEqual(out2["grant_id"], out["grant_id"])
+        self.assertNotEqual(out2["token"], token)
+        status, _h, _b = self.http("POST", f"{self.base}/mcp", data=b"{}",
+                                   headers={"Content-Type": "application/json"}, token=token)
+        self.assertEqual(status, 401)
+        text, is_err = asyncio.run(call(out2["token"], "acc_work_list"))
+        self.assertFalse(is_err, text)
+
+        # CLI 撤销 Grant 后 token 立即失效
+        self.run_acc("oauth", "revoke", "--grant", out2["grant_id"], "--reason", "test connector revoke")
+        status, _h, _b = self.http("POST", f"{self.base}/mcp", data=b"{}",
+                                   headers={"Content-Type": "application/json"}, token=out2["token"])
+        self.assertEqual(status, 401)
+
+        # 审计/事件可追溯且不落明文 token
+        conn = acc_oauth.kernel.connect()
+        try:
+            audit = conn.execute("SELECT * FROM remote_audit ORDER BY id").fetchall()
+            tools = [r["tool"] for r in audit]
+            self.assertIn("oauth.connector_token_issued", tools)
+            self.assertIn("acc_work_list", tools)
+            self.assertTrue(any(r["allowed"] == 0 for r in audit))
+            events = conn.execute("SELECT * FROM events ORDER BY rowid").fetchall()
+            dump = json.dumps([dict(r) for r in audit] + [dict(r) for r in events], ensure_ascii=False)
+            self.assertNotIn(token, dump)
+            self.assertNotIn(out2["token"], dump)
+        finally:
+            conn.close()
+
+    def test_oauth_reply_maps_to_custom_coordinator_agent(self):
+        self.seed()
+        verifier, consent_url, _state = self.authorize(
+            client_id=self.cimd.client_id, scope="work:read"
+        )
+        code = self.consent_code(consent_url)
+        # 已存在的本地 doubao 是 reviewer，不能被覆盖成 coordinator
+        self.run_acc("oauth", "reply", "--code", code, "--reply", "批准", "--work", "W-1",
+                     "--agent", "doubao", expect=1)
+        self.run_acc("oauth", "reply", "--code", code, "--reply", "批准", "--work", "W-1",
+                     "--agent", "doubao-cloud")
+        st = self.consent_status(consent_url)
+        self.assertEqual(st["status"], "approved", st)
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(st["redirect_url"]).query)
+        status, tok = self.token_request(q["code"][0], verifier, self.cimd.client_id)
+        self.assertEqual(status, 200, tok)
+        conn = acc_oauth.kernel.connect()
+        try:
+            row = conn.execute("SELECT * FROM oauth_clients WHERE client_id=?", (self.cimd.client_id,)).fetchone()
+            self.assertEqual(row["agent_id"], "doubao-cloud")
+            doubao = conn.execute("SELECT * FROM agents WHERE id='doubao'").fetchone()
+            self.assertEqual(doubao["role"], "reviewer")
+        finally:
+            conn.close()
+
+        async def call():
+            async with Client(f"{self.base}/mcp", auth=BearerAuth(tok["access_token"])) as c:
+                r = await c.call_tool("acc_work_list", {})
+                return "\n".join(getattr(x, "text", "") for x in r.content), bool(r.is_error)
+
+        text, is_err = asyncio.run(call())
+        self.assertFalse(is_err, text)
+        self.assertIn("W-1", text)
+
+    def test_public_host_transport_security(self):
+        self.seed()
+        public_base = "https://acc-test.example.com"
+        out = json.loads(self.run_acc(
+            "oauth", "connector-token", "--agent", "doubao-cloud", "--work", "W-1",
+            "--public-url", public_base, "--format", "json",
+        ))
+        app2, _ = acc_mcp_http.build_app(public_base)
+        port2 = _free_port()
+        server2 = ServerThread(app2, port2)
+        server2.start()
+        try:
+            def request_with_host(host: str, token: str | None = None) -> int:
+                conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+                headers = {"Host": host, "Content-Type": "application/json",
+                           "Accept": "application/json, text/event-stream"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                conn.request("POST", "/mcp", body=b"{}", headers=headers)
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                return r.status
+
+            # 公网 Host 放行（携带绑定该 public_url 的 token，认证通过后进入工具/协议处理）
+            self.assertNotIn(request_with_host("acc-test.example.com", out["token"]), (401, 421))
+            self.assertNotIn(request_with_host("acc-test.example.com:443", out["token"]), (401, 421))
+            # 未授权域名即使带合法 token 也被 Host 校验拒绝（421）
+            self.assertEqual(request_with_host("evil.example.net", out["token"]), 421)
+        finally:
+            server2.stop()
 
     def test_cimd_security_and_invalid_metadata(self):
         # 默认（未放开 loopback）禁止 http/loopback/内网/保留地址

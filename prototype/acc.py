@@ -3825,7 +3825,9 @@ def cmd_oauth_pending(args):
 
 def cmd_oauth_reply(args):
     try:
-        out = _oauth_module().record_chat_reply(args.code, args.reply, allowed_work_ids=args.work or [])
+        out = _oauth_module().record_chat_reply(
+            args.code, args.reply, allowed_work_ids=args.work or [], agent_id=args.agent
+        )
     except ValueError as e:
         die(str(e))
     if args.format == "json":
@@ -3862,6 +3864,27 @@ def cmd_oauth_revoke(args):
     except ValueError as e:
         die(str(e))
     print(f"已撤销 Grant {out['grant_id']}（{out['revoked_tokens']} 个 token 立即失效），原因：{out['reason'] or '（未填写）'}")
+
+
+def cmd_oauth_connector_token(args):
+    try:
+        out = _oauth_module().issue_connector_token(
+            args.agent, allowed_work_ids=args.work or [], scopes=args.scope or None,
+            ttl_days=args.ttl_days, public_url=args.public_url, note=args.note,
+        )
+    except ValueError as e:
+        die(str(e))
+    if args.format == "json":
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    print("【ACC Connector Token（明文仅本次显示，请立即保存到受控位置）】")
+    print(f"Agent：{out['agent_id']}  Grant：{out['grant_id']}  Client：{out['client_id']}")
+    print(f"MCP 地址：{out['resource']}")
+    print(f"Authorization Header：Bearer {out['token']}")
+    print(f"Scopes：{' '.join(out['scopes'])}")
+    print(f"允许的工作项：{', '.join(out['allowed_work_ids']) if out['allowed_work_ids'] else '（无）'}")
+    print(f"有效期至：{out['expires_at']}")
+    print(f"撤销：acc oauth revoke --grant {out['grant_id']}")
 
 
 def cmd_oauth_serve(args):
@@ -4228,8 +4251,18 @@ def build_parser() -> argparse.ArgumentParser:
     x = po.add_parser("reply", help="根据用户明确文字回复批准/拒绝 OAuth 请求（仅本机 CLI）")
     x.add_argument("--code", required=True); x.add_argument("--reply", required=True)
     x.add_argument("--work", action="append", default=None, help="允许访问的 Work id（可多次；缺省不允许任何工作项）")
+    x.add_argument("--agent", default="chatgpt", help="映射到的 coordinator Agent id（默认 chatgpt；豆包可用 doubao-cloud）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_oauth_reply)
+    x = po.add_parser("connector-token", help="签发可撤销的静态 Bearer connector token（用于仅支持自定义 Authorization 头的宿主）")
+    x.add_argument("--agent", default="doubao-cloud", help="coordinator Agent id（默认 doubao-cloud）")
+    x.add_argument("--work", action="append", default=None, help="允许访问的 Work id（可多次；缺省不允许任何工作项）")
+    x.add_argument("--scope", action="append", default=None, help="允许的只读 scope（可多次；缺省全部只读 scope）")
+    x.add_argument("--ttl-days", type=int, default=30, help="有效天数（1–3650，默认 30）")
+    x.add_argument("--public-url", default=None, help="HTTPS 公网基地址；缺省读 ACC_OAUTH_PUBLIC_URL")
+    x.add_argument("--note", default="", help="用途备注（写入审计，不写入 token）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_oauth_connector_token)
     x = po.add_parser("grants", help="查看 OAuth 授权及允许的 Work")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_oauth_grants)

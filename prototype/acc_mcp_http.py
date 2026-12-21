@@ -12,11 +12,13 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
@@ -58,12 +60,13 @@ def _call_tool(tool: str, work_id: str, fn) -> str:
     allowed = [str(x) for x in (claims.get("allowed_work_ids") or [])]
     conn = kernel.connect()
     try:
-        if agent_id != oauth.DEFAULT_AGENT_ID:
+        agent_row = conn.execute("SELECT role FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if agent_id == "" or agent_row is None or agent_row["role"] != "coordinator":
             oauth.audit(conn, agent_id or "unknown", tool, client_id=client_id, grant_id=grant_id,
                         scope=required_scope, work_id=work_id, allowed=0, ok=0,
                         detail="unauthorized_agent")
             conn.commit()
-            raise ToolError("unauthorized_agent: token is not mapped to the coordinator agent")
+            raise ToolError("unauthorized_agent: token is not mapped to a coordinator agent")
         if required_scope not in token.scopes:
             oauth.audit(conn, agent_id, tool, client_id=client_id, grant_id=grant_id,
                         scope=required_scope, work_id=work_id, allowed=1, ok=0,
@@ -216,12 +219,29 @@ def build_server(public_url: str, *, dcr_enabled: bool = True) -> MCPServer:
     return mcp
 
 
+def _transport_security(public_url: str, host: str) -> TransportSecuritySettings:
+    """允许本机与显式公网入口 Host，同时保留 DNS rebinding 防护。"""
+    allowed = ["127.0.0.1", "localhost", "[::1]", "127.0.0.1:*", "localhost:*", "[::1]:*"]
+    parsed = urlparse(public_url)
+    if parsed.hostname:
+        allowed.extend([parsed.hostname, f"{parsed.hostname}:*"])
+    if host and host not in oauth.LOOPBACK_HOSTS:
+        allowed.extend([host, f"{host}:*"])
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(dict.fromkeys(allowed)),
+        allowed_origins=[],
+    )
+
+
 def build_app(public_url: str, *, dcr_enabled: bool = True, host: str = "127.0.0.1"):
+    public_url = public_url.rstrip("/")
     mcp = build_server(public_url, dcr_enabled=dcr_enabled)
     app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
         stateless_http=True,
+        transport_security=_transport_security(public_url, host),
         host=host,
     )
     return app, mcp
@@ -241,8 +261,9 @@ def serve(host: str = "127.0.0.1", port: int = 8765, public_url: str | None = No
     conn = kernel.connect()
     conn.close()
     app, _mcp = build_app(base, dcr_enabled=dcr_enabled, host=host)
-    print("ACC 本地 OAuth 2.1 + MCP 已启动（仅本机）：")
-    print(f"  Issuer / OAuth base : {base}")
+    print("ACC OAuth 2.1 + MCP 已启动：")
+    print(f"  Bind address        : {host}:{port}")
+    print(f"  Public issuer base  : {base}")
     print(f"  MCP endpoint        : {base}/mcp")
     print("  授权页只展示请求与一次性配对码；请把配对码发到当前聊天，明确回复「批准/拒绝」后执行：")
     print("    acc oauth pending --code <配对码>")
