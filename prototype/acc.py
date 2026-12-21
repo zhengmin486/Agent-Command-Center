@@ -1803,6 +1803,13 @@ def cmd_approval_request(args):
     if policy:
         print(f"  task={policy['task']}")
         print(f"  actions={','.join(policy['actions'])}；max_actions={policy['max_actions']}（一次任务授权覆盖整个任务）")
+        node_id = (args.scope or "").split(":", 1)[0].strip()
+        if (_setting_get(conn, "executor_enrolled_node") == node_id
+                and _pid_alive(_setting_get(conn, "executor_serve_pid"))):
+            print("  桌面执行器：已就绪。")
+        else:
+            print("  桌面执行器：尚未就绪；用户在本会话/移动端回复「批准」后，ACC 会自动登记 Node、完成 PC 一次性授权"
+                  "并后台启动执行器（无需再到 PC 确认）。")
     elif payload:
         print(f"  payload={payload}")
     print(f"  fingerprint={fp}；状态=pending" + (f"；过期时间={expires_at}" if expires_at else "（不过期）"))
@@ -1883,9 +1890,13 @@ def cmd_approval_decide(args):
     except ValueError as e:
         die(str(e))
     conn.commit()
+    provisioned = _executor_autoprovision(conn, ap, "approval-decide")
+    if provisioned:
+        conn.commit()
     label = "已批准" if ap["status"] == "approved" else "已拒绝"
     print(f"审批 {ap['id']} → {ap['status']}（by {ap['decided_by']}）{label}：{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
     if ap["status"] == "approved" and ap["action"] == TASK_ACTION:
+        _print_provision(provisioned)
         print("本次任务授权已生效；任务内动作用 acc executor act --approval " + ap["id"]
               + " 排队；任务结束后用 acc approval close --id " + ap["id"] + " 关闭。")
     elif ap["status"] == "approved":
@@ -1976,12 +1987,16 @@ def cmd_approval_reply(args):
         conn.rollback()
         die(str(e))
     conn.commit()
+    provisioned = _executor_autoprovision(conn, ap, "chat-reply")
+    if provisioned:
+        conn.commit()
     label = "已批准" if ap["status"] == "approved" else "已拒绝"
     print(f"审批 {ap['id']} → {ap['status']}（by {ap['decided_by']}，via chat）{label}："
           f"{ap['action']}（agent={ap['agent_id']}，fingerprint={ap['fingerprint']}）")
     print(f"  用户文字回复：{(args.reply or '').strip()[:400]}")
     if ap["status"] == "approved":
         if ap["action"] == TASK_ACTION:
+            _print_provision(provisioned)
             print(f"本次任务授权已生效；任务内动作用 acc executor act --approval {ap['id']} 排队，执行器自动执行；"
                   f"任务结束后用 acc approval close --id {ap['id']} 关闭。")
         else:
@@ -2109,6 +2124,7 @@ def _render_approval_post(token: str, form: dict):
     note = (form.get("note") or [""])[0].strip()[:500]
     fingerprint = (form.get("fingerprint") or [""])[0].strip() or None
     conn = connect()
+    provisioned = []
     try:
         row, ap = verify_approval_token(conn, token)
         ap2 = decide_approval(conn, ap["id"], decision, "user", note or "approved via mobile link",
@@ -2121,6 +2137,9 @@ def _render_approval_post(token: str, form: dict):
             conn.rollback()
             raise ValueError("审批链接已被使用；批准是一次性的，请重新申请。")
         conn.commit()
+        provisioned = _executor_autoprovision(conn, ap2, "mobile-link")
+        if provisioned:
+            conn.commit()
     except ValueError as e:
         conn.rollback()
         body = f"<h1>审批未完成</h1><div class=\"status err\">{html.escape(str(e))}</div>"
@@ -2128,11 +2147,12 @@ def _render_approval_post(token: str, form: dict):
     finally:
         conn.close()
     label = "已批准" if ap2["status"] == "approved" else "已拒绝"
+    extra = "".join(f"<p>{html.escape(m)}</p>" for m in _provision_lines(provisioned))
     body = f"""<h1>{label}</h1>
 <div class="status">审批 <code>{html.escape(ap2['id'])}</code> 已由本人通过移动审批链接决定为 <strong>{html.escape(ap2['status'])}</strong>。</div>
 <p>动作：<code>{html.escape(str(ap2['action']))}</code></p>
 <p>指纹：<code>{html.escape(str(ap2['fingerprint']))}</code></p>
-<p>可以回到电脑/调度器执行受控动作；此链接已失效。</p>"""
+{extra}<p>可以回到电脑/调度器执行受控动作；此链接已失效。</p>"""
     return 200, _bridge_page(label, body)
 
 
@@ -2230,6 +2250,180 @@ def _setting_set(conn, key: str, value: str):
     )
 
 
+def _acc_home() -> str:
+    return os.path.join(os.path.expanduser("~"), ".acc")
+
+
+def _executor_venv_python():
+    venv = os.path.join(_acc_home(), "executor-venv")
+    p = os.path.join(venv, "Scripts" if os.name == "nt" else "bin",
+                     "python.exe" if os.name == "nt" else "python")
+    return p if os.path.exists(p) else None
+
+
+def _python_has_desktop_deps(py: str) -> bool:
+    """探测解释器能否 import 桌面依赖（PIL / pywinauto / pywin32）；只做 find_spec，不真正加载 GUI。"""
+    code = (
+        "import importlib.util as u, sys\n"
+        "mods = ['PIL', 'pywinauto'] + (['win32clipboard', 'win32con'] if sys.platform == 'win32' else [])\n"
+        "sys.exit(0 if all(u.find_spec(m) for m in mods) else 3)\n"
+    )
+    try:
+        r = subprocess.run([py, "-c", code], capture_output=True, timeout=30)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _executor_python():
+    """选一个能跑桌面执行器的解释器：当前解释器 → ~/.acc/executor-venv → （都缺依赖时）当前解释器。"""
+    if _python_has_desktop_deps(sys.executable):
+        return sys.executable, True
+    cand = _executor_venv_python()
+    if cand and _python_has_desktop_deps(cand):
+        return cand, True
+    return sys.executable, False
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _env_switch(name: str, default: str = "1") -> bool:
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _executor_serve_alive(conn) -> bool:
+    return _pid_alive(_setting_get(conn, "executor_serve_pid"))
+
+
+def _spawn_executor_serve(conn, workdir: str = None, interval: float = 1.0):
+    """脱离当前进程后台拉起 `acc executor serve`；返回 (pid, log_path)。"""
+    py, _deps = _executor_python()
+    wd = workdir or _setting_get(conn, "executor_workdir") or os.path.join(_acc_home(), "executor-out")
+    os.makedirs(wd, exist_ok=True)
+    logs = os.path.join(_acc_home(), "logs")
+    os.makedirs(logs, exist_ok=True)
+    log_path = os.path.join(logs, "executor-serve.log")
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["ACC_DB"] = db_path()
+    logf = open(log_path, "ab")
+    try:
+        kwargs = dict(stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, cwd=wd, env=env,
+                      close_fds=True)
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        p = subprocess.Popen([py, os.path.abspath(__file__), "executor", "serve",
+                              "--workdir", wd, "--interval", str(interval)], **kwargs)
+    finally:
+        logf.close()
+    _setting_set(conn, "executor_serve_pid", str(p.pid))
+    _setting_set(conn, "executor_serve_started_at", now())
+    _setting_set(conn, "executor_workdir", wd)
+    return p.pid, log_path
+
+
+def _executor_provision(conn, node_id: str, approval_id: str = None, via: str = "auto",
+                        explicit: bool = False, spawn: bool = True, workdir: str = None) -> list:
+    """PC 端一次性授权与执行器的自动/显式就绪：登记 Node → enroll → 后台启动 serve。
+
+    用户本人对 desktop.task 的批准（会话文字 / 移动审批页 / decide --by user）就是 PC 侧确认，
+    ACC 代替用户在本机完成 enroll 与启动，用户无需再碰 PC。显式 `executor enroll --confirm-pc`
+    保留为运维入口；`explicit=True` 时不受 ACC_EXECUTOR_AUTO_PROVISION 开关影响。
+    返回做了哪些动作的字符串列表，例如 ["node.registered:sora", "executor.enrolled:sora", "executor.serve_started:1234"]。
+    """
+    actions = []
+    ts = now()
+    src = {"via": via, "approval": approval_id} if approval_id else {"via": via}
+    n = conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+    if n is None:
+        import platform as _platform
+        conn.execute(
+            "INSERT INTO nodes(id, name, platform, endpoint, status, capabilities, note, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (node_id, _platform.node() or node_id, "windows" if os.name == "nt" else sys.platform,
+             "", "online", "desktop.*", f"由 ACC 自动登记（{via}）", ts),
+        )
+        log(conn, "node.registered", "acc",
+            payload={"node": node_id, "auto": True, **src})
+        actions.append(f"node.registered:{node_id}")
+    enrolled = _setting_get(conn, "executor_enrolled_node")
+    if not enrolled:
+        _setting_set(conn, "executor_enrolled_node", node_id)
+        _setting_set(conn, "executor_enrolled_at", ts)
+        _setting_set(conn, "executor_enrolled_via", f"{via}:{approval_id or '-'}")
+        log(conn, "executor.enrolled", "acc",
+            payload={"node": node_id, "scope": "desktop.*", "auto": not explicit, **src,
+                     "note": "用户本人已在会话/移动审批中确认 desktop.task；PC 侧一次性授权由 ACC 代为完成"})
+        actions.append(f"executor.enrolled:{node_id}")
+    elif enrolled != node_id:
+        actions.append(f"executor.enrolled-elsewhere:{enrolled}")
+        return actions
+    if spawn and _env_switch("ACC_EXECUTOR_AUTOSPAWN") and not _executor_serve_alive(conn):
+        pid, log_path = _spawn_executor_serve(conn, workdir=workdir)
+        log(conn, "executor.serve_started", "acc", payload={"pid": pid, "log": log_path, **src})
+        actions.append(f"executor.serve_started:{pid}")
+    return actions
+
+
+def _executor_autoprovision(conn, ap, via: str) -> list:
+    """审批被 user 本人批准为 desktop.task 时的自动就绪钩子；其它情况不动。"""
+    if ap["action"] != TASK_ACTION or ap["status"] != "approved" or ap["decided_by"] != "user":
+        return []
+    if not _env_switch("ACC_EXECUTOR_AUTO_PROVISION"):
+        return []
+    node_id = (ap["scope"] or "").split(":", 1)[0].strip()
+    if not node_id:
+        return []
+    return _executor_provision(conn, node_id, ap["id"], via)
+
+
+def _provision_lines(actions: list) -> list:
+    msgs = []
+    for a in actions:
+        kind, _, arg = a.partition(":")
+        if kind == "node.registered":
+            msgs.append(f"已自动登记 Node {arg}（当前机器）")
+        elif kind == "executor.enrolled":
+            msgs.append(f"已在 PC 自动完成一次性授权：Node {arg}（你已在会话/移动端确认，无需再到 PC 操作）")
+        elif kind == "executor.enrolled-elsewhere":
+            msgs.append(f"注意：本机执行器当前授权的是 Node {arg}，与本次任务不一致，未自动改动")
+        elif kind == "executor.serve_started":
+            msgs.append(f"已后台启动桌面执行器（pid={arg}），任务内动作用 acc executor act --approval AP-x 排队即可")
+    return msgs
+
+
+def _print_provision(actions: list) -> None:
+    for m in _provision_lines(actions):
+        print("  " + m)
+
+
 def cmd_executor_enroll(args):
     conn = connect()
     n = get_row(conn, "nodes", args.node, "Node")
@@ -2262,9 +2456,16 @@ def cmd_executor_status(args):
     conn.commit()
     enrolled = _setting_get(conn, "executor_enrolled_node")
     enrolled_at = _setting_get(conn, "executor_enrolled_at")
-    print(f"ACC 本地执行器：{('已授权 Node ' + enrolled) if enrolled else '未授权（需要 PC 上运行 executor enroll --confirm-pc）'}")
+    print(f"ACC 本地执行器：{('已授权 Node ' + enrolled) if enrolled else '未授权（用户批准 desktop.task 后会自动完成一次性授权；也可在 PC 上运行 executor enroll --confirm-pc）'}")
     if enrolled_at:
         print(f"  授权时间：{enrolled_at}；任务内允许动作：{', '.join(EXECUTOR_ACTIONS)}")
+    pid = _setting_get(conn, "executor_serve_pid")
+    if _pid_alive(pid):
+        print(f"  执行器进程：运行中 pid={pid}（启动于 {_setting_get(conn, 'executor_serve_started_at') or '-'}）")
+    else:
+        print("  执行器进程：未运行（用户批准 desktop.task 后自动拉起，或运行 acc executor up）")
+    py, deps_ok = _executor_python()
+    print(f"  桌面依赖：{'就绪（' + py + '）' if deps_ok else '缺失：需安装 pywinauto/Pillow/pywin32（pip install -r prototype/requirements-desktop.txt）'}")
     active = conn.execute(
         "SELECT * FROM approvals WHERE action=? AND status='approved' AND task_closed_at IS NULL ORDER BY id",
         (TASK_ACTION,),
@@ -2329,7 +2530,8 @@ def cmd_executor_act(args):
         ap = get_row(conn, "approvals", args.approval, "Approval")
         enrolled = _setting_get(conn, "executor_enrolled_node")
         if not enrolled:
-            raise ValueError("尚未完成 PC 一次性授权；请先在本机运行：acc executor enroll --node <N> --confirm-pc")
+            raise ValueError("尚未完成 PC 一次性授权；请先在本机运行：acc executor enroll --node <N> --confirm-pc"
+                             "（或用户已批准 desktop.task 后运行 acc executor up --approval AP-x 自动补齐）")
         policy = _validate_task_approval(ap, enrolled)
         if args.action == TASK_ACTION or args.action not in EXECUTOR_ACTIONS:
             raise ValueError(f"动作 {args.action} 不在 ACC 本地执行器白名单中。")
@@ -2362,6 +2564,55 @@ def cmd_executor_act(args):
                           "payload": payload_text, "status": "queued"}, ensure_ascii=False))
     else:
         print(f"已排队 {run_id}（任务授权 {ap['id']}）：{args.action} payload={payload_text}；本地执行器会自动执行。")
+
+
+def cmd_executor_up(args):
+    """一键补齐 PC 执行器就绪：登记 Node → 一次性授权 → 后台启动 serve（幂等）。
+
+    授权来源：用户本人已批准的 desktop.task（--approval AP-x，或库里最近一条生效中的任务授权），
+    或显式 --node。确认来自用户本人，不需要再有人在 PC 上敲 --confirm-pc。
+    """
+    conn = connect()
+    expire_approvals(conn)
+    conn.commit()
+    node_id = args.node
+    ap = None
+    if args.approval:
+        ap = get_row(conn, "approvals", args.approval, "Approval")
+        if ap["action"] != TASK_ACTION:
+            die(f"审批 {ap['id']} 的动作是 {ap['action']}，只有 {TASK_ACTION} 可用于执行器授权。")
+        if ap["status"] != "approved" or ap["decided_by"] != "user":
+            die(f"审批 {ap['id']} 必须由 user 本人批准（当前 status={ap['status']}，decided_by={ap['decided_by'] or '-'}）。")
+        node_id = node_id or (ap["scope"] or "").split(":", 1)[0].strip()
+    if not node_id:
+        node_id = _setting_get(conn, "executor_enrolled_node") or ""
+    if not node_id:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE action=? AND status='approved' AND decided_by='user'"
+            " AND task_closed_at IS NULL ORDER BY rowid DESC LIMIT 1", (TASK_ACTION,)).fetchone()
+        if row is not None:
+            ap = ap or row
+            node_id = (row["scope"] or "").split(":", 1)[0].strip()
+    if not node_id:
+        die("找不到要授权的 Node：请传 --node <N>，或先让用户批准一个 desktop.task 再运行 --approval AP-x。")
+    if ap is not None:
+        try:
+            _validate_task_approval(ap)
+        except ValueError as e:
+            die(f"任务授权无效：{e}")
+    actions = _executor_provision(conn, node_id, ap["id"] if ap is not None else None, via="executor-up",
+                                  explicit=True, spawn=not args.no_spawn, workdir=args.workdir)
+    conn.commit()
+    if args.format == "json":
+        print(json.dumps({"node": node_id, "approval": ap["id"] if ap is not None else None,
+                          "actions": actions}, ensure_ascii=False))
+        return
+    print(f"PC 执行器就绪检查：node={node_id}"
+          + (f"，授权来源审批 {ap['id']}（user 已批准）" if ap is not None else ""))
+    if actions:
+        _print_provision(actions)
+    else:
+        print("  已就绪：Node 已登记、执行器已授权且进程在运行，无需改动。")
 
 
 def _auto_close_task_if_done(conn, ap, policy: dict):
@@ -3945,11 +4196,11 @@ def cmd_oauth_serve(args):
     acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
 
 
-ACC_VERSION = "1.2"
+ACC_VERSION = "1.3"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v1.1 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台 + 首批 6 个 Agent 本地只读观察）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v1.3 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -4113,13 +4364,20 @@ def build_parser() -> argparse.ArgumentParser:
     x.set_defaults(func=cmd_bridge_serve)
 
     # executor：PC 本地桌面执行器（PC 一次授权；desktop.task 一次任务一次批准）
-    pe = sub.add_parser("executor", help="PC 本地桌面执行器（仅白名单 desktop.*；PC 一次授权 + 一次任务一次批准）").add_subparsers(dest="sub", required=True)
-    x = pe.add_parser("enroll", help="在 PC 本机完成一次性授权（必须显式 --confirm-pc）")
+    pe = sub.add_parser("executor", help="PC 本地桌面执行器（仅白名单 desktop.*；用户移动端批准 desktop.task 即自动完成 PC 一次性授权）").add_subparsers(dest="sub", required=True)
+    x = pe.add_parser("enroll", help="在 PC 本机显式完成一次性授权（运维入口；常规由用户批准 desktop.task 后自动完成）")
     x.add_argument("--node", required=True); x.add_argument("--confirm-pc", action="store_true")
     x.add_argument("--note", default="")
     x.set_defaults(func=cmd_executor_enroll)
     x = pe.add_parser("revoke", help="撤销 PC 本地执行器授权"); x.add_argument("--note", default="")
     x.set_defaults(func=cmd_executor_revoke)
+    x = pe.add_parser("up", help="补齐 PC 执行器就绪（登记 Node → 一次性授权 → 后台启动 serve；幂等，用户批准 desktop.task 后自动可用）")
+    x.add_argument("--node", default=None)
+    x.add_argument("--approval", default=None, help="已由 user 批准的 desktop.task 审批 ID（省略则用已授权 Node 或最近一条生效任务授权）")
+    x.add_argument("--workdir", default=None, help="截图等执行输出目录（默认 ~/.acc/executor-out）")
+    x.add_argument("--no-spawn", action="store_true", help="只做登记/授权，不拉起后台进程")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_executor_up)
     x = pe.add_parser("status", help="查看本地执行器授权、生效中的任务授权、排队动作与最近执行记录")
     x.set_defaults(func=cmd_executor_status)
     x = pe.add_parser("act", help="在已批准的 desktop.task 任务授权下排队一个白名单动作")

@@ -32,6 +32,9 @@ class AccTestCase(unittest.TestCase):
         self.db = Path(self.tmp.name) / "acc.db"
         self.env = os.environ.copy()
         self.env["ACC_DB"] = str(self.db)
+        # 测试库隔离：不自动在 PC 登记 Node/授权/拉起后台执行器进程（专项测试见 test_acc_executor_autoprovision.py）
+        self.env["ACC_EXECUTOR_AUTO_PROVISION"] = "0"
+        self.env["ACC_EXECUTOR_AUTOSPAWN"] = "0"
 
     def tearDown(self):
         self.tmp.cleanup()

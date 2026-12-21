@@ -367,6 +367,27 @@
 - 验证：`prototype/test_acc_first_batch.py` 8 个合成 fixture 用例通过；原 `test_acc_observe.py` 13 个用例通过。2026-12-21 本机只读验证：6 源探测 4 ready（WorkBuddy 双版、千问、ZCode）/2 encrypted（豆包、TRAE）；真实扫描 WorkBuddy 5、WorkBuddy AI 11、千问 2、ZCode 1 个会话，ZCode 余额不足错误分类为 `needs_takeover/quota_exhausted`，千问未闭合轮次分类为 `stale`，全部 `llm_calls=0`。
 - 边界：以上全部是只读观察，不声明 `session.send/resume/cancel` 等控制能力；不修改外部应用文件/数据库；`--auto-handoff`/`--request-approval` 仍只生成 draft 与 pending 审批，不自动批准/执行接管；千问未自动纳入 Qwen Code CLI。
 
+### DEC-041：控制通道按“真实入口 + 门禁”声明，不用 UI 自动化冒充会话控制（v1.2）
+- 状态：Accepted（2026-12-21；通道发现与受控调用骨架完成，端到端 send 仍被各 Agent 自身门禁挡住）
+- 背景：只读观察完成后，用户要求寻找不依赖桌面 UI 的控制通道（send / resume / cancel / read_status）。此前一度把桌面 AX 自动化视作兜底，但那既脆弱又无法交代失败原因。
+- 决定：
+  1. 新增 `acc_control.py` 与 `acc control matrix|plan|send|cancel`：按 Agent 登记 `transport`（`cli-headless` / `cli+app-server` / `none`）、入口脚本、解释器、必需环境变量、已知门禁；安装根发现顺序为 `--install-dir` → settings 缓存 → `ACC_<AGENT>_INSTALL` → Windows 卸载注册表项，禁止把个人绝对路径写进代码。
+  2. 能力只按证据声明：`cancel`/`read_status` 因为 ACC 自己 spawn 并持有 PID 与退出码，可 `supported`；`start`/`resume`/`send_message` 在真实 send 成功前一律 `unknown`，并把具体门禁（`auth_required` / `model_not_selected` / `quota_exhausted` / `config_missing`）写进 `adapter_capabilities.note`。没有非 UI 入口的 Agent（千问、豆包、TRAE CN）显式记 `unsupported` 并附结论依据。
+  3. 不代用户登录、不写外部应用配置/数据库、不逆向加密库；桌面授权继续走 ACC approval + executor。
+- 验证：`prototype/test_acc_control.py` 17 个合成 fixture 用例通过（发现/argv 组装/JSON 解析/门禁分类/超时/取消进程/矩阵落库）；原 `test_acc_first_batch` 8、`test_acc_observe` 13、`test_acc_v1` 5 全部通过。2026-12-21 本机实测：WorkBuddy 双版 CLI 2.185.0/2.181.0 可启动但 `-p` 报 `Authentication required`；ZCode 0.18.4 `-p` 报 `Select a model before sending a message`，`app-server --stdio` 可起且已探明信封与 `session/*` 方法面；千问/豆包/TRAE 无非 UI 入口。
+- 边界：`control send` 目前只在已登录/已选模型的 Agent 上能真正产生模型调用；ZCode app-server 还需实现反向请求 `session/requestRuntimePreferences` 应答才能建会话；WorkBuddy 后台会话面（`ps/attach/kill`）只覆盖 CLI 自己拉起的会话，不覆盖桌面 UI 会话。
+
+### DEC-042：用户移动端确认即视为 PC 侧一次性授权，ACC 代替用户在 PC 完成执行器就绪（v1.3）
+- 状态：Accepted（2026-12-21）
+- 背景：2026-12-21 豆包另一会话真实使用中，用户从移动端通过 ACC 会话审批批准了 AP-2（`desktop.task`，scope=`sora:desktop`），但桌面操控仍然做不到：实时库 `~/.acc/acc.db` 里 `nodes` 为空、`executor_enrolled_node` 未设置、没有 `executor serve` 进程、Python 环境缺 pywinauto/Pillow/pywin32，`executor act` 只回一句“尚未完成 PC 一次性授权”。根因是 v0.5 的“PC 一次授权（`executor enroll --confirm-pc` 必须人到 PC 敲）”与产品目标冲突：ACC 存在的意义就是代替用户本人在 PC 上确认，让用户只在移动端确认。
+- 决定：
+  1. 用户本人对 `desktop.task` 的批准（`approval reply` 会话文字、`approval decide --by user`、移动审批页 POST）即视为 PC 侧一次性授权：ACC 在 PC 自动完成三件事——按审批 scope 前缀登记 Node（`sora:desktop` → `sora`，status=online）、写入 `executor_enrolled_node/at/via`、后台拉起 `executor serve`（脱离进程，日志 `~/.acc/logs/executor-serve.log`，pid 记入 settings）；`executor.enrolled` / `executor.serve_started` 事件 actor 为 `acc`，payload 带 `auto=true, approval=AP-x, via=chat-reply|approval-decide|mobile-link`。
+  2. 只认 user 本人的决定：Agent/请求者批准、user 拒绝都不触发；已授权给别的 Node 时不擅自切换（只输出提示）；settings 里的 `executor_serve_pid` 仍存活时不重复拉起；`ACC_EXECUTOR_AUTO_PROVISION=0` / `ACC_EXECUTOR_AUTOSPAWN=0` 可关闭。
+  3. 历史遗留（已批准但未就绪）用 `acc executor up [--approval AP-x] [--no-spawn]` 幂等补齐；`executor act`/`serve` 的报错补上 `executor up` 指引；`approval request --action desktop.task` 输出执行器就绪提示；`executor status` 显示执行器进程与桌面依赖状态；`executor enroll --confirm-pc` 保留为显式运维入口。
+  4. 桌面依赖解释器：`_executor_python()` 依次选“当前解释器 → `~/.acc/executor-venv` → 缺依赖告警”，自动拉起的 serve 使用有依赖的那个解释器。
+- 验证：`prototype/test_acc_executor_autoprovision.py` 7 例通过（就绪提示、会话批准自动登记+授权+事件、拒绝/非 user 不触发、开关关闭保留手工门、`executor up` 幂等与校验、已授权其他 Node 不切换、进程存活显示已就绪）；`test_acc.py` 33 例中除 `TestMobileApprovalBridge` teardown 的 Windows 临时库占用（HEAD 同样复现，属既有环境问题）外全部通过；`test_acc_control` 17 例等未受影响。2026-12-21 SORA 实测：在 `~/.acc/executor-venv` 安装 pywinauto 0.6.9 / Pillow 13 / pywin32 后，登记 Node sora、enroll、`executor serve` 后台运行，AP-2 下 `executor act --action desktop.screenshot` 产出 EX-1 截图（即梦网页真实桌面，已核验），随后另一端 `approval close AP-2`；`executor up` 重启 serve 为 pid 13996，`executor status` 显示“执行器进程：运行中 / 桌面依赖：就绪”。
+- 边界：自动拉起只在用户批准 `desktop.task` 或执行 `executor up` 时发生；PC 重启后执行器不会自启（可把 `acc executor up` 放进登录自启或 `acc daemon`，未包含在本增量）；新机器的桌面依赖仍需先 `pip install -r prototype/requirements-desktop.txt`（缺依赖时 status 明示）。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
@@ -414,12 +435,5 @@
 - 资源冲突检测与隔离粒度。
 - 记忆数据结构、来源追踪和过期策略。
 - 自动执行与人工审批的风险边界。
-- 豆包 CLI 的事件流格式、退出码与额度耗尽表现；TRAE CLI 权益与桌面 IDE 会话的可接续范围。### DEC-041：控制通道按“真实入口 + 门禁”声明，不用 UI 自动化冒充会话控制（v1.2）
-- 状态：Accepted（2026-12-21；通道发现与受控调用骨架完成，端到端 send 仍被各 Agent 自身门禁挡住）
-- 背景：只读观察完成后，用户要求寻找不依赖桌面 UI 的控制通道（send / resume / cancel / read_status）。此前一度把桌面 AX 自动化视作兜底，但那既脆弱又无法交代失败原因。
-- 决定：
-  1. 新增 `acc_control.py` 与 `acc control matrix|plan|send|cancel`：按 Agent 登记 `transport`（`cli-headless` / `cli+app-server` / `none`）、入口脚本、解释器、必需环境变量、已知门禁；安装根发现顺序为 `--install-dir` → settings 缓存 → `ACC_<AGENT>_INSTALL` → Windows 卸载注册表项，禁止把个人绝对路径写进代码。
-  2. 能力只按证据声明：`cancel`/`read_status` 因为 ACC 自己 spawn 并持有 PID 与退出码，可 `supported`；`start`/`resume`/`send_message` 在真实 send 成功前一律 `unknown`，并把具体门禁（`auth_required` / `model_not_selected` / `quota_exhausted` / `config_missing`）写进 `adapter_capabilities.note`。没有非 UI 入口的 Agent（千问、豆包、TRAE CN）显式记 `unsupported` 并附结论依据。
-  3. 不代用户登录、不写外部应用配置/数据库、不逆向加密库；桌面授权继续走 ACC approval + executor。
-- 验证：`prototype/test_acc_control.py` 17 个合成 fixture 用例通过（发现/argv 组装/JSON 解析/门禁分类/超时/取消进程/矩阵落库）；原 `test_acc_first_batch` 8、`test_acc_observe` 13、`test_acc_v1` 5 全部通过。2026-12-21 本机实测：WorkBuddy 双版 CLI 2.185.0/2.181.0 可启动但 `-p` 报 `Authentication required`；ZCode 0.18.4 `-p` 报 `Select a model before sending a message`，`app-server --stdio` 可起且已探明信封与 `session/*` 方法面；千问/豆包/TRAE 无非 UI 入口。
-- 边界：`control send` 目前只在已登录/已选模型的 Agent 上能真正产生模型调用；ZCode app-server 还需实现反向请求 `session/requestRuntimePreferences` 应答才能建会话；WorkBuddy 后台会话面（`ps/attach/kill`）只覆盖 CLI 自己拉起的会话，不覆盖桌面 UI 会话。
+- 豆包 CLI 的事件流格式、退出码与额度耗尽表现；TRAE CLI 权益与桌面 IDE 会话的可接续范围。
+

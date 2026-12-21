@@ -23,6 +23,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_observe_probe.py` | v1.1 首批 6 个 Agent 本地数据源探测（`observe first-batch`）：WorkBuddy 双版/ZCode/千问 ready，豆包/TRAE 本地库 encrypted，不改外部数据 |
 | `acc_control.py` | v1.2 控制通道：按 Agent 发现非桌面 UI 入口（CLI/协议服务）、组装 argv、受控调用与进程树取消；能力按证据写 `adapter_capabilities` |
 | `test_acc_control.py` | v1.2 控制通道测试（17 例：发现/argv/JSON 解析/门禁分类/超时/取消/矩阵落库） |
+| `test_acc_executor_autoprovision.py` | v1.3 桌面执行器自动就绪测试（7 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示） |
 | `acc_takeover.py` | v0.13/v0.14/v0.15 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包，不执行唤醒）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，幂等） |
 | `acc_daemon.py` | v1.0 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管，不替用户批准、不唤醒外部 Agent |
 | `acc_board.py` | v1.0 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/最近事件），零外部依赖、HTML 转义、只读生成 |
@@ -108,6 +109,22 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.3 新增：桌面执行器自动就绪（DEC-042）
+
+背景：豆包另一会话里用户从移动端批准了 `desktop.task`（AP-2），但 `acc executor act` 仍报“尚未完成 PC 一次性授权”——实时库里没有 Node、没有 enroll、没有 `executor serve`、Python 也缺 pywinauto/Pillow/pywin32。按产品目标，确认应由用户本人在移动端做，PC 侧一次授权应由 ACC 代办。
+
+```bash
+python acc.py executor status          # 授权 / 执行器进程（pid 是否存活）/ 桌面依赖是否就绪
+python acc.py executor up              # 幂等补齐：登记 Node → 一次性授权 → 后台拉起 serve（--no-spawn 只授权不拉起）
+python acc.py executor up --approval AP-x
+python acc.py executor revoke          # 撤销 PC 授权
+```
+
+- 触发点：`approval reply --reply 批准`（会话文字）、`approval decide --by user`、`approval approve/<token>`（移动审批页 POST）三处；仅当审批为 `desktop.task`、`status=approved`、`decided_by=user` 时触发。Agent 批准、user 拒绝都不触发。
+- 自动完成的三件事：① 按审批 scope 前缀登记 Node（`sora:desktop` → `sora`，`status=online`）；② 写 `settings.executor_enrolled_node/at/via`；③ 若 `settings.executor_serve_pid` 不存活，脱离当前进程后台拉起 `executor serve --workdir ~/.acc/executor-out --interval 1`，日志 `~/.acc/logs/executor-serve.log`。事件 `executor.enrolled` / `executor.serve_started` 的 actor 为 `acc`，payload 带 `auto=true, approval=AP-x, via=...`。
+- 已授权给别的 Node 时不擅自切换（只打印提示）；开关 `ACC_EXECUTOR_AUTO_PROVISION=0` / `ACC_EXECUTOR_AUTOSPAWN=0` 可关闭（测试库隔离用）。
+- 依赖解释器选择：当前解释器 → `~/.acc/executor-venv` → 都缺时告警但继续（`executor status` 会明示“桌面依赖：缺失”）。新机器先 `pip install -r prototype/requirements-desktop.txt`。
 
 ## v1.2 新增：控制通道（DEC-041）
 
@@ -229,7 +246,8 @@ acc approval reply --id AP-6 --reply "批准" --fingerprint <fp>   # 用户明�
 ### 新增命令
 
 ```bash
-acc executor enroll --node sora --confirm-pc           # PC 本机一次性授权（必须显式确认）
+acc executor up                                        # v1.3 幂等补齐：登记 Node → 一次性授权 → 后台启动 serve（用户已批准 desktop.task 后无需再到 PC 确认）
+acc executor enroll --node sora --confirm-pc           # PC 本机一次性授权（运维入口；常规由用户批准 desktop.task 后自动完成）
 acc executor status                                    # 授权状态 / 生效中的任务授权 / 排队动作 / 最近执行记录
 acc executor act --approval AP-x --action desktop.click --payload '{"x":470,"y":279}'  # 任务内动作排队
 acc executor serve [--once] [--workdir prototype/.acc-executor]  # PC 本地执行器（轮询或只跑一轮）
@@ -247,7 +265,7 @@ acc approval close --id AP-x --reason "任务完成"       # 提前结束任务�
 - 任务结束：`approval close` 手动关闭（取消排队动作）；达到 `max_actions` 且无排队动作时自动关闭；过期自动落为 `expired` 并取消排队动作。关闭/过期后不能再排队。
 - 白名单仅四个：`desktop.screenshot`（可带 `region`）、`desktop.click`（`x/y/button/double`）、`desktop.type_text`（`text`，剪贴板粘贴）、`desktop.press_key`（`keys`）。不执行任意 shell / 可执行文件。
 - 执行器记录每个动作 `executor_runs`（`EX-n`：queued/running/succeeded/failed/cancelled）与事件 `executor.queued/executed/failed`、`approval.task_closed/task_expired`。
-- `executor enroll` 必须在 PC 本机显式 `--confirm-pc`；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页保留为备选并简化为两个按钮：左红「拒绝」、右绿「批准」；任务与动作仍写入数据库和事件，供 CLI/审计核对。
+- v1.3 起，用户本人对 `desktop.task` 的批准即视为 PC 侧一次性授权，ACC 自动 `enroll` 并拉起 `executor serve`（DEC-042）；`executor enroll --confirm-pc` 保留为显式运维入口；`executor serve` 未授权或 Node 离线/禁用时拒绝运行。移动审批页保留为备选并简化为两个按钮：左红「拒绝」、右绿「批准」；任务与动作仍写入数据库和事件，供 CLI/审计核对。
 - 依赖：`python -m pip install -r prototype/requirements-desktop.txt`（pywinauto / Pillow / pywin32；核心 `acc.py` 仍只依赖标准库）。运行 `executor serve` 的进程需要处于可访问交互式桌面的 Windows 用户会话。
 
 ### 安全边界（v0.5 仍然很薄）
