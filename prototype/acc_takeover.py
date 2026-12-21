@@ -153,46 +153,55 @@ def cmd_takeover_request(args):
         conn.close()
 
 
-def cmd_takeover_apply(args):
-    conn = kernel.connect()
+def _row_or_error(conn, table: str, key: str, what: str):
+    row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (key,)).fetchone()
+    if row is None:
+        raise ValueError(f"{what} 不存在：{key}")
+    return row
+
+
+def apply_takeover(conn, handoff_id: str, approval_id: str, session_id: str | None = None) -> dict:
+    """执行已批准的接管（可被 CLI 与值守守护复用）。
+
+    校验失败抛 ValueError 且回滚本事务；成功提交并返回结构化结果。
+    只接受用户已批准的审批，不会替用户做审批决定。
+    """
     try:
-        kernel.expire_approvals(conn)
-        conn.commit()
-        h = kernel.get_row(conn, "handoffs", args.handoff, "Handoff")
+        h = _row_or_error(conn, "handoffs", handoff_id, "Handoff")
         if h["status"] != "draft":
-            kernel.die(f"Handoff {h['id']} 状态为 {h['status']}，只有 draft 才能执行接管。")
-        w = kernel.get_row(conn, "work_items", h["work_id"], "工作项")
+            raise ValueError(f"Handoff {h['id']} 状态为 {h['status']}，只有 draft 才能执行接管。")
+        w = _row_or_error(conn, "work_items", h["work_id"], "工作项")
         if w["status"] != "blocked":
-            kernel.die(f"工作项 {w['id']} 状态为 {w['status']}，只有 blocked 才能执行接管。")
-        ap = kernel.get_row(conn, "approvals", args.approval, "Approval")
+            raise ValueError(f"工作项 {w['id']} 状态为 {w['status']}，只有 blocked 才能执行接管。")
+        ap = _row_or_error(conn, "approvals", approval_id, "Approval")
         if ap["action"] != ACTION:
-            kernel.die(f"审批 {ap['id']} 的 action 是 {ap['action']}，不是 {ACTION}。")
+            raise ValueError(f"审批 {ap['id']} 的 action 是 {ap['action']}，不是 {ACTION}。")
         if ap["status"] != "approved":
-            kernel.die(f"审批 {ap['id']} 状态为 {ap['status']}，需要 approved 才能执行接管。")
+            raise ValueError(f"审批 {ap['id']} 状态为 {ap['status']}，需要 approved 才能执行接管。")
         if kernel._approval_expired(ap):
-            kernel.die(f"审批 {ap['id']} 已过期，不能用于接管。")
+            raise ValueError(f"审批 {ap['id']} 已过期，不能用于接管。")
         if ap["consumed_at"]:
-            kernel.die(f"审批 {ap['id']} 已在 {ap['consumed_at']} 被 {ap['consumed_by'] or '其他操作'} 使用；"
-                       "批准是一次性的，请重新申请。")
+            raise ValueError(f"审批 {ap['id']} 已在 {ap['consumed_at']} 被 {ap['consumed_by'] or '其他操作'} 使用；"
+                             "批准是一次性的，请重新申请。")
         if ap["work_id"] != h["work_id"]:
-            kernel.die(f"审批 {ap['id']} 属于工作项 {ap['work_id']}，与交接包工作项 {h['work_id']} 不一致。")
+            raise ValueError(f"审批 {ap['id']} 属于工作项 {ap['work_id']}，与交接包工作项 {h['work_id']} 不一致。")
         if ap["agent_id"] != h["to_agent"]:
-            kernel.die(f"审批 {ap['id']} 的目标 Agent 是 {ap['agent_id']}，与交接包目标 {h['to_agent']} 不一致。")
+            raise ValueError(f"审批 {ap['id']} 的目标 Agent 是 {ap['agent_id']}，与交接包目标 {h['to_agent']} 不一致。")
         if ap["scope"] != _scope(h):
-            kernel.die(f"审批 {ap['id']} 的 scope 与交接包 {h['id']} 不匹配。")
+            raise ValueError(f"审批 {ap['id']} 的 scope 与交接包 {h['id']} 不匹配。")
         expected_payload = _approval_payload(h)
         if kernel.canonical_payload(ap["payload"] or {}) != kernel.canonical_payload(expected_payload):
-            kernel.die(f"交接包 {h['id']} 的内容在审批后发生变化，审批 {ap['id']} 已失配；请重新发起接管审批。")
+            raise ValueError(f"交接包 {h['id']} 的内容在审批后发生变化，审批 {ap['id']} 已失配；请重新发起接管审批。")
         recomputed = kernel.approval_fingerprint(
             ap["work_id"], ap["attempt_id"], ap["agent_id"], ap["action"], ap["scope"],
             ap["risk"], ap["expires_at"], ap["payload"],
         )
         if recomputed != ap["fingerprint"]:
-            kernel.die(f"审批 {ap['id']} 指纹校验失败（fields={recomputed}，stored={ap['fingerprint']}）。")
+            raise ValueError(f"审批 {ap['id']} 指纹校验失败（fields={recomputed}，stored={ap['fingerprint']}）。")
 
-        ag = kernel.get_row(conn, "agents", h["to_agent"], "目标 Agent")
+        ag = _row_or_error(conn, "agents", h["to_agent"], "目标 Agent")
         if ag["quota_state"] in kernel.UNAVAILABLE_QUOTA:
-            kernel.die(f"目标 Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不能执行接管。")
+            raise ValueError(f"目标 Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不能执行接管。")
 
         running = conn.execute(
             "SELECT * FROM attempts WHERE work_id=? AND status='running' ORDER BY id", (w["id"],)
@@ -200,30 +209,31 @@ def cmd_takeover_apply(args):
         created = False
         if running:
             if len(running) > 1:
-                kernel.die(f"工作项 {w['id']} 存在多个 running Attempt："
-                           f"{', '.join(r['id'] for r in running)}，请先人工处理，不能自动接管。")
+                raise ValueError(f"工作项 {w['id']} 存在多个 running Attempt："
+                                 f"{', '.join(r['id'] for r in running)}，请先人工处理，不能自动接管。")
             attempt = running[0]
             if attempt["agent_id"] != h["to_agent"]:
-                kernel.die(f"工作项 {w['id']} 已有其他 Agent {attempt['agent_id']} 的 running Attempt "
-                           f"{attempt['id']}，与接管目标 {h['to_agent']} 不一致。")
+                raise ValueError(f"工作项 {w['id']} 已有其他 Agent {attempt['agent_id']} 的 running Attempt "
+                                 f"{attempt['id']}，与接管目标 {h['to_agent']} 不一致。")
             attempt_id = attempt["id"]
             sid = attempt["session_id"]
+            fence = attempt["fence"]
         else:
-            if args.session:
-                s = kernel.get_row(conn, "sessions", args.session, "Session")
+            if session_id:
+                s = _row_or_error(conn, "sessions", session_id, "Session")
                 if s["agent_id"] != h["to_agent"]:
-                    kernel.die(f"Session {s['id']} 属于 {s['agent_id']}，不是接管目标 {h['to_agent']}。")
+                    raise ValueError(f"Session {s['id']} 属于 {s['agent_id']}，不是接管目标 {h['to_agent']}。")
                 if s["status"] != "active":
-                    kernel.die(f"Session {s['id']} 状态为 {s['status']}，不是 active。")
+                    raise ValueError(f"Session {s['id']} 状态为 {s['status']}，不是 active。")
             else:
                 s = conn.execute(
                     "SELECT * FROM sessions WHERE agent_id=? AND status='active'"
                     " ORDER BY created_at DESC, rowid DESC LIMIT 1", (h["to_agent"],)
                 ).fetchone()
                 if s is None:
-                    kernel.die(f"目标 Agent {h['to_agent']} 没有 active Session；"
-                               f"请先运行 acc session register --agent {h['to_agent']} --title \"...\"，"
-                               "或用 --session 指定已有 active Session。")
+                    raise ValueError(f"目标 Agent {h['to_agent']} 没有 active Session；"
+                                     f"请先运行 acc session register --agent {h['to_agent']} --title \"...\"，"
+                                     "或用 --session 指定已有 active Session。")
             n = conn.execute(
                 "SELECT COALESCE(MAX(attempt_no), 0) FROM attempts WHERE work_id=?", (w["id"],)
             ).fetchone()[0] + 1
@@ -240,7 +250,7 @@ def cmd_takeover_apply(args):
                        agent_id=h["to_agent"],
                        payload={"session": s["id"], "attempt_no": n, "fence": n,
                                 "via": "takeover.apply", "handoff": h["id"], "approval": ap["id"]})
-            attempt_id, sid, created = aid, s["id"], True
+            attempt_id, sid, fence, created = aid, s["id"], n, True
 
         ts = kernel.now()
         conn.execute("UPDATE handoffs SET to_attempt=?, status='delivered', updated_at=? WHERE id=?",
@@ -255,18 +265,100 @@ def cmd_takeover_apply(args):
                    agent_id=h["to_agent"],
                    payload={"handoff": h["id"], "approval": ap["id"], "to_attempt": attempt_id,
                             "session": sid, "created_attempt": created})
-        if created:
-            fence_display = n
-        else:
-            fence_display = attempt["fence"] if "attempt" in locals() else 1
         conn.commit()
-        print(f"接管已执行：交接包 {h['id']} → {h['to_agent']} / {attempt_id}（session={sid}，"
-              f"{'新建 Attempt' if created else '复用 running Attempt'}），状态 delivered；审批 {ap['id']} 已消费。")
-        print(f"  下一步（接手方）：acc resume --work {w['id']}；{h['to_agent']} 确认接手："
-              f"acc handoff ack --id {h['id']} --attempt {attempt_id} --fence {fence_display} "
+        return {
+            "outcome": "applied", "handoff": h["id"], "work": w["id"], "approval_id": ap["id"],
+            "to_agent": h["to_agent"], "to_attempt": attempt_id, "session": sid,
+            "created_attempt": created, "fence": fence,
+            "has_wake_command": bool(ag["wake_command"]),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def sweep_approved(conn, *, work_id: str | None = None, handoff_id: str | None = None,
+                   session_id: str | None = None) -> dict:
+    """批量执行已由用户批准的接管审批（一次清扫，幂等）。
+
+    - 只处理 status='approved' 且未被消费的 takeover.execute 审批；绝不创建或修改审批决定。
+    - 单条失败只记入 skipped，不影响其他接管；过期/失配审批不会被消费。
+    """
+    expired = kernel.expire_approvals(conn)
+    conn.commit()
+    rows = conn.execute(
+        "SELECT * FROM approvals WHERE action=? AND status='approved' AND consumed_at IS NULL ORDER BY id",
+        (ACTION,),
+    ).fetchall()
+    result = {"outcome": "swept", "expired_pending": int(expired or 0), "considered": 0,
+              "applied": 0, "skipped": 0, "details": []}
+    for ap in rows:
+        try:
+            payload = json.loads(ap["payload"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        hid = payload.get("handoff", "")
+        if work_id and ap["work_id"] != work_id:
+            continue
+        if handoff_id and hid != handoff_id:
+            continue
+        result["considered"] += 1
+        try:
+            r = apply_takeover(conn, hid, ap["id"], session_id=session_id)
+            result["applied"] += 1
+            result["details"].append(r)
+        except (ValueError, json.JSONDecodeError) as exc:
+            conn.rollback()
+            result["skipped"] += 1
+            result["details"].append({"outcome": "skipped", "approval_id": ap["id"],
+                                      "handoff": hid, "work": ap["work_id"],
+                                      "to_agent": ap["agent_id"], "reason": str(exc)})
+        except Exception as exc:  # 单条数据库/状态异常不拖垮长期值守循环
+            conn.rollback()
+            result["skipped"] += 1
+            result["details"].append({"outcome": "skipped", "approval_id": ap["id"],
+                                      "handoff": hid, "work": ap["work_id"],
+                                      "to_agent": ap["agent_id"],
+                                      "reason": f"{type(exc).__name__}: {exc}"})
+    return result
+
+
+def cmd_takeover_apply(args):
+    conn = kernel.connect()
+    try:
+        kernel.expire_approvals(conn)
+        conn.commit()
+        try:
+            r = apply_takeover(conn, args.handoff, args.approval, session_id=args.session)
+        except ValueError as e:
+            kernel.die(str(e))
+        print(f"接管已执行：交接包 {r['handoff']} → {r['to_agent']} / {r['to_attempt']}（session={r['session']}，"
+              f"{'新建 Attempt' if r['created_attempt'] else '复用 running Attempt'}），状态 delivered；"
+              f"审批 {r['approval_id']} 已消费。")
+        print(f"  下一步（接手方）：acc resume --work {r['work']}；{r['to_agent']} 确认接手："
+              f"acc handoff ack --id {r['handoff']} --attempt {r['to_attempt']} --fence {r['fence']} "
               f"--note \"...\"")
-        if ag["wake_command"]:
-            print(f"  如需唤醒 {h['to_agent']}：使用独立审批 acc wake --agent {h['to_agent']} "
-                  f"--work {w['id']} --approval <wake-AP> --execute（本命令不执行唤醒）。")
+        if r["has_wake_command"]:
+            print(f"  如需唤醒 {r['to_agent']}：使用独立审批 acc wake --agent {r['to_agent']} "
+                  f"--work {r['work']} --approval <wake-AP> --execute（本命令不执行唤醒）。")
+    finally:
+        conn.close()
+
+
+def cmd_takeover_sweep(args):
+    conn = kernel.connect()
+    try:
+        r = sweep_approved(conn, work_id=args.work, handoff_id=args.handoff, session_id=args.session)
+        if args.format == "json":
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+            return
+        print(f"接管清扫完成：检查已批准审批 {r['considered']} 个，执行 {r['applied']} 个，跳过 {r['skipped']} 个；"
+              f"顺带过期 pending 审批 {r['expired_pending']} 个。")
+        for d in r["details"]:
+            if d["outcome"] == "applied":
+                print(f"  [applied] {d['approval_id']} → {d['handoff']} / {d['to_agent']} / {d['to_attempt']}"
+                      f"（{'新建 Attempt' if d['created_attempt'] else '复用 running Attempt'}）")
+            else:
+                print(f"  [skipped] {d.get('approval_id')} / {d.get('handoff')}：{d.get('reason')}")
     finally:
         conn.close()

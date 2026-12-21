@@ -346,6 +346,17 @@
 - 验证：`python prototype/test_acc_observe.py` 13 个用例通过（新增 4 个：自动创建 pending 且重复扫描复用不新增审批/事件、拒绝后跳过不重试、过期后标记 expired 且不重试、单独 `--request-approval` 报错且不建库）；`python prototype/test_acc_takeover.py` 9 个用例通过（含 ACC 并行分派给 WorkBuddy AI 补充的 4 个边界测试，其中发现并修复了 `takeover apply` 复用 running Attempt 分支缺少 `attempt_id` 赋值的实现缺陷）；`python prototype/test_acc.py` 33 tests OK / 1 skipped；TRAE CN 经 ACC 本地桌面执行器并行补充 `prototype/test_acc_v14_auto_approval_edges.py` 3 个边界测试通过（approved 复用、非 draft 交接包降级且不中断扫描、unassigned 不创建审批）；千问（第 4 个 Agent）经 ACC 本地桌面执行器并行生成 `prototype/test_acc_v14_takeover_e2e.py` 4 个端到端测试通过（自动审批→聊天批准→takeover apply 新建/复用/一次性消费；拒绝→apply 被拒且状态不变/不自动重试；千问桌面 Write/Bash 工具异常，代码由千问生成、主 Agent 落盘复测），并行试验见 `trials/v14-parallel-2026-12-21/REPORT.md`。真实只读扫描副本验证见 `trials/v14-auto-approval-2026-12-21/REPORT.md`。
 - 边界：自动请求复用同一份交接包内容哈希；若交接包后续被修改（如 artifact verify 更新），按 v0.13 语义旧审批失配，需要重新发起审批。自动创建审批的 `requested_by` 为 observer_id、actor/source 为 `adapter_observation`；用户批准/拒绝仍走会话审批原语。
 
+### DEC-039：v0.15/v1.0 个人可用闭环（已批准接管自动执行 + 跨天值守守护 + 基础工作台）
+- 状态：Accepted（2026-12-21；实现与受控端到端测试完成，个人 1.0 代码面收口）
+- 背景：v0.14 观察层已能把 `needs_takeover` 推进到 pending 接管审批，但用户批准后仍需人工逐条运行 `takeover apply`；`observe --loop` 是简单 `while True`，缺少单实例锁、心跳状态、异常退避与验收工作台；个人 1.0 需要日常可开着跑的闭环，同时保持“用户不批准绝不执行”和零 LLM 开销。
+- 决定：
+  1. `acc_takeover.apply_takeover(conn, handoff_id, approval_id, session_id=None)` 抽取为可复用内核函数（校验与事务语义与 CLI 一致）；`takeover sweep [--work W] [--handoff H] [--session S] [--format json]` 扫描 `action=takeover.execute AND status=approved AND consumed_at IS NULL` 的审批并逐条执行，单条失败只记 `skipped`、不拖垮其他条目；绝不创建/修改审批决定，不消费过期/失配审批，重复清扫幂等。
+  2. 新增 `prototype/acc_daemon.py` 与 CLI `acc daemon run/status`：守护默认开启 `--auto-handoff --request-approval --auto-apply`（均支持 `--no-*`）；每轮调用 `acc_observe.scan_once` 后调用 `acc_takeover.sweep_approved`。文件锁保证单实例（超过 `max(120s, 4×interval)` 的陈旧锁可回收）；每轮把状态/心跳/累计轮数/最近一轮摘要写入 `settings` 的 `daemon:<observer_id>`；单轮异常回滚、写 `daemon.cycle_error` 事件并指数退避重试；`SIGINT/SIGTERM` 与 `--max-cycles/--once` 优雅停止并释放锁。`daemon status [--observer-id]` 返回状态、心跳年龄、stale 判断与最近错误。
+  3. 新增 `prototype/acc_board.py` 与 CLI `acc board [--work W] [--limit N] [--output board.html] [--format json]`：单文件 HTML/JSON 快照，覆盖工作项（目标/验收/Attempt/Handoff/Approval/Artifact/最近事件）、Agent、Session、观察层、守护状态与最近事件；内联 CSS、无 CDN/JS、全部字段 `html.escape`、只读生成；`--work` 同时过滤工作项与全局最近事件。
+  4. `acc --version` 输出 `ACC 1.0`。安全边界：守护只创建 pending 审批；用户仍按会话审批原语明确回复「批准」；`auto-apply` 只消费已批准的接管审批；不执行 `wake_command`（唤醒仍走独立审批 `acc wake --execute`）。
+- 验证：`python prototype/test_acc_v1.py` 5 tests OK（sweep 仅执行 approved、pending/rejected/expired 跳过、幂等与一次性消费；daemon `--once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁拒绝重复实例、状态/心跳落库；board HTML 转义/工作项范围/JSON）。全量相关回归：`test_acc.py` 33 tests OK/1 skipped（缺 openssl）、`test_acc_observe.py` 13 OK、`test_acc_takeover.py` 9 OK、`test_acc_v14_auto_approval_edges.py` 3 OK、`test_acc_v14_takeover_e2e.py` 4 OK、`test_acc_v1.py` 5 OK，合计 67 tests：66 通过、1 跳过；明细见 `docs/V1_RELEASE.md`。
+- 边界：守护是前台进程（可配 `--max-cycles`/`--once` 或交给 `acc_supervise.py` 托管），v1.0 未做真实 24h+ 墙钟长跑；静态工作台不是实时 Web UI；固定公网 HTTPS 入口与真实 ChatGPT/豆包自定义连接器宿主装载仍依赖用户提供固定 tunnel/域名凭据，未包含在本次代码收口内。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

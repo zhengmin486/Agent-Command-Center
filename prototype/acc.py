@@ -3791,6 +3791,27 @@ def cmd_takeover_apply(args):
     _import_v06("acc_takeover").cmd_takeover_apply(args)
 
 
+def cmd_takeover_sweep(args):
+    _import_v06("acc_takeover").cmd_takeover_sweep(args)
+
+
+# --------------------------------------------------------------------------- #
+# v1.0 跨天值守守护与基础工作台命令入口
+# --------------------------------------------------------------------------- #
+
+
+def cmd_daemon_run(args):
+    _import_v06("acc_daemon").cmd_daemon_run(args)
+
+
+def cmd_daemon_status(args):
+    _import_v06("acc_daemon").cmd_daemon_status(args)
+
+
+def cmd_board(args):
+    _import_v06("acc_board").cmd_board(args)
+
+
 # --------------------------------------------------------------------------- #
 # v0.8 Agent 两层能力命令入口（实现见 acc_agent_runtime.py）
 # --------------------------------------------------------------------------- #
@@ -3908,8 +3929,12 @@ def cmd_oauth_serve(args):
     acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
 
 
+ACC_VERSION = "1.0"
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v0.9 — 真实对象验证版（豆包/WorkBuddy AI 会话能力实测 + 真实 logslice 交接试验；叠加 v0.8 Agent 两层能力、宿主驱动层默认零 LLM + 可选独立 API Agent 层、v0.7 四层能力矩阵 / 失效看护 / 交接证据门 / 成本度量）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v1.0 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台）")
+    p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="初始化数据库").set_defaults(func=cmd_init)
@@ -4326,6 +4351,50 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--handoff", required=True); x.add_argument("--approval", required=True)
     x.add_argument("--session", default=None, help="指定接手 active Session（默认取目标 Agent 最近 active Session）")
     x.set_defaults(func=cmd_takeover_apply)
+    x = ptk.add_parser("sweep", help="批量执行已由用户批准的接管审批（不创建/修改审批决定，幂等）")
+    x.add_argument("--work", default=None); x.add_argument("--handoff", default=None)
+    x.add_argument("--session", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_takeover_sweep)
+
+    # v1.0 跨天值守守护（观察 -> 自动提案/请求审批 -> 自动执行已批准接管）
+    pd = sub.add_parser("daemon", help="v1.0 跨天值守守护：周期观察 + 自动提案/请求审批 + 执行已批准接管").add_subparsers(dest="sub", required=True)
+    def _add_observer_source_args(x):
+        x.add_argument("--home", default=None, help="WorkBuddy 数据根目录（默认 ~/.workbuddy）")
+        x.add_argument("--db", default=None, help="覆盖 SQLite 路径（默认 <home>/workbuddy.db）")
+        x.add_argument("--projects-dir", default=None, help="覆盖 projects 目录（默认 <home>/projects）")
+        x.add_argument("--observer-id", default=None, help="观察者/守护 ID（默认 workbuddy-local:<hostname>）")
+        x.add_argument("--agent", default="workbuddy", help="ACC Agent ID（默认 workbuddy）")
+        x.add_argument("--since-hours", type=float, default=24)
+        x.add_argument("--stale-seconds", type=int, default=900)
+        x.add_argument("--active-seconds", type=int, default=120)
+        x.add_argument("--max-sessions", type=int, default=200)
+        x.add_argument("--max-tail-bytes", type=int, default=262144)
+    x = pd.add_parser("run", help="运行值守守护（单实例锁 + 心跳；默认自动提案/请求审批/执行已批准接管）")
+    _add_observer_source_args(x)
+    x.add_argument("--interval", type=float, default=15.0, help="循环间隔秒（默认 15）")
+    x.add_argument("--auto-handoff", action=argparse.BooleanOptionalAction, default=True,
+                   help="观察到 needs_takeover 时自动生成 draft 交接提案（默认开启）")
+    x.add_argument("--request-approval", action=argparse.BooleanOptionalAction, default=True,
+                   help="为 draft 交接提案自动创建 pending 接管审批（默认开启；需 auto-handoff）")
+    x.add_argument("--auto-apply", action=argparse.BooleanOptionalAction, default=True,
+                   help="每轮执行用户已批准的 takeover.execute 审批（默认开启；绝不替用户批准）")
+    x.add_argument("--max-cycles", type=int, default=0, help="最多执行轮数（0=无限；用于测试/一次性巡检）")
+    x.add_argument("--once", action="store_true", help="只跑一轮（等价 --max-cycles 1）")
+    x.add_argument("--lock-file", default=None, help="单实例锁文件（默认 <ACC_DB>.daemon-<observer>.lock）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_daemon_run)
+    x = pd.add_parser("status", help="查看值守守护状态与心跳")
+    x.add_argument("--observer-id", default=None, help="只查看指定观察者；省略则列出全部")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_daemon_status)
+
+    # v1.0 基础工作台（静态 HTML / JSON 快照）
+    pb = sub.add_parser("board", help="v1.0 基础工作台：生成单文件 HTML/JSON 快照（工作项/会话/交接/审批/事件）")
+    pb.add_argument("--work", default=None, help="只展示指定工作项")
+    pb.add_argument("--limit", type=int, default=20, help="列表/事件条数上限（默认 20）")
+    pb.add_argument("--output", default=None, help="写入 HTML 文件（省略则输出到 stdout）")
+    pb.add_argument("--format", default="html", choices=["html", "json"])
+    pb.set_defaults(func=cmd_board)
 
     x = sub.add_parser("status", help="总览或单个工作项详情"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_status)
     return p

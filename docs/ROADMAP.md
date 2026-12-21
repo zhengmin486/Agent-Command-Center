@@ -2,10 +2,19 @@
 
 > 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027、DEC-028 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
+> v1.0 个人可用闭环（DEC-039）：`takeover sweep` 只执行用户已批准的接管审批；`daemon run/status` 跨天值守（单实例锁、心跳、单轮异常回滚退避，默认观察→自动提案/请求 pending 审批→自动执行已批准接管，绝不代批）；`acc board` 单文件 HTML/JSON 基础工作台；`acc --version` = ACC 1.0。发布说明与诚实边界见 `docs/V1_RELEASE.md`。
 > v0.14 增补（DEC-038）：`observe workbuddy --auto-handoff --request-approval` 为观察层生成的 draft 交接提案自动创建 pending 接管审批（复用 `request_takeover(auto=True)`）；同一交接包内容只自动请求一次，已有 pending/approved 复用，rejected/expired 跳过不重试；仍必须用户明确批准后由 `acc takeover apply` 执行，不自动批准/交付/唤醒。
 > v0.13 增补（DEC-037）：`acc takeover request/apply` 落地受控接管审批门——为 draft 交接包生成绑定内容哈希的 pending `takeover.execute` 审批；用户批准后才创建接手 Attempt 并交付交接包，一次性消费审批；拒绝/过期/内容变化/目标无 active Session/quota 不可用均拒绝执行；不执行唤醒或外部 Agent 调用。
 > v0.12 增补（DEC-036）：`observe workbuddy --auto-handoff` 在观察到 `needs_takeover` 且联动失败 Attempt 后，自动选择可用执行者生成 `draft` 交接提案并写 `takeover.handoff_prepared` 事件；无候选时写 `takeover.unassigned`。默认关闭，不自动交付/唤醒/执行接管；重复扫描幂等。
 > v0.11 增补（DEC-035）：`acc observe workbuddy` 落地本地只读观察层——自动发现真实 WorkBuddy 会话、增量游标、规则分类（含 stale 不自动接管）、`dedupe_key` 幂等事件与已存在 running Attempt 的联动；零 LLM 调用、不写外部数据源。试验与边界见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
+
+## 个人 1.0 验收状态（2026-12-21）
+
+- [x] 受控跨 Agent 故障接管闭环：观察层发现 `needs_takeover` → draft 交接 → pending 审批 → 用户文字批准 → `takeover apply` 新建接手 Attempt/交付/一次性消费审批（受控 fixture 端到端测试；真实商业 Agent 仍受桌面 UI/Adapter 边界约束）。
+- [x] 可跨天自动巡检且接管受审批约束：`acc daemon run/status` 单实例锁、每轮心跳、异常回滚与指数退避；只执行已批准接管，绝不替用户批准；不执行唤醒命令。
+- [x] 基础工作台：`acc board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护/事件）。
+- [ ] 固定 HTTPS 入口下宿主真实装载：需用户提供固定 tunnel/域名与真实 ChatGPT/豆包自定义连接器凭据后联调；当前只有本地 OAuth/HTTP MCP 与 Pinggy 临时隧道验证。
+- [ ] 真实 24h+ 墙钟长跑与外部商业 Agent 无人值守执行：v1.0 守护逻辑已具备，长跑与真实外部 Agent 自动执行仍需在目标环境验证。
 
 ## Phase 0：产品定义与架构验证
 
@@ -48,7 +57,7 @@
 - [x] 人工桥接执行（External Session 的默认路径）。
 - [x] Effect/Intent 账本 v0（有副作用动作先登记、outcome 未知不重试）。
 - [x] 验收闭环：`work accept / work reject`、handoff verify 约束、artifact registered/verified/rejected。
-- [ ] 基础工作台：项目、工作项、会话、交接、事件视图。
+- [x] 基础工作台：`acc board` 单文件静态 HTML/JSON 快照（项目、工作项、Attempt、会话、交接、审批、观察层、守护与事件视图；v1.0）。
 
 **Agent 面（Embedded，零额外 Token；单内核、双入口）**
 - [ ] 工具 schema 单一来源：一份 JSON schema 生成 `acc` CLI 子命令与 MCP tools（候选见 ARCHITECTURE §3.4）。
@@ -98,12 +107,12 @@
 
 - [x] v0.13 受控接管执行（DEC-037）：`takeover request/apply` 以用户审批为门，批准后创建接手 Attempt、交付 draft 交接包并消费一次性审批。
 - [x] v0.12 自动接管提案（DEC-036）：`observe workbuddy --auto-handoff` 在 `needs_takeover` 联动失败 Attempt 后生成 `draft` 交接包（无可用执行者则记录 `takeover.unassigned`），不自动交付/唤醒/执行接管，作为“从观察走向接管”的受控第一步。
-- [ ] 持久化运行循环（状态机 + 定时器 + 幂等 step）。
+- [x] 持久化运行循环（v1.0 `acc daemon run/status`：单实例锁、心跳状态、单轮异常回滚退避、集成观察扫描与已批准接管清扫）。
 - [ ] 无人值守巡检方案评估：优先“调度器 + 免费宿主 CLI 无头模式（`doubao -p`、`codex exec`）借脑”；默认不依赖付费 API，必要时可显式启用 v0.8 独立 API Agent 层（DEC-029，独立配置与预算限制仍待补）。
-- [ ] 停滞识别与异常分类（只信显式信号；V1 禁止纯时间阈值自动接管）。
-- [ ] 切换 / 接管决策与审批策略、风险分级。
+- [ ] 停滞识别与异常分类（只信显式信号；V1 禁止纯时间阈值自动接管；v0.11 观察层已覆盖显式终止信号与 stale 分类，长期自动分类仍待扩展）。
+- [x] 切换 / 接管决策与审批策略、风险分级（v0.12–v1.0：自动提案 → 自动 pending 审批 → 用户明确批准 → 受控执行已批准接管；风险级别/过期/一次性消费/内容哈希绑定）。
 - [ ] 事件驱动恢复与状态重建。
-- [ ] 长期运行稳定性测试。
+- [ ] 长期运行稳定性测试（v1.0 已做受控多轮、单实例锁、心跳与异常退避测试，真实 24h+ 墙钟长跑待做）。
 
 退出条件：系统在跨天、会话失联、执行失败和资源冲突等场景下具备可验证的恢复能力。
 
