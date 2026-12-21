@@ -28,6 +28,7 @@ class FirstBatchCase(unittest.TestCase):
         self.db = self.root / "acc.db"
         self.env = os.environ.copy()
         self.env["ACC_DB"] = str(self.db)
+        self.env["ACC_QIANWEN_PROCESS_ALIVE"] = "1"
         self.now_ms = int(time.time() * 1000)
 
     def tearDown(self):
@@ -360,6 +361,86 @@ class TestQianwenObserver(FirstBatchCase):
                 os.environ.pop("ACC_DB", None)
             else:
                 os.environ["ACC_DB"] = old_db
+
+    def _add_thread(self, thread: dict, events: list):
+        path = self.project_dir / "sessions.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["threads"].append(thread)
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        d = self.project_dir / thread["id"]
+        d.mkdir()
+        (d / "thread-events.jsonl").write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events), encoding="utf-8")
+
+    def _observed(self, external_id: str) -> dict:
+        conn = sqlite3.connect(str(self.db))
+        conn.row_factory = sqlite3.Row
+        row = dict(conn.execute(
+            "SELECT * FROM observed_sessions WHERE external_session_id=?", (external_id,)).fetchone())
+        conn.close()
+        row["evidence"] = json.loads(row["evidence"] or "{}")
+        return row
+
+    def test_host_restart_after_unfinished_turn_marks_takeover(self):
+        log = self.home / "state" / "logs" / "qwen-agent.log"
+        log.parent.mkdir(parents=True)
+        now = time.time()
+        log.write_text(
+            f"{_iso(now - 7200)} [info] [boot] start() called\n"
+            f"{_iso(now - 60)} [info] [boot] start() called\n",
+            encoding="utf-8",
+        )
+        result = self.observe()
+        by_id = {s["external_session_id"]: s for s in result["sessions"]}
+        stale = by_id["qw-stale"]
+        self.assertEqual(stale["classification"], "needs_takeover")
+        self.assertEqual(stale["failure_reason"], "process_exit")
+        row = self._observed("qw-stale")
+        self.assertEqual(row["confidence"], "high")
+        ev = row["evidence"]
+        self.assertEqual(ev["interruption_kind"], "host_restart")
+        self.assertEqual(ev["boot_generation"], 2)
+        self.assertIn("boot #2", row["failure_detail"])
+        # 启动早于本次 boot 的进行中会话（最后事件在 boot 之后）不应被误判
+        self.assertEqual(by_id["qw-run"]["classification"], "running")
+
+    def test_long_running_tool_timeout_keeps_running(self):
+        now = time.time()
+        last = now - 1500
+        self._add_thread(
+            {"id": "qw-longtool", "title": "千问长命令", "createdAt": _iso(now - 3600),
+             "lastActiveAt": _iso(last), "messageCount": 1, "model": "qwen-test"},
+            [
+                {"timestamp": _iso(last), "type": "turn_started", "promptSeq": 7, "payload": {}},
+                {"timestamp": _iso(last), "type": "tool_execution_started", "promptSeq": 7,
+                 "payload": {"callId": "call_long", "toolName": "Bash",
+                             "input": {"command": "du -sh", "timeout_ms": 3000000}}},
+            ],
+        )
+        result = self.observe()
+        by_id = {s["external_session_id"]: s for s in result["sessions"]}
+        row = by_id["qw-longtool"]
+        self.assertEqual(row["classification"], "running")
+        self.assertEqual(self._observed("qw-longtool")["confidence"], "medium")
+        ev = self._observed("qw-longtool")["evidence"]
+        self.assertEqual(ev["prompt_seq"], 7)
+        self.assertEqual(ev["last_tool_name"], "Bash")
+        self.assertEqual(ev["effective_stale_seconds"], 3030)
+        self.assertEqual(len(ev["active_tools"]), 1)
+        self.assertEqual(ev["active_tools"][0]["timeout_ms"], 3000000)
+
+    def test_process_not_running_marks_unfinished_turn_takeover(self):
+        self.env["ACC_QIANWEN_PROCESS_ALIVE"] = "0"
+        result = self.observe()
+        by_id = {s["external_session_id"]: s for s in result["sessions"]}
+        stale = by_id["qw-stale"]
+        self.assertEqual(stale["classification"], "needs_takeover")
+        self.assertEqual(stale["failure_reason"], "process_exit")
+        ev = self._observed("qw-stale")["evidence"]
+        self.assertEqual(ev["interruption_kind"], "process_exit")
+        self.assertIs(ev["process_alive"], False)
+        # 刚启动/仍在 active 阈值内的会话保持 running，不因进程探测抖动误判
+        self.assertEqual(by_id["qw-run"]["classification"], "running")
 
 
 class TestFirstBatchProbe(FirstBatchCase):

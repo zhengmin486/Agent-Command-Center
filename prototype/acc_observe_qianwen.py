@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """ACC v1.1 千问桌面本地只读观察适配器（qianwen-local-v1）。
 
-只读 `%LOCALAPPDATA%/Qianwen/User Data/qwen-agent/*/projects/*/sessions/`：
-sessions.json（会话元数据）+ thread-events.jsonl（轮次事件）。不调用模型、不改外部数据。
+只读 `%LOCALAPPDATA%/Qianwen/User Data/qwen-agent/`：
+- `*/projects/*/sessions/` 下 sessions.json（会话元数据）+ thread-events.jsonl（轮次/工具事件）；
+- `state/logs/qwen-agent.log` 的 `[boot] start() called` 行，用于识别 agent host 重启代次。
+不调用模型、不改外部数据。停止判定综合：未闭合 turn、最后事件类型/时间、活跃工具的
+timeout_ms、boot 是否晚于未完成 turn 的最后事件（= host 重启中断）、qianwen.exe 进程活性。
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import socket
 import sqlite3
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -101,6 +106,9 @@ def _new_event_state() -> dict:
         "last_event_type": None, "last_event_ts": None, "phase": None,
         "turn_status": None, "turn_started_ts": None, "turn_completed_ts": None,
         "error_text": "", "assistant_error": None,
+        "prompt_seq": None, "terminal_prompt_seq": None,
+        "active_tools": {}, "last_tool_name": None, "last_tool_status": None,
+        "last_tool_timeout_ms": None,
     }
 
 
@@ -110,6 +118,9 @@ def _apply_event(state: dict, ev: dict) -> None:
     if ts:
         state["last_event_ts"] = max(state["last_event_ts"] or 0, ts)
     state["last_event_type"] = ev_type
+    prompt_seq = ev.get("promptSeq")
+    if isinstance(prompt_seq, int):
+        state["prompt_seq"] = max(state["prompt_seq"] or 0, prompt_seq)
     payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
     if ev_type == "turn_started":
         state["phase"] = "started"
@@ -118,6 +129,7 @@ def _apply_event(state: dict, ev: dict) -> None:
         state["turn_completed_ts"] = None
         state["error_text"] = ""
         state["assistant_error"] = None
+        state["active_tools"] = {}
     elif ev_type in ("turn_completed", "turn_failed", "turn_cancelled", "turn_canceled", "turn_error"):
         status = str(payload.get("status") or "").lower()
         if not status:
@@ -127,6 +139,9 @@ def _apply_event(state: dict, ev: dict) -> None:
         state["phase"] = status
         state["turn_status"] = status
         state["turn_completed_ts"] = _parse_iso_ms(payload.get("finishedAt")) or ts or state["turn_completed_ts"]
+        if isinstance(prompt_seq, int):
+            state["terminal_prompt_seq"] = max(state["terminal_prompt_seq"] or 0, prompt_seq)
+        state["active_tools"] = {}
         err = _event_error(payload)
         state["error_text"] = err
         if err:
@@ -135,6 +150,34 @@ def _apply_event(state: dict, ev: dict) -> None:
         state["phase"] = "cancelled"
         state["turn_status"] = "cancelled"
         state["turn_completed_ts"] = ts or state["turn_completed_ts"]
+        if isinstance(prompt_seq, int):
+            state["terminal_prompt_seq"] = max(state["terminal_prompt_seq"] or 0, prompt_seq)
+        state["active_tools"] = {}
+    elif ev_type == "tool_execution_started":
+        call_id = str(payload.get("callId") or "")
+        tool_input = payload.get("input") if isinstance(payload.get("input"), dict) else {}
+        timeout_ms = tool_input.get("timeout_ms")
+        try:
+            timeout_ms = int(timeout_ms) if timeout_ms is not None else None
+        except (TypeError, ValueError):
+            timeout_ms = None
+        tool_name = str(payload.get("toolName") or "")
+        state.setdefault("active_tools", {})[call_id] = {
+            "callId": call_id, "toolName": tool_name,
+            "timeout_ms": timeout_ms, "started_ts": ts or state.get("last_event_ts"),
+        }
+        state["last_tool_name"] = tool_name or state.get("last_tool_name")
+        state["last_tool_status"] = "started"
+        state["last_tool_timeout_ms"] = timeout_ms
+    elif ev_type == "tool_execution_finished":
+        call_id = str(payload.get("callId") or "")
+        active = state.setdefault("active_tools", {})
+        tool = active.pop(call_id, None)
+        state["last_tool_name"] = str(payload.get("toolName") or (tool or {}).get("toolName") or state.get("last_tool_name"))
+        state["last_tool_status"] = str(payload.get("status") or "finished")
+    elif ev_type in ("tool_execution_decided", "tool_execution_routed"):
+        state["last_tool_name"] = str(payload.get("toolName") or state.get("last_tool_name"))
+        state["last_tool_status"] = ev_type.rsplit("_", 1)[-1]
 
 
 def _parse_event_lines(state: dict, text: str) -> None:
@@ -163,13 +206,13 @@ def _read_events(events_path: Path | None, stats: dict | None = None) -> dict:
     key = str(events_path)
     cached = _READ_CACHE.get(key)
     if cached and cached["size"] == st.st_size and cached["mtime_ns"] == st.st_mtime_ns:
-        return dict(cached["state"])
+        return copy.deepcopy(cached["state"])
     start = 0
     offset = 0
     if cached and st.st_size >= cached["offset"] and st.st_mtime_ns >= cached["mtime_ns"]:
         start = cached["offset"]
         offset = cached["offset"]
-        state = dict(cached["state"])
+        state = copy.deepcopy(cached["state"])
     try:
         with events_path.open("rb") as fh:
             fh.seek(start)
@@ -186,12 +229,96 @@ def _read_events(events_path: Path | None, stats: dict | None = None) -> dict:
     if len(_READ_CACHE) >= _READ_CACHE_LIMIT:
         _READ_CACHE.pop(next(iter(_READ_CACHE)), None)
     _READ_CACHE[key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                        "offset": offset, "state": copy.deepcopy(state)}
+    return state
+
+
+# qwen-agent.log 的 [boot] start() called 行用于识别 host 重启代次。
+# 与事件读取一样增量扫描：首次全读，之后只读新追加字节；日志被截断/轮转时从头重读。
+_BOOT_CACHE: dict[str, dict] = {}
+_BOOT_MARKER = "[boot] start() called"
+
+
+def _read_boots(log_path: Path | None) -> dict:
+    state = {"boot_count": 0, "last_boot_ts": None}
+    if log_path is None:
+        return state
+    try:
+        st = log_path.stat()
+    except OSError:
+        return state
+    if not log_path.is_file():
+        return state
+    key = str(log_path)
+    cached = _BOOT_CACHE.get(key)
+    if cached and cached["size"] == st.st_size and cached["mtime_ns"] == st.st_mtime_ns:
+        return dict(cached["state"])
+    start, state = 0, dict(state)
+    if cached and st.st_size >= cached["offset"] and st.st_mtime_ns >= cached["mtime_ns"]:
+        start, state = cached["offset"], dict(cached["state"])
+    try:
+        with log_path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return state
+    cut = data.rfind(b"\n")
+    offset = start
+    if cut >= 0:
+        for line in data[: cut + 1].decode("utf-8", errors="replace").splitlines():
+            if _BOOT_MARKER not in line:
+                continue
+            state["boot_count"] += 1
+            head = line.strip().split(" ", 1)[0]
+            ts = _parse_iso_ms(head)
+            if ts:
+                state["last_boot_ts"] = max(state["last_boot_ts"] or 0, ts)
+        offset = start + cut + 1
+    if len(_BOOT_CACHE) >= _READ_CACHE_LIMIT:
+        _BOOT_CACHE.pop(next(iter(_BOOT_CACHE)), None)
+    _BOOT_CACHE[key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
                         "offset": offset, "state": dict(state)}
     return state
 
 
+_PROC_CACHE = {"checked_at": 0.0, "alive": None}
+
+
+def _process_alive() -> bool | None:
+    """千问宿主进程是否存活；无法判断时返回 None（不凭猜测标记失败）。"""
+    override = os.environ.get("ACC_QIANWEN_PROCESS_ALIVE")
+    if override in ("0", "1"):
+        return override == "1"
+    now = time.time()
+    if now - _PROC_CACHE["checked_at"] < 5:
+        return _PROC_CACHE["alive"]
+    alive = None
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq qianwen.exe", "/NH"],
+                capture_output=True, text=True, errors="replace", timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode == 0:
+                alive = "qianwen.exe" in (proc.stdout or "").lower()
+        except (OSError, subprocess.SubprocessError):
+            alive = None
+    _PROC_CACHE.update(checked_at=now, alive=alive)
+    return alive
+
+
+def _iso_from_ms(ms) -> str | None:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ms) / 1000.0)) if ms else None
+
+
+TOOL_GRACE_MS = 30_000
+
+
 def _classify_qianwen(thread: dict, state: dict, events_path: Path | None,
-                      stale_seconds: int, active_seconds: int) -> tuple[dict, dict]:
+                      stale_seconds: int, active_seconds: int, *,
+                      boots: dict | None = None,
+                      process_alive: bool | None = None) -> tuple[dict, dict]:
     now_ms = int(time.time() * 1000)
     updated_ms = _parse_iso_ms(thread.get("lastActiveAt"))
     created_ms = _parse_iso_ms(thread.get("createdAt"))
@@ -199,6 +326,15 @@ def _classify_qianwen(thread: dict, state: dict, events_path: Path | None,
     phase = (state.get("phase") or "").lower()
     turn_status = (state.get("turn_status") or "").lower()
     error_text = state.get("error_text") or ""
+    boots = boots or {}
+    boot_count = boots.get("boot_count") or 0
+    last_boot_ts = boots.get("last_boot_ts")
+    active_tools = list((state.get("active_tools") or {}).values())
+    timeouts = [t["timeout_ms"] for t in active_tools if isinstance(t.get("timeout_ms"), int)]
+    max_tool_timeout = max(timeouts) if timeouts else None
+    effective_stale_seconds = stale_seconds
+    if active_tools and max_tool_timeout:
+        effective_stale_seconds = max(stale_seconds, (max_tool_timeout + TOOL_GRACE_MS) / 1000.0)
     evidence = {
         "adapter": ADAPTER_ID,
         "data_source": "qianwen-local",
@@ -207,6 +343,21 @@ def _classify_qianwen(thread: dict, state: dict, events_path: Path | None,
         "turn_status": turn_status or None,
         "last_event_type": state.get("last_event_type"),
         "last_event_ts": state.get("last_event_ts"),
+        "prompt_seq": state.get("prompt_seq"),
+        "terminal_prompt_seq": state.get("terminal_prompt_seq"),
+        "last_tool_name": state.get("last_tool_name"),
+        "last_tool_status": state.get("last_tool_status"),
+        "last_tool_timeout_ms": max_tool_timeout if max_tool_timeout is not None else state.get("last_tool_timeout_ms"),
+        "active_tools": [
+            {"callId": t.get("callId"), "toolName": t.get("toolName"),
+             "timeout_ms": t.get("timeout_ms"), "started_ts": t.get("started_ts")}
+            for t in active_tools
+        ],
+        "effective_stale_seconds": effective_stale_seconds,
+        "boot_generation": boot_count or None,
+        "last_boot_ts": last_boot_ts,
+        "last_boot_at": _iso_from_ms(last_boot_ts),
+        "process_alive": process_alive,
         "error_message": error_text or None,
         "message_count": thread.get("messageCount"),
         "model": thread.get("model"),
@@ -239,10 +390,29 @@ def _classify_qianwen(thread: dict, state: dict, events_path: Path | None,
 
     if phase == "started" or phase == "running" or (turn_status == "running" and phase not in ("completed", "error", "cancelled")):
         age_ms = now_ms - last_event_ms if last_event_ms else None
+        # 1) host 重启（日志里出现新的 [boot] start() 晚于未完成 turn 的最后事件）：
+        #    旧 turn 永远不会再收到 turn_completed，是崩溃/重启中断的确凿信号。
+        if last_boot_ts and last_event_ms and last_boot_ts > last_event_ms:
+            evidence["interruption_kind"] = "host_restart"
+            detail = (
+                f"qianwen host 重启（boot #{boot_count} at {_iso_from_ms(last_boot_ts)}）晚于未完成 turn 最后事件"
+                f"（promptSeq={state.get('prompt_seq')}，{state.get('last_event_type')} at {_iso_from_ms(last_event_ms)}）"
+            )
+            return _base("needs_takeover", "high", failure_reason="process_exit",
+                         failure_detail=detail, stop_reason="process_exit")
+        # 2) 宿主进程已不存在，且未完成 turn 超过 active 阈值无事件：进程退出。
+        if process_alive is False and age_ms is not None and age_ms > active_seconds * 1000:
+            evidence["interruption_kind"] = "process_exit"
+            detail = (f"qianwen.exe 进程不存在，未完成 turn（promptSeq={state.get('prompt_seq')}）"
+                      f"已 {int(age_ms / 1000)} 秒无新事件")
+            return _base("needs_takeover", "high", failure_reason="process_exit",
+                         failure_detail=detail, stop_reason="process_exit")
         if age_ms is None or age_ms <= active_seconds * 1000:
             return _base("running", "high" if age_ms is not None else "low")
-        if age_ms <= stale_seconds * 1000:
+        if age_ms <= effective_stale_seconds * 1000:
+            # 工具声明了 timeout_ms 且仍在执行窗口内：不是卡死，不降级为 stale/中断。
             return _base("running", "medium")
+        evidence["freeze_seconds"] = int(age_ms / 1000)
         return _base("stale", "medium")
 
     if phase in ("completed", "complete", "success", "succeeded") or turn_status in ("completed", "complete", "success", "succeeded"):
@@ -333,6 +503,8 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
 
     sessions_out = []
     watermarks = []
+    boots = _read_boots(home / "state" / "logs" / "qwen-agent.log")
+    host_process_alive = _process_alive()
     for _last_ms, thread, events_path in entries:
         stats["sessions_scanned"] += 1
         try:
@@ -344,7 +516,8 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
                 stats["files_read"] += 1
             state = _read_events(events_path, stats)
             result, cursor_state = _classify_qianwen(thread, state, events_path,
-                                                     stale_seconds, active_seconds)
+                                                     stale_seconds, active_seconds,
+                                                     boots=boots, process_alive=host_process_alive)
             if cursor_state.get("jsonl_size") != size:
                 cursor_state["jsonl_size"] = size
             if cursor_state.get("jsonl_mtime") != mtime:
