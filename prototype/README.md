@@ -23,9 +23,9 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_observe_probe.py` | v1.1 首批 6 个 Agent 本地数据源探测（`observe first-batch`）：WorkBuddy 双版/ZCode/千问 ready，豆包/TRAE 本地库 encrypted，不改外部数据 |
 | `acc_control.py` | v1.2 控制通道：按 Agent 发现非桌面 UI 入口（CLI/协议服务）、组装 argv、受控调用与进程树取消；能力按证据写 `adapter_capabilities` |
 | `test_acc_control.py` | v1.2 控制通道测试（17 例：发现/argv/JSON 解析/门禁分类/超时/取消/矩阵落库） |
-| `test_acc_executor_autoprovision.py` | v1.3 桌面执行器自动就绪测试（7 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示） |
+| `test_acc_executor_autoprovision.py` | v1.3/v1.4 桌面执行器自动就绪 + 登录自启 + 守护兜底测试（10 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示、`autostart` 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason） |
 | `acc_takeover.py` | v0.13/v0.14/v0.15 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包，不执行唤醒）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，幂等） |
-| `acc_daemon.py` | v1.0 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管，不替用户批准、不唤醒外部 Agent |
+| `acc_daemon.py` | v1.0 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管，不替用户批准、不唤醒外部 Agent；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权） |
 | `acc_board.py` | v1.0 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/最近事件），零外部依赖、HTML 转义、只读生成 |
 | `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
@@ -109,6 +109,23 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.4 新增：桌面执行器登录自启与值守兜底（DEC-043）
+
+背景：v1.3 解决了“移动端确认即完成 PC 授权与拉起”，但 PC 重启或 `executor serve` 进程被杀后执行器不会自己回来。v1.4 让 PC 在登录时和 `acc daemon run` 每一轮自动把它补齐。
+
+```bash
+python acc.py executor autostart enable   # 开启登录自启（Windows: HKCU\...\Run\ACCExecutor；POSIX: ~/.config/autostart/acc-executor.desktop）
+python acc.py executor autostart status   # 查看是否开启及登录时实际执行的命令
+python acc.py executor autostart disable  # 关闭并删除自启项
+python acc.py executor up --quiet         # 自启/脚本用：不输出，失败只写 ~/.acc/logs/executor-autostart.log
+```
+
+- 自启命令：`"<venv pythonw.exe>" "<repo>/prototype/acc.py" executor up --quiet`（用 `pythonw.exe` 登录时不弹控制台；注册表 path 可用 `ACC_AUTOSTART_REG_PATH` 覆盖，测试隔离用）。
+- `--quiet` 仍走幂等补齐逻辑：已授权才会拉起 serve；未授权静默跳过；失败不抛非零也不弹窗，只追加一行 `<ts> executor up 未执行：<msg>` 到 `~/.acc/logs/executor-autostart.log`。
+- 守护兜底：`acc daemon run` 每轮在 sweep 之后调用 `_executor_keepalive`（`reason`：`not_enrolled` / `spawn_disabled` / `alive` / `node_offline` / `node_disabled` / `spawned`），写入心跳 `last_cycle.executor`，非 json 模式打印 `[daemon:<observer>] 桌面执行器进程不在，已补拉 pid=…（node=…）`。
+- 自启与兜底只恢复宿主进程，不自动 enroll、不改授权状态；`executor status` 增“登录自启”一行。
+
 
 ## v1.3 新增：桌面执行器自动就绪（DEC-042）
 
@@ -247,6 +264,8 @@ acc approval reply --id AP-6 --reply "批准" --fingerprint <fp>   # 用户明�
 
 ```bash
 acc executor up                                        # v1.3 幂等补齐：登记 Node → 一次性授权 → 后台启动 serve（用户已批准 desktop.task 后无需再到 PC 确认）
+acc executor up --quiet                                # v1.4 自启/脚本静默模式：不输出，失败只写 ~/.acc/logs/executor-autostart.log
+acc executor autostart enable|disable|status           # v1.4 登录自启（Windows HKCU\...\Run\ACCExecutor → pythonw acc.py executor up --quiet）
 acc executor enroll --node sora --confirm-pc           # PC 本机一次性授权（运维入口；常规由用户批准 desktop.task 后自动完成）
 acc executor status                                    # 授权状态 / 生效中的任务授权 / 排队动作 / 最近执行记录
 acc executor act --approval AP-x --action desktop.click --payload '{"x":470,"y":279}'  # 任务内动作排队

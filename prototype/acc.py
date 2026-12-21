@@ -2404,6 +2404,27 @@ def _executor_autoprovision(conn, ap, via: str) -> list:
     return _executor_provision(conn, node_id, ap["id"], via)
 
 
+def _executor_keepalive(conn, via: str = "daemon-keepalive") -> dict:
+    """已授权执行器但进程不在时补拉（PC 重启 / 进程被杀后的兜底）。
+
+    只恢复宿主进程，不改变任何授权状态：未 enroll 不会自动 enroll，Node offline/disabled 不拉起。
+    返回 {"node": ..., "spawned": pid|None, "reason": "alive|spawned|not_enrolled|spawn_disabled|node_offline|..."}。
+    """
+    enrolled = _setting_get(conn, "executor_enrolled_node")
+    if not enrolled:
+        return {"node": "", "spawned": None, "reason": "not_enrolled"}
+    if not _env_switch("ACC_EXECUTOR_AUTOSPAWN"):
+        return {"node": enrolled, "spawned": None, "reason": "spawn_disabled"}
+    if _executor_serve_alive(conn):
+        return {"node": enrolled, "spawned": None, "reason": "alive"}
+    row = conn.execute("SELECT * FROM nodes WHERE id=?", (enrolled,)).fetchone()
+    if row is not None and row["status"] in ("offline", "disabled"):
+        return {"node": enrolled, "spawned": None, "reason": f"node_{row['status']}"}
+    pid, log_path = _spawn_executor_serve(conn)
+    log(conn, "executor.serve_started", "acc", payload={"pid": pid, "log": log_path, "via": via})
+    return {"node": enrolled, "spawned": pid, "reason": "spawned"}
+
+
 def _provision_lines(actions: list) -> list:
     msgs = []
     for a in actions:
@@ -2466,6 +2487,8 @@ def cmd_executor_status(args):
         print("  执行器进程：未运行（用户批准 desktop.task 后自动拉起，或运行 acc executor up）")
     py, deps_ok = _executor_python()
     print(f"  桌面依赖：{'就绪（' + py + '）' if deps_ok else '缺失：需安装 pywinauto/Pillow/pywin32（pip install -r prototype/requirements-desktop.txt）'}")
+    _auto_on, _auto_cmd, _auto_loc = _autostart_read()
+    print(f"  登录自启：{'已开启（' + _auto_loc + '）' if _auto_on else '未开启（acc executor autostart enable 可开启）'}")
     active = conn.execute(
         "SELECT * FROM approvals WHERE action=? AND status='approved' AND task_closed_at IS NULL ORDER BY id",
         (TASK_ACTION,),
@@ -2571,18 +2594,34 @@ def cmd_executor_up(args):
 
     授权来源：用户本人已批准的 desktop.task（--approval AP-x，或库里最近一条生效中的任务授权），
     或显式 --node。确认来自用户本人，不需要再有人在 PC 上敲 --confirm-pc。
+    `--quiet` 供登录自启（pythonw，无控制台）使用：不打印，失败只写 ~/.acc/logs/executor-autostart.log。
     """
+    quiet = bool(getattr(args, "quiet", False))
+
+    def _fail(msg: str):
+        if not quiet:
+            die(msg)
+        try:
+            logs = os.path.join(_acc_home(), "logs")
+            os.makedirs(logs, exist_ok=True)
+            with open(os.path.join(logs, "executor-autostart.log"), "a", encoding="utf-8") as f:
+                f.write(f"{now()} executor up 未执行：{msg}\n")
+        except Exception:
+            pass
+
     conn = connect()
     expire_approvals(conn)
     conn.commit()
     node_id = args.node
     ap = None
     if args.approval:
-        ap = get_row(conn, "approvals", args.approval, "Approval")
+        ap = conn.execute("SELECT * FROM approvals WHERE id=?", (args.approval,)).fetchone()
+        if ap is None:
+            return _fail(f"Approval 不存在：{args.approval}")
         if ap["action"] != TASK_ACTION:
-            die(f"审批 {ap['id']} 的动作是 {ap['action']}，只有 {TASK_ACTION} 可用于执行器授权。")
+            return _fail(f"审批 {ap['id']} 的动作是 {ap['action']}，只有 {TASK_ACTION} 可用于执行器授权。")
         if ap["status"] != "approved" or ap["decided_by"] != "user":
-            die(f"审批 {ap['id']} 必须由 user 本人批准（当前 status={ap['status']}，decided_by={ap['decided_by'] or '-'}）。")
+            return _fail(f"审批 {ap['id']} 必须由 user 本人批准（当前 status={ap['status']}，decided_by={ap['decided_by'] or '-'}）。")
         node_id = node_id or (ap["scope"] or "").split(":", 1)[0].strip()
     if not node_id:
         node_id = _setting_get(conn, "executor_enrolled_node") or ""
@@ -2594,15 +2633,17 @@ def cmd_executor_up(args):
             ap = ap or row
             node_id = (row["scope"] or "").split(":", 1)[0].strip()
     if not node_id:
-        die("找不到要授权的 Node：请传 --node <N>，或先让用户批准一个 desktop.task 再运行 --approval AP-x。")
+        return _fail("找不到要授权的 Node：请传 --node <N>，或先让用户批准一个 desktop.task 再运行 --approval AP-x。")
     if ap is not None:
         try:
             _validate_task_approval(ap)
         except ValueError as e:
-            die(f"任务授权无效：{e}")
+            return _fail(f"任务授权无效：{e}")
     actions = _executor_provision(conn, node_id, ap["id"] if ap is not None else None, via="executor-up",
                                   explicit=True, spawn=not args.no_spawn, workdir=args.workdir)
     conn.commit()
+    if quiet:
+        return
     if args.format == "json":
         print(json.dumps({"node": node_id, "approval": ap["id"] if ap is not None else None,
                           "actions": actions}, ensure_ascii=False))
@@ -2613,6 +2654,117 @@ def cmd_executor_up(args):
         _print_provision(actions)
     else:
         print("  已就绪：Node 已登记、执行器已授权且进程在运行，无需改动。")
+
+
+AUTOSTART_VALUE_NAME = "ACCExecutor"
+AUTOSTART_REG_DEFAULT = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _autostart_python() -> str:
+    """登录自启用无控制台解释器（pythonw）；没有就退回普通解释器。"""
+    py, _deps = _executor_python()
+    if os.name == "nt":
+        cand = os.path.join(os.path.dirname(py), "pythonw.exe")
+        if os.path.exists(cand):
+            return cand
+    return py
+
+
+def _autostart_command() -> str:
+    return f'"{_autostart_python()}" "{os.path.abspath(__file__)}" executor up --quiet'
+
+
+def _autostart_location() -> str:
+    if os.name == "nt":
+        path = os.environ.get("ACC_AUTOSTART_REG_PATH", AUTOSTART_REG_DEFAULT)
+        return f"HKCU\\{path}\\{AUTOSTART_VALUE_NAME}"
+    return os.path.join(os.path.expanduser("~"), ".config", "autostart", "acc-executor.desktop")
+
+
+def _autostart_read():
+    """返回 (enabled, command, location)。"""
+    loc = _autostart_location()
+    if os.name == "nt":
+        import winreg
+        path = os.environ.get("ACC_AUTOSTART_REG_PATH", AUTOSTART_REG_DEFAULT)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ) as k:
+                val, _t = winreg.QueryValueEx(k, AUTOSTART_VALUE_NAME)
+                return True, str(val), loc
+        except FileNotFoundError:
+            return False, None, loc
+    if os.path.exists(loc):
+        cmd = None
+        try:
+            for line in open(loc, encoding="utf-8"):
+                if line.startswith("Exec="):
+                    cmd = line.strip()[5:]
+        except OSError:
+            pass
+        return True, cmd, loc
+    return False, None, loc
+
+
+def _autostart_write(command: str) -> str:
+    loc = _autostart_location()
+    if os.name == "nt":
+        import winreg
+        path = os.environ.get("ACC_AUTOSTART_REG_PATH", AUTOSTART_REG_DEFAULT)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+        return loc
+    os.makedirs(os.path.dirname(loc), exist_ok=True)
+    with open(loc, "w", encoding="utf-8", newline="\n") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=ACC Executor\n"
+                "Comment=ACC desktop executor (idempotent `executor up` at login)\n"
+                f"Exec={command}\nX-GNOME-Autostart-enabled=true\n")
+    return loc
+
+
+def _autostart_delete() -> bool:
+    loc = _autostart_location()
+    if os.name == "nt":
+        import winreg
+        path = os.environ.get("ACC_AUTOSTART_REG_PATH", AUTOSTART_REG_DEFAULT)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, AUTOSTART_VALUE_NAME)
+            return True
+        except FileNotFoundError:
+            return False
+    if os.path.exists(loc):
+        os.remove(loc)
+        return True
+    return False
+
+
+def cmd_executor_autostart(args):
+    conn = connect()
+    act = args.action
+    if act == "enable":
+        cmd = _autostart_command()
+        loc = _autostart_write(cmd)
+        log(conn, "executor.autostart", "user", payload={"enabled": True, "command": cmd, "location": loc})
+        conn.commit()
+        print(f"已开启登录自启：{loc}")
+        print(f"  登录时执行：{cmd}")
+        print("  该命令只做幂等补齐：已授权才拉起执行器；未授权时静默跳过，不会自动批准任何审批。")
+        return
+    if act == "disable":
+        removed = _autostart_delete()
+        log(conn, "executor.autostart", "user", payload={"enabled": False, "removed": removed})
+        conn.commit()
+        print("已关闭登录自启。" if removed else "登录自启原本就未开启。")
+        return
+    enabled, cmd, loc = _autostart_read()
+    if enabled:
+        print(f"登录自启：已开启（{loc}）")
+        print(f"  命令：{cmd}")
+        if cmd != _autostart_command():
+            print(f"  注意：与当前解释器/脚本路径不一致，当前应为：{_autostart_command()}（可重新 enable 刷新）")
+    else:
+        print(f"登录自启：未开启（{loc}）")
+        print("  开启：acc executor autostart enable")
 
 
 def _auto_close_task_if_done(conn, ap, policy: dict):
@@ -4196,11 +4348,11 @@ def cmd_oauth_serve(args):
     acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
 
 
-ACC_VERSION = "1.3"
+ACC_VERSION = "1.4"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v1.3 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权）")
+    p = argparse.ArgumentParser(prog="acc", description="ACC v1.4 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -4376,8 +4528,12 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--approval", default=None, help="已由 user 批准的 desktop.task 审批 ID（省略则用已授权 Node 或最近一条生效任务授权）")
     x.add_argument("--workdir", default=None, help="截图等执行输出目录（默认 ~/.acc/executor-out）")
     x.add_argument("--no-spawn", action="store_true", help="只做登记/授权，不拉起后台进程")
+    x.add_argument("--quiet", action="store_true", help="不打印（供登录自启 pythonw 使用；失败写入 ~/.acc/logs/executor-autostart.log）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_executor_up)
+    x = pe.add_parser("autostart", help="登录自启：enable / disable / status（PC 重启后由登录项执行 executor up 自动拉起执行器）")
+    x.add_argument("action", choices=["enable", "disable", "status"])
+    x.set_defaults(func=cmd_executor_autostart)
     x = pe.add_parser("status", help="查看本地执行器授权、生效中的任务授权、排队动作与最近执行记录")
     x.set_defaults(func=cmd_executor_status)
     x = pe.add_parser("act", help="在已批准的 desktop.task 任务授权下排队一个白名单动作")

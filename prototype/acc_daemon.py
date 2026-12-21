@@ -7,6 +7,8 @@
   draft 交接提案，并自动创建 pending 接管审批（不替用户批准）；
 - 默认开启 `--auto-apply`：每轮扫描后调用 `acc_takeover.sweep_approved`，
   只执行用户已经通过聊天/CLI 明确批准的接管审批（幂等，一次性消费）；
+- 每轮兜底保活桌面执行器（v1.4）：`kernel._executor_keepalive` —— 已授权 Node
+  且 `executor serve` 进程不在时补拉（不自动 enroll、不改授权状态）；
 - 单实例锁 + 每轮心跳写回 settings，供 `acc daemon status` 与工作台查看；
 - 单轮异常回滚并退避重试，不因一次外部数据源/IO 故障退出；支持 SIGINT/SIGTERM
   与 `--max-cycles` 优雅停止。
@@ -237,17 +239,22 @@ def run_daemon(conn, args) -> int:
                     auto_handoff=auto_handoff, request_approval=request_approval,
                 )
                 sweep = acc_takeover.sweep_approved(conn) if auto_apply else None
+                # 兜底：已授权过的桌面执行器进程若不在（PC 重启/进程被杀），补拉；未授权则不动
+                keepalive = kernel._executor_keepalive(conn, via="daemon-keepalive")
                 now_ts = kernel.now()
                 state.update({
                     "status": "running", "heartbeat_at": now_ts, "updated_at": now_ts,
                     "cycles_this_run": cycle, "cycles_total": base_cycles + cycle,
                     "consecutive_errors": 0, "last_error": None,
                     "last_cycle": {"at": now_ts, "scan": _scan_summary(scan),
-                                   "sweep": _sweep_summary(sweep)},
+                                   "sweep": _sweep_summary(sweep), "executor": keepalive},
                 })
                 _save_state(conn, observer_id, state)
                 _touch_lock(lock_file)
                 _print_cycle(observer_id, cycle, scan, sweep, fmt)
+                if keepalive.get("spawned") and fmt != "json":
+                    print(f"[daemon:{observer_id}] 桌面执行器进程不在，已补拉 pid={keepalive['spawned']}（node={keepalive['node']}）",
+                          flush=True)
             except Exception as exc:  # 单轮异常不退出：回滚、记录、退避
                 conn.rollback()
                 err_text = f"{type(exc).__name__}: {exc}"

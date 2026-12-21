@@ -185,5 +185,94 @@ class ExecutorProvisionCase(unittest.TestCase):
         self.assertIn("桌面执行器：已就绪", out)
 
 
+    def test_autostart_enable_status_disable_in_isolated_location(self):
+        self.seed()
+        env = dict(self.env)
+        reg_path = f"Software\\ACC-Selftest-{os.getpid()}\\Run"
+        env["ACC_AUTOSTART_REG_PATH"] = reg_path
+        launcher = (self.home / ".config" / "autostart" / "acc-executor.desktop")
+        reg_sub = f"Software\\ACC-Selftest-{os.getpid()}"
+        try:
+            self.assertIn("登录自启：未开启", self.run_acc("executor", "autostart", "status", env=env))
+            out = self.run_acc("executor", "autostart", "enable", env=env)
+            self.assertIn("已开启登录自启", out)
+            self.assertIn("executor up --quiet", out)
+            self.assertIn("不会自动批准任何审批", out)
+
+            st = self.run_acc("executor", "autostart", "status", env=env)
+            self.assertIn("登录自启：已开启", st)
+            self.assertIn("executor up --quiet", st)
+            self.assertNotIn("注意：", st)
+
+            if os.name == "nt":
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ) as k:
+                    val, _t = winreg.QueryValueEx(k, "ACCExecutor")
+                self.assertIn("executor up --quiet", val)
+                self.assertTrue(val.startswith('"') and "python" in val.lower())
+            else:
+                self.assertTrue(launcher.exists())
+                self.assertIn("Exec=", launcher.read_text(encoding="utf-8"))
+            # executor status 也会显示登录自启状态
+            self.assertIn("登录自启：已开启", self.run_acc("executor", "status", env=env))
+
+            self.assertIn("已关闭登录自启", self.run_acc("executor", "autostart", "disable", env=env))
+            self.assertIn("登录自启：未开启", self.run_acc("executor", "autostart", "status", env=env))
+            self.assertIn("原本就未开启", self.run_acc("executor", "autostart", "disable", env=env))
+            if os.name != "nt":
+                self.assertFalse(launcher.exists())
+        finally:
+            if os.name == "nt":
+                import winreg
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_sub + "\\Run")
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_sub)
+                except OSError:
+                    pass
+
+    def test_executor_up_quiet_is_silent_even_on_failure(self):
+        # 空库：没有 Node / 没有批准，quiet 模式退出 0 且无输出，失败只写 executor-autostart.log
+        out = self.run_acc("executor", "up", "--quiet")
+        self.assertEqual(out.strip(), "")
+        log_file = self.home / ".acc" / "logs" / "executor-autostart.log"
+        self.assertTrue(log_file.exists(), "quiet 失败应写入 executor-autostart.log")
+        self.assertIn("找不到要授权的 Node", log_file.read_text(encoding="utf-8"))
+
+    def test_executor_keepalive_reasons_without_spawning(self):
+        script = (
+            "import json, acc;"
+            "conn = acc.connect();"
+            "print(json.dumps(acc._executor_keepalive(conn), ensure_ascii=False))"
+        )
+        # 未授权：不动
+        p = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True,
+                           encoding="utf-8", cwd=str(HERE))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout.strip().splitlines()[-1])["reason"], "not_enrolled")
+        # 已授权但开关关闭：不拉起
+        self.run_acc("node", "register", "--id", "sora", "--name", "Sora", "--platform", "windows")
+        self.run_acc("executor", "enroll", "--node", "sora", "--confirm-pc")
+        p = subprocess.run([sys.executable, "-c", script], env=self.env, capture_output=True, text=True,
+                           encoding="utf-8", cwd=str(HERE))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        info = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(info["reason"], "spawn_disabled")
+        self.assertIsNone(info["spawned"])
+        # 进程存活（pid 指向当前活着的进程）：不重复拉起
+        conn = sqlite3.connect(self.db)
+        conn.execute("INSERT INTO settings(key, value) VALUES('executor_serve_pid', ?)"
+                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(os.getpid()),))
+        conn.commit()
+        conn.close()
+        env_on = dict(self.env)
+        env_on["ACC_EXECUTOR_AUTOSPAWN"] = "1"
+        p = subprocess.run([sys.executable, "-c", script], env=env_on, capture_output=True, text=True,
+                           encoding="utf-8", cwd=str(HERE))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        info = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(info["reason"], "alive")
+        self.assertEqual(info["node"], "sora")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

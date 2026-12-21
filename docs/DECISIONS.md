@@ -388,6 +388,17 @@
 - 验证：`prototype/test_acc_executor_autoprovision.py` 7 例通过（就绪提示、会话批准自动登记+授权+事件、拒绝/非 user 不触发、开关关闭保留手工门、`executor up` 幂等与校验、已授权其他 Node 不切换、进程存活显示已就绪）；`test_acc.py` 33 例中除 `TestMobileApprovalBridge` teardown 的 Windows 临时库占用（HEAD 同样复现，属既有环境问题）外全部通过；`test_acc_control` 17 例等未受影响。2026-12-21 SORA 实测：在 `~/.acc/executor-venv` 安装 pywinauto 0.6.9 / Pillow 13 / pywin32 后，登记 Node sora、enroll、`executor serve` 后台运行，AP-2 下 `executor act --action desktop.screenshot` 产出 EX-1 截图（即梦网页真实桌面，已核验），随后另一端 `approval close AP-2`；`executor up` 重启 serve 为 pid 13996，`executor status` 显示“执行器进程：运行中 / 桌面依赖：就绪”。
 - 边界：自动拉起只在用户批准 `desktop.task` 或执行 `executor up` 时发生；PC 重启后执行器不会自启（可把 `acc executor up` 放进登录自启或 `acc daemon`，未包含在本增量）；新机器的桌面依赖仍需先 `pip install -r prototype/requirements-desktop.txt`（缺依赖时 status 明示）。
 
+### DEC-043：桌面执行器登录自启 + 值守守护每轮兜底保活（v1.4）
+- 状态：Accepted（2026-12-21）
+- 背景：DEC-042 让用户移动端确认即可完成执行器就绪，但 PC 重启或 `executor serve` 进程被杀后执行器不会自己恢复——用户要么再次触发审批，要么到 PC 手工 `executor up`，与“移动端确认、PC 零手工”的目标不一致。用户确认（“可以”）后把自启与兜底纳入 v1.4。
+- 决定：
+  1. 新增 `acc executor autostart enable|disable|status`：Windows 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ACCExecutor`，值数据为 `"<pythonw.exe>" "<acc.py>" executor up --quiet`（走 venv 的 `pythonw.exe`，登录时不弹控制台；`ACC_AUTOSTART_REG_PATH` 可覆盖注册表 path 供测试隔离）；POSIX 写 `~/.config/autostart/acc-executor.desktop`。`executor status` 增“登录自启”一行；开关操作写事件 `executor.autostart`。
+  2. 新增 `acc executor up --quiet`：不向 stdout/stderr 输出；失败不退出非零，而是把一行 `<ts> executor up 未执行：<msg>` 追加到 `~/.acc/logs/executor-autostart.log`。语义仍是幂等补齐：只对已授权 Node 拉起 serve，未授权静默跳过，绝不自动批准任何审批。
+  3. `acc_daemon.run_daemon` 每轮在 sweep 之后调用 `_executor_keepalive`：已 enroll、serve 不存活、Node 非 offline/disabled、未设 `ACC_EXECUTOR_AUTOSPAWN=0` 时补拉 serve，写事件 `executor.serve_started`（via=daemon-keepalive），并把 `{"node","spawned","reason"}` 写入心跳 `last_cycle.executor`；非 json 模式打印 `[daemon:<observer>] 桌面执行器进程不在，已补拉 pid=…（node=…）`。未 enroll 只返回 `reason=not_enrolled`，不自动 enroll。
+  4. 自启与兜底都只恢复宿主进程，不改变授权状态；撤销授权仍走 `acc executor revoke`。
+- 验证：`prototype/test_acc_executor_autoprovision.py` 10 例通过（新增 autostart 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason 与非拉起路径）；`test_acc_v1.py` 5 例通过。2026-12-21 SORA 实测：`executor autostart enable` 写入注册表并回读；停掉运行中的 serve（settings 残留已死 pid）后，以注册表原文命令（pythonw `acc.py executor up --quiet`）执行，1 秒内探活到新 pid，`executor status` 显示“运行中 / 桌面依赖：就绪 / 登录自启：已开启”，无失败日志。
+- 边界：自启项绑定当前仓库路径与 `~/.acc/executor-venv`，移动或删除仓库/venv 后需重新 `executor autostart enable`；真实重启登录依赖 Windows 对 `Run` 键的标准行为，本轮以“杀进程后执行注册表命令”模拟验证；daemon 兜底仅在 `acc daemon run` 运行期间生效。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
