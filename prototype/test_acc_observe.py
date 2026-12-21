@@ -207,6 +207,94 @@ class TestObserverAttemptLinkage(ObserverTestCase):
         self.assertIn("failure.detected", types)
 
 
+class TestObserverAutoHandoff(ObserverTestCase):
+    def _session_id(self, ref):
+        rows = self.acc_rows("SELECT id FROM sessions WHERE external_ref=? AND agent_id='workbuddy'", (ref,))
+        return rows[-1]["id"]
+
+    def _work_with_cancelled(self):
+        self.run_acc("agent", "add", "--id", "workbuddy", "--name", "WorkBuddy")
+        self.run_acc("work", "create", "--title", "自动接管工作项", "--reviewer", "doubao")
+        self.run_acc("session", "register", "--agent", "workbuddy", "--title", CANCELLED, "--ref", CANCELLED)
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", self._session_id(CANCELLED))
+
+    def test_prepares_draft_handoff_for_available_executor_and_is_idempotent(self):
+        self.run_acc("agent", "add", "--id", "workbuddy", "--name", "WorkBuddy")
+        self.run_acc("agent", "add", "--id", "workai", "--name", "WorkAI", "--role", "both")
+        self.run_acc("work", "create", "--title", "自动接管工作项", "--reviewer", "doubao")
+        self.run_acc("session", "register", "--agent", "workbuddy", "--title", CANCELLED, "--ref", CANCELLED)
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", self._session_id(CANCELLED))
+
+        # 先不开启开关：Attempt 照常失败，但不应产生交接包。
+        default_result = self.observe()
+        self.assertEqual(default_result["takeover_handoffs"], 0)
+        self.assertEqual(self.acc_rows("SELECT * FROM handoffs"), [])
+        failed = self.acc_rows("SELECT * FROM attempts WHERE work_id='W-1'")[0]
+        self.assertEqual(failed["status"], "failed")
+
+        first = self.observe("--auto-handoff")
+        self.assertEqual(first["takeover_handoffs"], 1)
+        cancelled = [s for s in first["sessions"] if s["external_session_id"] == CANCELLED][0]
+        self.assertEqual(cancelled["takeover_proposals"][0]["status"], "prepared")
+        handoffs = self.acc_rows("SELECT * FROM handoffs")
+        self.assertEqual(len(handoffs), 1)
+        h = handoffs[0]
+        self.assertEqual(h["status"], "draft")
+        self.assertEqual(h["work_id"], "W-1")
+        self.assertEqual(h["from_attempt"], failed["id"])
+        self.assertEqual(h["to_agent"], "workai")
+        payload = json.loads(h["payload"])
+        self.assertEqual(payload["source"]["observer_id"], "test-observer")
+        self.assertEqual(payload["source"]["external_session_id"], CANCELLED)
+        self.assertTrue(payload["from"]["failure"].startswith("other"))
+        self.assertEqual(payload["to"]["agent"], "workai")
+        self.assertIn("next_steps", payload)
+        self.assertIn("acceptance_checks", payload)
+        self.assertEqual(self.acc_rows("SELECT COUNT(*) AS n FROM work_items")[0]["n"], 1)
+        self.assertEqual(len(self.acc_rows("SELECT * FROM attempts WHERE work_id='W-1'")), 1)
+        self.assertEqual(self.acc_rows("SELECT status FROM work_items WHERE id='W-1'")[0]["status"], "blocked")
+
+        second = self.observe("--auto-handoff")
+        self.assertEqual(second["takeover_handoffs"], 0)
+        self.assertEqual(second["events_emitted"], 0)
+        self.assertEqual(len(self.acc_rows("SELECT * FROM handoffs")), 1)
+        takeover_events = self.acc_rows(
+            "SELECT * FROM events WHERE type='takeover.handoff_prepared'")
+        self.assertEqual(len(takeover_events), 1)
+
+    def test_records_unassigned_event_when_no_executor_candidate(self):
+        self._work_with_cancelled()
+        result = self.observe("--auto-handoff")
+        self.assertEqual(result["takeover_handoffs"], 0)
+        cancelled = [s for s in result["sessions"] if s["external_session_id"] == CANCELLED][0]
+        proposal = cancelled["takeover_proposals"][0]
+        self.assertEqual(proposal["status"], "unassigned")
+        self.assertEqual(proposal["reason"], "no_available_executor")
+        self.assertEqual(self.acc_rows("SELECT * FROM handoffs"), [])
+        events = self.acc_rows("SELECT * FROM events WHERE type='takeover.unassigned'")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(json.loads(events[0]["payload"])["source"], "adapter_observation")
+        second = self.observe("--auto-handoff")
+        self.assertEqual(second["events_emitted"], 0)
+        self.assertEqual(len(self.acc_rows("SELECT * FROM events WHERE type='takeover.unassigned'")), 1)
+
+    def test_skips_unavailable_quota_candidate(self):
+        self.run_acc("agent", "add", "--id", "workbuddy", "--name", "WorkBuddy")
+        self.run_acc("agent", "add", "--id", "workai", "--name", "WorkAI", "--role", "both")
+        self.run_acc("work", "create", "--title", "自动接管工作项", "--reviewer", "doubao")
+        self.run_acc("session", "register", "--agent", "workbuddy", "--title", CANCELLED, "--ref", CANCELLED)
+        self.run_acc("attempt", "start", "--work", "W-1", "--session", self._session_id(CANCELLED))
+        conn = sqlite3.connect(str(self.db))
+        conn.execute("UPDATE agents SET quota_state='exhausted' WHERE id='workai'")
+        conn.commit()
+        conn.close()
+        result = self.observe("--auto-handoff")
+        self.assertEqual(result["takeover_handoffs"], 0)
+        cancelled = [s for s in result["sessions"] if s["external_session_id"] == CANCELLED][0]
+        self.assertEqual(cancelled["takeover_proposals"][0]["status"], "unassigned")
+        self.assertEqual(self.acc_rows("SELECT * FROM handoffs"), [])
+
+
 class TestObserverReporting(ObserverTestCase):
     def test_list_and_status_report_zero_llm_calls(self):
         self.observe()

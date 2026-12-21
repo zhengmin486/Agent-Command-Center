@@ -311,6 +311,18 @@
 - 验证：`python prototype/test_acc_observe.py` 6 个用例通过（身份隔离、终止信号/ stale 分类、增量游标零字节零重复事件、三种 Attempt 联动、list/status 与 `llm_calls=0`）；`python prototype/test_acc.py` 33 tests OK / 1 skip。真实数据只读验证命令见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
 - 边界：不写 WorkBuddy 数据源、不调用模型、不误接当前投递任务；旧事件可能不在尾部，后续如需更早证据按终止状态/哈希补读，不全量重读；`automation_runs.thread_id` 不是 session id，不作为主信号。
 
+### DEC-036：v0.12 观察层自动接管提案（只生成 draft 交接包，不自动接管）
+- 状态：Accepted（2026-12-21；实现与 fixture 测试完成）
+- 背景：v0.11 观察层已能把 `needs_takeover` 映射为 Attempt `failed` + Work `blocked`，但后续交接仍需人工执行 `acc handoff prepare`；1.0 需要从“只观察”向“能接管”推进，同时不能绕过审批和 fence。
+- 决定：
+  1. `acc observe workbuddy` 增加可选 `--auto-handoff`（默认关闭，保持 v0.11 行为）；在 `needs_takeover` 联动 failed Attempt 后调用 `_propose_takeover`。
+  2. 候选执行者来自 `agents` 中 `role IN ('executor','both')` 且 `id != 失败 Agent`、`quota_state` 不在 `UNAVAILABLE_QUOTA` 的 Agent，按 id 确定性排序取第一个；不引入 LLM 评分。
+  3. 有候选时为该 Work 写入 `handoffs(status='draft', to_agent=候选)`，payload 复用 `handoff prepare` 结构（facts 来自已登记产物、self_reports 来自该 Attempt 的 `attempt.progress`、source 记录 observer_id/external_session_id/置信度/失败证据），并写 `takeover.handoff_prepared` 事件；同一个 `(work_id, from_attempt, to_agent)` 已存在交接包时复用不重复创建。
+  4. 无可用候选时不创建交接包，只写 `takeover.unassigned` 事件（含 excluded 原因），Work 保持 blocked，等待人工/后续策略处理。
+  5. 边界：观察层不自动创建 Work/Attempt、不自动 delivery/ack/resume/wake、不自动修改 WorkBuddy 数据源；开关后开启时也会为仍处于 blocked 且已有 failed Attempt 的 Work 补生成提案，重复扫描由既有 handoff 检查和事件 `dedupe_key` 保证幂等。
+- 验证：`python prototype/test_acc_observe.py` 9 个用例通过（新增 3 个：有候选生成 draft 且重复扫描零新事件/零新交接包、无候选降级为 `takeover.unassigned`、排除 quota 不可用候选）；`llm_calls` 仍恒为 0。
+- 边界：自动提案只是受控接管的第一步，交付与唤醒仍需显式操作/审批；候选选择尚未结合能力矩阵实时探测（payload 记录 handoff receive 能力状态，失败时仍按 unknown 处理）。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

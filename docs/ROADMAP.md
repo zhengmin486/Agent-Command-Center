@@ -2,6 +2,7 @@
 
 > 状态：初稿（2026-12-21 按 DEC-009～DEC-012、DEC-016～DEC-021、DEC-027、DEC-028 修订）。阶段以可验证能力为准，不预设日历日期。
 > 修订要点：按“协调系统 + Agent”两个方面同时入手；Phase 1 为一片纵向薄片（Codex CLI Managed 优先、豆包 CLI 待测、TRAE 降为 External-only → 精简接手包 → 续接），去掉“任务拆解”；并加入 DEC-018 的净收益/低开销约束与“首次有效修改成本”指标。
+> v0.12 增补（DEC-036）：`observe workbuddy --auto-handoff` 在观察到 `needs_takeover` 且联动失败 Attempt 后，自动选择可用执行者生成 `draft` 交接提案并写 `takeover.handoff_prepared` 事件；无候选时写 `takeover.unassigned`。默认关闭，不自动交付/唤醒/执行接管；重复扫描幂等。
 > v0.11 增补（DEC-035）：`acc observe workbuddy` 落地本地只读观察层——自动发现真实 WorkBuddy 会话、增量游标、规则分类（含 stale 不自动接管）、`dedupe_key` 幂等事件与已存在 running Attempt 的联动；零 LLM 调用、不写外部数据源。试验与边界见 `trials/v11-workbuddy-observer-2026-12-21/REPORT.md`。
 
 ## Phase 0：产品定义与架构验证
@@ -93,6 +94,7 @@
 
 目标：让系统能持续观察目标推进情况，并在异常时采取合适行动。
 
+- [x] v0.12 自动接管提案（DEC-036）：`observe workbuddy --auto-handoff` 在 `needs_takeover` 联动失败 Attempt 后生成 `draft` 交接包（无可用执行者则记录 `takeover.unassigned`），不自动交付/唤醒/执行接管，作为“从观察走向接管”的受控第一步。
 - [ ] 持久化运行循环（状态机 + 定时器 + 幂等 step）。
 - [ ] 无人值守巡检方案评估：优先“调度器 + 免费宿主 CLI 无头模式（`doubao -p`、`codex exec`）借脑”；默认不依赖付费 API，必要时可显式启用 v0.8 独立 API Agent 层（DEC-029，独立配置与预算限制仍待补）。
 - [ ] 停滞识别与异常分类（只信显式信号；V1 禁止纯时间阈值自动接管）。

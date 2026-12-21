@@ -4277,7 +4277,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.set_defaults(func=cmd_oauth_serve)
 
     # v0.11 本地只读观察层
-    po = sub.add_parser("observe", help="本地只读观察层（v0.11；不调用模型、不写外部数据源）").add_subparsers(dest="sub", required=True)
+    po = sub.add_parser("observe", help="本地只读观察层（v0.11/v0.12；不调用模型、不写外部数据源）").add_subparsers(dest="sub", required=True)
     x = po.add_parser("workbuddy", help="单轮/常驻扫描真实 WorkBuddy 本地会话（workbuddy-local-v1）")
     x.add_argument("--home", default=None, help="WorkBuddy 数据根目录（默认 ~/.workbuddy）")
     x.add_argument("--db", default=None, help="覆盖 SQLite 路径（默认 <home>/workbuddy.db）")
@@ -4292,6 +4292,7 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--active-seconds", type=int, default=120, help="active 会话 running 阈值（默认 120 秒）")
     x.add_argument("--max-sessions", type=int, default=200, help="单轮最多扫描会话数（默认 200）")
     x.add_argument("--max-tail-bytes", type=int, default=262144, help="JSONL 首轮尾部字节数（默认 256KB）")
+    x.add_argument("--auto-handoff", action="store_true", help="观察到 needs_takeover 时自动生成 draft 交接提案（默认关闭；不自动接管）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_observe_workbuddy)
     x = po.add_parser("list", help="查看已观察会话")

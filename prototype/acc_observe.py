@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""ACC v0.11 WorkBuddy 本地只读观察层（workbuddy-local-v1）。
+"""ACC v0.11/v0.12 WorkBuddy 本地只读观察层（workbuddy-local-v1）。
 
 只读取 WorkBuddy 本地 SQLite（mode=ro）与 projects/**/*.jsonl 的尾部/增量字节，
 不写 WorkBuddy 数据源、不调用模型、不把对话正文复制进 ACC。观察结果落 ACC 的
 observed_sessions / observer_cursors / observer_file_cursors / observer_scans，
 事件写 events 并用 dedupe_key 幂等；只有显式终止信号才联动 Attempt。
+v0.12 可选 `--auto-handoff`：观察到 needs_takeover 时只生成 draft 交接提案，
+不自动交付/唤醒/执行接管。
 """
 from __future__ import annotations
 
@@ -484,8 +486,179 @@ def _link_attempts(conn, session_id: str, classification: str, result: dict, ext
                   None, work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"])
         else:
             continue
-        linked.append({"attempt": a["id"], "classification": classification})
+        linked.append({"attempt": a["id"], "work_id": a["work_id"], "agent_id": a["agent_id"],
+                       "classification": classification, "failure_reason": result["failure_reason"]})
     return linked
+
+
+def _takeover_candidates(conn, failed_agent_id: str):
+    """返回可接手的执行者（确定性按 id 排序）和被排除的候选。"""
+    unavailable = set(getattr(kernel, "UNAVAILABLE_QUOTA", ("exhausted", "wait_for_reset", "disabled")))
+    rows = conn.execute(
+        "SELECT * FROM agents WHERE role IN ('executor','both') AND id != ? ORDER BY id",
+        (failed_agent_id,),
+    ).fetchall()
+    available, excluded = [], []
+    for r in rows:
+        state = r["quota_state"] or "unknown"
+        if state in unavailable:
+            excluded.append({"agent": r["id"], "reason": f"quota_state={state}"})
+        else:
+            available.append(r)
+    return available, excluded
+
+
+def _json_list(value) -> list:
+    try:
+        data = json.loads(value) if value else []
+    except (TypeError, json.JSONDecodeError):
+        data = []
+    return data if isinstance(data, list) else []
+
+
+def _propose_takeover(conn, *, observer_id: str, agent_id: str, external_id: str,
+                      acc_session_id: str, result: dict, linked: list) -> tuple[list, int]:
+    """needs_takeover 的失败 Attempt 后生成 draft 交接提案（不自动接管）。
+
+    有可用执行者时写入 handoffs(draft) + takeover.handoff_prepared 事件；
+    无候选时写 takeover.unassigned 事件。两种情况都按观察结果幂等。
+    若本次扫描前 Attempt 已被观察层标为 failed（例如先关闭开关、后开启），也会
+    对仍处于 blocked 的 Work 补生成提案，避免开关切换造成漏接。
+    """
+    proposals, emitted_total = [], 0
+    attempt_ids = [item["attempt"] for item in linked
+                   if item.get("classification") == "needs_takeover" and item.get("attempt")]
+    if not attempt_ids:
+        attempt_ids = [r["id"] for r in conn.execute(
+            "SELECT a.id FROM attempts a JOIN work_items w ON w.id=a.work_id"
+            " WHERE a.session_id=? AND a.status='failed' AND w.status='blocked'"
+            " ORDER BY a.rowid DESC LIMIT 3", (acc_session_id,)
+        ).fetchall()]
+    for attempt_id in dict.fromkeys(attempt_ids):
+        a = conn.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+        if a is None:
+            continue
+        w = conn.execute("SELECT * FROM work_items WHERE id=?", (a["work_id"],)).fetchone()
+        if w is None:
+            continue
+        candidates, excluded = _takeover_candidates(conn, a["agent_id"])
+        base_key = f"observe:takeover:{observer_id}:{agent_id}:{external_id}:{attempt_id}"
+        if not candidates:
+            payload = {
+                "status": "unassigned", "reason": "no_available_executor",
+                "work": w["id"], "attempt": attempt_id, "from_agent": a["agent_id"],
+                "failed_session": a["session_id"], "external_session_id": external_id,
+                "failure_reason": result["failure_reason"], "failure_detail": result["failure_detail"],
+                "excluded": excluded, "observer_id": observer_id,
+                "source": "adapter_observation", "auto": True,
+            }
+            emitted = _emit(conn, "takeover.unassigned", "adapter_observation", payload,
+                            base_key + ":unassigned", work_id=w["id"], attempt_id=attempt_id,
+                            agent_id=a["agent_id"])
+            emitted_total += emitted
+            proposals.append({"status": "unassigned", "reason": "no_available_executor",
+                              "work": w["id"], "attempt": attempt_id, "event_emitted": bool(emitted)})
+            continue
+
+        target = candidates[0]
+        existing = conn.execute(
+            "SELECT id FROM handoffs WHERE work_id=? AND from_attempt=? AND to_agent=? ORDER BY id LIMIT 1",
+            (w["id"], attempt_id, target["id"]),
+        ).fetchone()
+        if existing is not None:
+            proposals.append({"status": "existing", "handoff": existing["id"], "work": w["id"],
+                              "attempt": attempt_id, "to_agent": target["id"]})
+            continue
+
+        # 与 acc handoff prepare 保持同一 handoff payload 结构；观察层只做最小自动草稿。
+        arts = conn.execute("SELECT * FROM artifacts WHERE work_id=? ORDER BY id", (w["id"],)).fetchall()
+        facts = [{"kind": x["kind"], "locator": x["locator"], "description": x["description"],
+                  "attempt": x["attempt_id"], "verification": x["verification"] or "registered",
+                  "verified_by": x["verified_by"], "artifact_id": x["id"]} for x in arts]
+        reports = []
+        last_progress_next = None
+        for e in conn.execute(
+            "SELECT payload FROM events WHERE attempt_id=? AND type='attempt.progress' ORDER BY seq",
+            (attempt_id,),
+        ).fetchall():
+            pl = json.loads(e["payload"])
+            parts = []
+            if pl.get("done"):
+                parts.append(f"已完成：{pl['done']}")
+            if pl.get("next"):
+                parts.append(f"下一步：{pl['next']}")
+                last_progress_next = pl["next"]
+            if pl.get("blocked"):
+                parts.append(f"阻塞：{pl['blocked']}")
+            if pl.get("note"):
+                parts.append(pl["note"])
+            if parts:
+                reports.append("；".join(parts))
+        reason = a["note"] or result["failure_reason"] or "failed"
+        failure_detail = result["failure_detail"] or f"adapter observation: {external_id}"
+        next_steps = ["按“下一步动作 / 建议下一步”继续未完成部分。"]
+        next_action = last_progress_next
+        cap_state = "unknown"
+        try:
+            cap_state = kernel._import_v06("acc_continuity").get_capability(
+                conn, target["id"], "handoff", "receive"
+            ).get("state", "unknown")
+        except Exception:
+            pass
+        hid = kernel.next_id(conn, "handoffs", "H")
+        fence = conn.execute(
+            "SELECT COALESCE(MAX(fence),0) FROM attempts WHERE work_id=?", (w["id"],)
+        ).fetchone()[0] + 1
+        payload = {
+            "handoff_id": hid,
+            "work": {"id": w["id"], "title": w["title"], "goal": w["goal"], "acceptance": w["acceptance"]},
+            "from": {"agent": a["agent_id"], "attempt": a["id"], "session": a["session_id"],
+                     "failure": reason},
+            "to": {"agent": target["id"], "handoff_receive_capability": cap_state},
+            "fence": fence,
+            "entry_commit": None,
+            "next_action": next_action,
+            "verify_cmd": None,
+            "facts": facts,
+            "self_reports": reports,
+            "inferences": [
+                f"上一尝试 {a['id']} 由 {a['agent_id']} 执行，因 {reason} 失效；工作项当前状态为 blocked。",
+                "adapter observation: 外部会话被判定为 needs_takeover；未观察到 attempt.completed 事件。",
+            ],
+            "unknowns": ["本交接包由观察层自动生成草稿；接手前需核对上述产物的当前状态与完整性。"],
+            "next_steps": next_steps,
+            "do_not_redo": [],
+            "constraints": [],
+            "decisions": [],
+            "acceptance_checks": _json_list(w["acceptance_checks"]),
+            "files_to_read": [],
+            "source": {"observer_id": observer_id, "adapter": ADAPTER_ID,
+                       "external_session_id": external_id, "confidence": result["confidence"],
+                       "failure_reason": result["failure_reason"], "failure_detail": failure_detail},
+        }
+        ts = kernel.now()
+        conn.execute(
+            "INSERT INTO handoffs(id, work_id, from_attempt, to_agent, status, payload, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (hid, w["id"], attempt_id, target["id"], "draft",
+             json.dumps(payload, ensure_ascii=False, indent=2), ts, ts),
+        )
+        event_payload = {
+            "handoff": hid, "work": w["id"], "from_attempt": attempt_id, "to_agent": target["id"],
+            "fence": fence, "failure_reason": result["failure_reason"],
+            "failure_detail": failure_detail, "candidates": [c["id"] for c in candidates],
+            "excluded": excluded, "observer_id": observer_id, "external_session_id": external_id,
+            "source": "adapter_observation", "auto": True,
+        }
+        emitted = _emit(conn, "takeover.handoff_prepared", "adapter_observation", event_payload,
+                        base_key + f":prepared:{target['id']}", work_id=w["id"],
+                        attempt_id=attempt_id, agent_id=target["id"])
+        emitted_total += emitted
+        proposals.append({"status": "prepared", "handoff": hid, "work": w["id"],
+                          "attempt": attempt_id, "to_agent": target["id"],
+                          "candidates": [c["id"] for c in candidates],
+                          "event_emitted": bool(emitted)})
+    return proposals, emitted_total
 
 
 # --------------------------------------------------------------------------- #
@@ -494,7 +667,8 @@ def _link_attempts(conn, session_id: str, classification: str, result: dict, ext
 
 def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_dir: Path,
               observer_id: str, agent_id: str, since_hours: float, stale_seconds: int,
-              active_seconds: int, max_sessions: int, max_tail_bytes: int) -> dict:
+              active_seconds: int, max_sessions: int, max_tail_bytes: int,
+              auto_handoff: bool = False) -> dict:
     started = time.time()
     stats = {"sessions_scanned": 0, "sessions_changed": 0, "files_read": 0, "bytes_read": 0,
              "events_emitted": 0, "errors": 0, "llm_calls": 0}
@@ -610,12 +784,19 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
             if emitted:
                 stats["sessions_changed"] += 1
             linked = _link_attempts(conn, sess["id"], result["classification"], result, external_id)
+            takeover_proposals = []
+            if auto_handoff and result["classification"] == "needs_takeover":
+                takeover_proposals, takeover_events = _propose_takeover(
+                    conn, observer_id=observer_id, agent_id=agent_id, external_id=external_id,
+                    acc_session_id=sess["id"], result=result, linked=linked,
+                )
+                stats["events_emitted"] += takeover_events
             sessions_out.append({
                 "external_session_id": external_id, "acc_session": sess["id"],
                 "classification": result["classification"], "confidence": result["confidence"],
                 "external_status": cand["status"], "failure_reason": result["failure_reason"],
                 "stop_reason": state.get("last_stop_reason"), "bytes_read": bytes_read,
-                "linked_attempts": linked,
+                "linked_attempts": linked, "takeover_proposals": takeover_proposals,
             })
             if cand["activity_ts"]:
                 watermarks.append(cand["activity_ts"])
@@ -639,9 +820,12 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, db_path: Path, projects_d
          stats["events_emitted"], stats["errors"], 0, stats.get("note", "")),
     )
     conn.commit()
+    takeover_handoffs = sum(
+        1 for s in sessions_out for p in s.get("takeover_proposals", []) if p.get("status") == "prepared"
+    )
     return {"observer_id": observer_id, "adapter": ADAPTER_ID, "agent": agent_id,
             "data_source": str(db_path), "projects_dir": str(projects_dir),
-            "sessions": sessions_out, **stats}
+            "sessions": sessions_out, "takeover_handoffs": takeover_handoffs, **stats}
 
 
 # --------------------------------------------------------------------------- #
@@ -665,6 +849,7 @@ def cmd_observe_workbuddy(args):
                     agent_id=args.agent, since_hours=args.since_hours, stale_seconds=args.stale_seconds,
                     active_seconds=args.active_seconds, max_sessions=args.max_sessions,
                     max_tail_bytes=args.max_tail_bytes,
+                    auto_handoff=bool(getattr(args, "auto_handoff", False)),
                 )
                 _print_scan(result, args.format)
                 time.sleep(max(1, args.interval))
@@ -678,6 +863,7 @@ def cmd_observe_workbuddy(args):
         db_path=db_path, projects_dir=projects_dir, observer_id=observer_id, agent_id=args.agent,
         since_hours=args.since_hours, stale_seconds=args.stale_seconds, active_seconds=args.active_seconds,
         max_sessions=args.max_sessions, max_tail_bytes=args.max_tail_bytes,
+        auto_handoff=bool(getattr(args, "auto_handoff", False)),
     )
     _print_scan(result, args.format)
     conn.close()
@@ -690,6 +876,8 @@ def _print_scan(result: dict, fmt: str):
     print(f"观察适配器 {result['adapter']}：扫描 {result['sessions_scanned']} 个会话，变更 {result['sessions_changed']}，"
           f"读取 {result['files_read']} 文件 / {result['bytes_read']} 字节，事件 {result['events_emitted']}，"
           f"错误 {result['errors']}，LLM 调用 {result['llm_calls']}")
+    if result.get("takeover_handoffs"):
+        print(f"已生成 {result['takeover_handoffs']} 个 draft 交接提案（未自动交付或执行接管）。")
     for s in result["sessions"]:
         if "error" in s:
             print(f"  [error] {s.get('external_session_id') or '?'}：{s['error']}")
