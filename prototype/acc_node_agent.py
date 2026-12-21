@@ -291,7 +291,7 @@ def cmd_node_agent(args):
                 "capabilities": list(kernel.EXECUTOR_ACTIONS),
                 "meta": {
                     "platform": state.get("platform", ""),
-                    "version": "0.9",
+                    "version": kernel.ACC_VERSION,
                     "pc_confirmed": True,
                     "poll_interval_s": interval,
                 },

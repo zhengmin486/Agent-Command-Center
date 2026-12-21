@@ -53,6 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
+ACC_VERSION = "1.6"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -203,6 +204,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   decided_by TEXT,
   decided_at TEXT,
   decision_note TEXT,
+  proof_type TEXT,                         -- user_cli / mobile_link / chat_reported / agent_reviewer
+  proof_ref TEXT,                          -- 移动审批链接 token_id 等证据指针
   consumed_at TEXT,                        -- 被一次 wake 消费的时间（非任务级审批仍是一次性）
   consumed_by TEXT,                        -- 消费它的 wake id
   note TEXT,
@@ -432,6 +435,64 @@ CREATE TABLE IF NOT EXISTS model_calls (
   error TEXT                                -- 已脱敏；永不存 API Key
 );
 
+-- v1.5 宿主 Agent 真实 token/额度/成本采集（与独立 API 层 model_calls 分开）。
+-- 未知字段存 NULL、无记录的 Agent 汇总为 unknown，禁止用 0 冒充；dedupe_key 支持幂等采集。
+CREATE TABLE IF NOT EXISTS host_usage (
+  id TEXT PRIMARY KEY,                      -- HU-n
+  ts TEXT NOT NULL,                         -- 用量发生/记录时间（UTC ISO 8601）
+  agent_id TEXT NOT NULL,
+  work_id TEXT,
+  attempt_id TEXT,
+  session_id TEXT,
+  host TEXT,                                -- 宿主/产品标识（如 ZCode、WorkBuddy）
+  adapter TEXT,                             -- 采集适配器（如 zcode-local-v1、manual、zcode-app-server）
+  source TEXT NOT NULL,                     -- 数据来源（zcode.session_usage / manual / agent_reported ...）
+  model TEXT,
+  prompt_tokens INTEGER,                    -- NULL = 未知（不能用 0 冒充）
+  completion_tokens INTEGER,
+  total_tokens INTEGER,
+  cost_amount REAL,                         -- NULL = 未知
+  currency TEXT DEFAULT 'CNY',
+  cost_is_estimate INTEGER DEFAULT 0,       -- 1=估算/折算；0=宿主原值或未提供
+  confidence TEXT NOT NULL DEFAULT 'unknown',  -- verified / reported / estimated / unknown
+  evidence TEXT,                            -- JSON 证据（原始字段/命令/文件指针/响应摘要）
+  note TEXT,
+  dedupe_key TEXT,
+  created_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_host_usage_dedupe_key
+  ON host_usage(dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_host_usage_agent_ts ON host_usage(agent_id, ts);
+
+-- v1.6 接管后的受控接续派发（P0-2）：把已批准接管真正送到目标 Agent 并回写回执。
+-- mode: control（已验证 send_message 的非 UI 通道）/ wake_command（用户配置的唤醒桥）/ manual（无自动通道，人工桥接）
+-- status: planned（待审批/待派发）/ manual（需人工桥接）/ running / succeeded / failed / blocked（有通道但被门禁挡住）
+CREATE TABLE IF NOT EXISTS continuations (
+  id TEXT PRIMARY KEY,                      -- CT-n
+  handoff_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  to_agent TEXT NOT NULL,
+  from_attempt TEXT,
+  attempt_id TEXT,                          -- 接管后目标 Attempt（delivered 后回填）
+  session_id TEXT,                          -- ACC Session
+  approval_id TEXT,                         -- takeover.continue 一次性审批
+  mode TEXT NOT NULL,                       -- control / wake_command / manual
+  status TEXT NOT NULL,                     -- planned / manual / running / succeeded / failed / blocked
+  prompt TEXT,                              -- 派发给目标 Agent 的接续提示词
+  prompt_sha256 TEXT,
+  command TEXT,                             -- 命令/argv 摘要（提示词长文本以哈希替代）
+  gate TEXT,                                -- 阻塞门禁（auth_required / model_not_selected / quota_exhausted / ...）
+  failure_reason TEXT,
+  receipt TEXT,                             -- JSON 回执：ok/exit_code/duration_ms/result_session/detail 等
+  output TEXT,                              -- 截断输出（最多 500 字符）
+  created_at TEXT,
+  started_at TEXT,
+  ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_continuations_handoff ON continuations(handoff_id);
+CREATE INDEX IF NOT EXISTS idx_continuations_work ON continuations(work_id);
+CREATE INDEX IF NOT EXISTS idx_continuations_approval ON continuations(approval_id);
+
 -- 远程 MCP 的 OAuth 2.1 授权（v0.10）：不透明 token 只存 sha256 哈希；
 -- ChatGPT 固定映射到预置的 coordinator Agent，不因客户端注册自动获得权限。
 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -544,6 +605,10 @@ CREATE TABLE IF NOT EXISTS remote_audit (
   ok INTEGER,
   detail TEXT
 );
+CREATE TABLE IF NOT EXISTS id_counters (
+  table_name TEXT PRIMARY KEY,
+  value INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -611,6 +676,8 @@ def ensure_columns(conn: sqlite3.Connection):
         ],
         "approvals": [
             ("payload", "TEXT"),
+            ("proof_type", "TEXT"),
+            ("proof_ref", "TEXT"),
             ("consumed_at", "TEXT"),
             ("consumed_by", "TEXT"),
             ("task_closed_at", "TEXT"),
@@ -663,7 +730,25 @@ def connect() -> sqlite3.Connection:
 
 
 def next_id(conn: sqlite3.Connection, table: str, prefix: str) -> str:
-    n = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] + 1
+    """原子分配业务 ID（如 AP-1 / W-2）。
+
+    旧实现用 COUNT(*)+1，并发写库会拿到相同编号，删除后还会复用。这里改用
+    id_counters 计数表：首次从现有最大数字后缀初始化，之后在写事务内自增。
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table):
+        raise ValueError(f"非法表名：{table}")
+    row = conn.execute("SELECT value FROM id_counters WHERE table_name=?", (table,)).fetchone()
+    if row is None:
+        max_n = 0
+        for existing in conn.execute(f"SELECT id FROM {table}").fetchall():
+            m = re.search(r"(\d+)$", str(existing[0]))
+            if m:
+                max_n = max(max_n, int(m.group(1)))
+        conn.execute("INSERT OR IGNORE INTO id_counters(table_name,value) VALUES(?,?)", (table, max_n))
+    cur = conn.execute("UPDATE id_counters SET value=value+1 WHERE table_name=?", (table,))
+    if cur.rowcount != 1:
+        raise RuntimeError(f"无法分配 {table} 的下一个 ID")
+    n = conn.execute("SELECT value FROM id_counters WHERE table_name=?", (table,)).fetchone()[0]
     return f"{prefix}-{n}"
 
 
@@ -928,8 +1013,16 @@ def verify_approval_token(conn, token: str):
 
 
 def decide_approval(conn, ap_id: str, decision: str, by: str = "user", note: str = "",
-                    fingerprint: str = None, via: str = "cli", token_id: str = None):
-    """统一审批决定逻辑（CLI 与移动审批桥共用）；失败抛 ValueError。"""
+                    fingerprint: str = None, via: str = "cli", token_id: str = None,
+                    proof_type: str = None, proof_ref: str = None):
+    """统一审批决定逻辑（CLI 与移动审批桥共用）；失败抛 ValueError。
+
+    proof_type 区分用户来源证明强度，供审计与后续高风险策略使用：
+    - user_cli：本机 CLI 由 user 直接决定；
+    - mobile_link：移动审批链接（HMAC 签名 + 单次消费，token_id 记入 proof_ref）；
+    - chat_reported：宿主 Agent 转述用户文字回复（未独立验证来源，不能等同于强证明）；
+    - agent_reviewer：reviewer/both Agent 决定。
+    """
     if decision not in ("approve", "reject"):
         raise ValueError("decision 只能是 approve 或 reject。")
     expire_approvals(conn)
@@ -952,14 +1045,30 @@ def decide_approval(conn, ap_id: str, decision: str, by: str = "user", note: str
             raise ValueError(f"审批人 {by} 的角色为 {ag['role']}，不是 reviewer/both。")
         if ap["risk"] == "high":
             raise ValueError("高风险审批只能由 user（手机/本人）决定，Agent 不能代批。")
+    if not proof_type:
+        if via == "mobile" and token_id:
+            proof_type = "mobile_link"
+        elif via == "chat":
+            proof_type = "chat_reported"
+        elif by == "user":
+            proof_type = "user_cli"
+        else:
+            proof_type = "agent_reviewer"
+    if proof_ref is None:
+        proof_ref = token_id or ""
     status = "approved" if decision == "approve" else "rejected"
-    conn.execute(
-        "UPDATE approvals SET status=?, decided_by=?, decided_at=?, decision_note=? WHERE id=?",
-        (status, by, now(), note, ap["id"]),
+    cur = conn.execute(
+        "UPDATE approvals SET status=?, decided_by=?, decided_at=?, decision_note=?,"
+        " proof_type=?, proof_ref=? WHERE id=? AND status='pending'",
+        (status, by, now(), note, proof_type, proof_ref, ap["id"]),
     )
+    if cur.rowcount != 1:
+        current = conn.execute("SELECT status FROM approvals WHERE id=?", (ap["id"],)).fetchone()
+        raise ValueError(f"审批 {ap['id']} 已被并发处理为 {current['status'] if current else 'unknown'}，本次决定未生效。")
     log(conn, f"approval.{status}", by, work_id=ap["work_id"], attempt_id=ap["attempt_id"], agent_id=ap["agent_id"],
         payload={"approval": ap["id"], "decision": decision, "note": note, "fingerprint": ap["fingerprint"],
-                 "via": via, **({"token_id": token_id} if token_id else {})})
+                 "via": via, "proof_type": proof_type, **({"proof_ref": proof_ref} if proof_ref else {}),
+                 **({"token_id": token_id} if token_id else {})})
     return conn.execute("SELECT * FROM approvals WHERE id=?", (ap["id"],)).fetchone()
 
 
@@ -1870,6 +1979,10 @@ def cmd_approval_show(args):
         print(f"  note：{ap['note']}")
     if ap["decided_by"]:
         print(f"  decided_by：{ap['decided_by']}；decided_at：{ap['decided_at']}；decision_note：{ap['decision_note'] or ''}")
+        proof_type = ap["proof_type"] if "proof_type" in ap.keys() else None
+        proof_ref = ap["proof_ref"] if "proof_ref" in ap.keys() else None
+        if proof_type:
+            print(f"  proof_type：{proof_type}" + (f"；proof_ref：{proof_ref}" if proof_ref else ""))
     if ap["consumed_at"]:
         print(f"  consumed_at：{ap['consumed_at']}；consumed_by：{ap['consumed_by'] or '-'}（一次性批准已使用）")
     if ap["action"] == TASK_ACTION and ap["status"] == "approved" and not ap["task_closed_at"]:
@@ -2157,7 +2270,7 @@ def _render_approval_post(token: str, form: dict):
 
 
 class ApprovalBridgeHandler(BaseHTTPRequestHandler):
-    server_version = "ACC-MobileBridge/0.4"
+    server_version = f"ACC-MobileBridge/{ACC_VERSION}"
 
     def _send(self, status: int, body: bytes, content_type: str = "text/html; charset=utf-8"):
         self.send_response(status)
@@ -2174,7 +2287,7 @@ class ApprovalBridgeHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/health":
-            payload = json.dumps({"ok": True, "service": "acc-mobile-approval-bridge", "version": "0.4"}).encode("utf-8")
+            payload = json.dumps({"ok": True, "service": "acc-mobile-approval-bridge", "version": ACC_VERSION}).encode("utf-8")
             self._send(200, payload, "application/json; charset=utf-8")
             return
         if path.startswith("/approve/"):
@@ -3245,7 +3358,16 @@ def cmd_artifact_verify(args):
     conn = connect()
     art = get_row(conn, "artifacts", args.id, "Artifact")
     if args.by != "user":
-        get_row(conn, "agents", args.by, "验收 Agent")
+        # 核验人必须符合工作项 reviewer 规则，且不能是产物所属 Attempt 的执行 Agent。
+        w = get_row(conn, "work_items", art["work_id"], "工作项")
+        latest = _latest_attempt(conn, art["work_id"])
+        _validate_reviewer(conn, w, args.by, latest)
+        if art["attempt_id"]:
+            producer = conn.execute(
+                "SELECT agent_id FROM attempts WHERE id=?", (art["attempt_id"],)
+            ).fetchone()
+            if producer is not None and producer["agent_id"] == args.by:
+                die(f"核验人 {args.by} 不能同时是产物 {art['id']} 所属 Attempt {art['attempt_id']} 的执行 Agent（禁止自验）。")
     conn.execute(
         "UPDATE artifacts SET verification=?, verified_by=?, verified_at=?, verification_note=? WHERE id=?",
         (args.status, args.by, now(), args.note, art["id"]),
@@ -4156,6 +4278,22 @@ def cmd_metrics_report(args):
     _import_v06("acc_continuity").cmd_metrics_report(args)
 
 
+def cmd_usage_record(args):
+    _import_v06("acc_host_usage").cmd_usage_record(args)
+
+
+def cmd_usage_list(args):
+    _import_v06("acc_host_usage").cmd_usage_list(args)
+
+
+def cmd_usage_summary(args):
+    _import_v06("acc_host_usage").cmd_usage_summary(args)
+
+
+def cmd_usage_sync(args):
+    _import_v06("acc_host_usage").cmd_usage_sync(args)
+
+
 def cmd_continuity_report(args):
     _import_v06("acc_continuity").cmd_continuity_report(args)
 
@@ -4348,11 +4486,8 @@ def cmd_oauth_serve(args):
     acc_mcp_http.serve(host=args.host, port=args.port, public_url=args.public_url, dcr_enabled=not args.disable_dcr)
 
 
-ACC_VERSION = "1.4"
-
-
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="acc", description="ACC v1.4 — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护 + 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底）")
+    p = argparse.ArgumentParser(prog="acc", description=f"ACC v{ACC_VERSION} — 个人可用闭环版（工作连续性/失效转移内核 + 观察层自动提案与审批 + 已批准接管自动执行 + 跨天值守守护（支持多源只读观察）+ 静态工作台 + 首批 6 个 Agent 本地只读观察 + 非桌面 UI 控制通道 + 用户移动端确认即自动完成 PC 执行器授权 + 执行器登录自启与值守兜底）")
     p.add_argument("--version", action="version", version=f"ACC {ACC_VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -4643,6 +4778,41 @@ def build_parser() -> argparse.ArgumentParser:
     xm.add_argument("--format", default="text", choices=["text", "json"]); xm.set_defaults(func=cmd_metrics_sample)
     xm = x.add_parser("report"); xm.add_argument("--format", default="text", choices=["text", "json"]); xm.set_defaults(func=cmd_metrics_report)
 
+    # v1.5 宿主 Agent 真实 token/额度/成本采集（host_usage）
+    x = sub.add_parser("usage", help="宿主 Agent 真实 token/额度/成本记录与汇总（unknown 不按 0 计）").add_subparsers(dest="sub", required=True)
+    xr = x.add_parser("record", help="记录一条宿主用量（未知字段留空/存 NULL，不填 0）")
+    xr.add_argument("--agent", required=True)
+    xr.add_argument("--source", required=True, help="来源标识（如 zcode.session_usage / manual / agent_reported）")
+    xr.add_argument("--adapter", default="", help="采集适配器（如 zcode-local-v1 / zcode-app-server / manual）")
+    xr.add_argument("--host", default="", help="宿主/产品标识（如 ZCode / WorkBuddy）")
+    xr.add_argument("--work", default=None); xr.add_argument("--attempt", default=None); xr.add_argument("--session", default=None)
+    xr.add_argument("--model", default="")
+    xr.add_argument("--prompt-tokens", type=int, default=None)
+    xr.add_argument("--completion-tokens", type=int, default=None)
+    xr.add_argument("--total-tokens", type=int, default=None)
+    xr.add_argument("--cost", type=float, default=None, help="成本金额；未知时不要传 0")
+    xr.add_argument("--currency", default="CNY")
+    xr.add_argument("--cost-is-estimate", action="store_true", help="成本为估算/折算值（非宿主账单原值）")
+    xr.add_argument("--confidence", default="unknown", choices=["verified", "reported", "estimated", "unknown"])
+    xr.add_argument("--ts", default=None, help="用量发生/记录时间（ISO 8601；默认当前时间）")
+    xr.add_argument("--dedupe-key", default=None, help="幂等键；重复采集同一用量时跳过")
+    xr.add_argument("--evidence", default="", help="证据：JSON 字符串或说明文本")
+    xr.add_argument("--note", default="")
+    xr.add_argument("--format", default="text", choices=["text", "json"]); xr.set_defaults(func=cmd_usage_record)
+    xl = x.add_parser("list", help="列出宿主用量记录")
+    xl.add_argument("--agent", default=None); xl.add_argument("--work", default=None)
+    xl.add_argument("--limit", type=int, default=50)
+    xl.add_argument("--format", default="text", choices=["text", "json"]); xl.set_defaults(func=cmd_usage_list)
+    xs = x.add_parser("summary", help="按 Agent 汇总宿主用量（unknown 显式标出，不按 0 计）")
+    xs.add_argument("--agent", default=None)
+    xs.add_argument("--format", default="text", choices=["text", "json"]); xs.set_defaults(func=cmd_usage_summary)
+    xy = x.add_parser("sync", help="从宿主本地协议服务同步真实用量（当前支持 --agent zcode）")
+    xy.add_argument("--agent", required=True)
+    xy.add_argument("--install-dir", default=None)
+    xy.add_argument("--max-sessions", type=int, default=100)
+    xy.add_argument("--timeout", type=float, default=15.0)
+    xy.add_argument("--format", default="text", choices=["text", "json"]); xy.set_defaults(func=cmd_usage_sync)
+
     x = sub.add_parser("continuity", help="连续性报告（故障、交接、人工介入、耗时、验收证据；v0.7）").add_subparsers(dest="sub", required=True)
     xc = x.add_parser("report"); xc.add_argument("--work", required=True); xc.add_argument("--format", default="text", choices=["text", "json"])
     xc.set_defaults(func=cmd_continuity_report)
@@ -4800,24 +4970,49 @@ def build_parser() -> argparse.ArgumentParser:
     x = ptk.add_parser("request", help="为 draft 交接包发起 pending 接管审批（不改变状态）")
     x.add_argument("--handoff", required=True); x.add_argument("--risk", default="medium", choices=["low", "medium", "high"])
     x.add_argument("--ttl-minutes", type=int, default=30); x.add_argument("--note", default="")
+    x.add_argument("--with-continue", action="store_true",
+                   help="同时创建接管后的接续派发审批（takeover.continue；目标无自动通道时只登记 manual）")
+    x.add_argument("--continue-ttl-minutes", type=int, default=None,
+                   help="接续审批过期分钟数（默认同 --ttl-minutes）")
     x.set_defaults(func=cmd_takeover_request)
     x = ptk.add_parser("apply", help="凭已批准的接管审批创建接手 Attempt 并交付交接包")
     x.add_argument("--handoff", required=True); x.add_argument("--approval", required=True)
     x.add_argument("--session", default=None, help="指定接手 active Session（默认取目标 Agent 最近 active Session）")
+    x.add_argument("--continue-approval", default=None,
+                   help="交付后立即用该已批准的 takeover.continue 审批派发接续（v1.6）")
+    x.add_argument("--continue-timeout", type=float, default=300.0)
+    x.add_argument("--continue-cwd", default=None, help="控制通道/wake_command 的工作目录（可选）")
     x.set_defaults(func=cmd_takeover_apply)
-    x = ptk.add_parser("sweep", help="批量执行已由用户批准的接管审批（不创建/修改审批决定，幂等）")
+    x = ptk.add_parser("sweep", help="批量执行已由用户批准的接管审批，并派发已批准的接续（不创建/修改审批决定，幂等）")
     x.add_argument("--work", default=None); x.add_argument("--handoff", default=None)
     x.add_argument("--session", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
+    x.add_argument("--no-continue", dest="dispatch_continuations", action="store_false", default=True,
+                   help="只清扫 takeover.execute，不派发 takeover.continue")
+    x.add_argument("--continue-timeout", type=float, default=300.0)
+    x.add_argument("--continue-cwd", default=None)
     x.set_defaults(func=cmd_takeover_sweep)
+
+    # v1.6 接管后的接续派发（P0-2）
+    _import_v06("acc_continue").add_parser(sub)
 
     # v1.0 跨天值守守护（观察 -> 自动提案/请求审批 -> 自动执行已批准接管）
     pd = sub.add_parser("daemon", help="v1.0 跨天值守守护：周期观察 + 自动提案/请求审批 + 执行已批准接管").add_subparsers(dest="sub", required=True)
     def _add_observer_source_args(x):
+        x.add_argument("--source", action="append", default=None,
+                       choices=["workbuddy", "workbuddy-ai", "zcode", "qianwen", "all"],
+                       help="观察源，可重复；默认 workbuddy；all=四个可读源")
         x.add_argument("--home", default=None, help="WorkBuddy 数据根目录（默认 ~/.workbuddy）")
-        x.add_argument("--db", default=None, help="覆盖 SQLite 路径（默认 <home>/workbuddy.db）")
-        x.add_argument("--projects-dir", default=None, help="覆盖 projects 目录（默认 <home>/projects）")
-        x.add_argument("--observer-id", default=None, help="观察者/守护 ID（默认 workbuddy-local:<hostname>）")
-        x.add_argument("--agent", default="workbuddy", help="ACC Agent ID（默认 workbuddy）")
+        x.add_argument("--db", default=None, help="覆盖 WorkBuddy SQLite 路径（默认 <home>/workbuddy.db）")
+        x.add_argument("--projects-dir", default=None, help="覆盖 WorkBuddy projects 目录（默认 <home>/projects）")
+        x.add_argument("--workbuddy-ai-home", default=None, help="WorkBuddy AI 数据根目录（默认 ~/.workbuddy-ai）")
+        x.add_argument("--workbuddy-ai-db", default=None, help="覆盖 WorkBuddy AI SQLite 路径")
+        x.add_argument("--workbuddy-ai-projects-dir", default=None, help="覆盖 WorkBuddy AI projects 目录")
+        x.add_argument("--zcode-home", default=None, help="ZCode 数据根目录（默认 ~/.zcode）")
+        x.add_argument("--zcode-db", default=None, help="覆盖 ZCode SQLite 路径（默认 <home>/cli/db/db.sqlite）")
+        x.add_argument("--qianwen-home", default=None, help="千问数据根目录（默认 LOCALAPPDATA 下的 Qianwen 目录）")
+        x.add_argument("--qianwen-events-dir", default=None, help="只扫描指定千问 sessions 目录（调试用）")
+        x.add_argument("--observer-id", default=None, help="观察者/守护 ID（默认按单源或多源自动生成）")
+        x.add_argument("--agent", default=None, help="单源时覆盖 Agent ID；多源时仅覆盖 WorkBuddy 源的 Agent ID")
         x.add_argument("--since-hours", type=float, default=24)
         x.add_argument("--stale-seconds", type=int, default=900)
         x.add_argument("--active-seconds", type=int, default=120)
@@ -4831,7 +5026,10 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--request-approval", action=argparse.BooleanOptionalAction, default=True,
                    help="为 draft 交接提案自动创建 pending 接管审批（默认开启；需 auto-handoff）")
     x.add_argument("--auto-apply", action=argparse.BooleanOptionalAction, default=True,
-                   help="每轮执行用户已批准的 takeover.execute 审批（默认开启；绝不替用户批准）")
+                   help="每轮执行用户已批准的 takeover.execute 审批并派发已批准的 takeover.continue 接续（默认开启；绝不替用户批准）")
+    x.add_argument("--continue-timeout", type=float, default=300.0,
+                   help="每轮接续派发的外部调用超时秒数（默认 300）")
+    x.add_argument("--continue-cwd", default=None, help="接续派发的工作目录（可选）")
     x.add_argument("--max-cycles", type=int, default=0, help="最多执行轮数（0=无限；用于测试/一次性巡检）")
     x.add_argument("--once", action="store_true", help="只跑一轮（等价 --max-cycles 1）")
     x.add_argument("--lock-file", default=None, help="单实例锁文件（默认 <ACC_DB>.daemon-<observer>.lock）")

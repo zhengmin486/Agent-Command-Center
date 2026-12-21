@@ -138,3 +138,22 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 - `acc control plan`：只输出 argv/环境，不执行；`acc control send`：真正 spawn 并解析 `--output-format json`；`acc control cancel --pid`：终止自己拉起的进程树。
 - 门禁分类：`auth_required` / `model_not_selected` / `quota_exhausted` / `config_missing` / `timeout` / `agent_error`，与 `attempt diagnose` 的失效分类口径一致。
 - 边界：不代用户登录、不改外部应用配置与数据库、不做桌面 UI 自动化；桌面授权仍走 ACC approval + executor。
+
+## v1.5 控制通道逐项验证（方案 C，2026-12-22 本机非 live 实测）
+
+命令：`acc control verify --agent <id> [--live] [--format json]`。默认非 live 只做无模型调用探测；`--live` 才在临时工作目录执行一次最小 headless 调用，**只有真实成功才声明 `supported`**，被登录/模型/额度门禁挡住时保持 `unknown` 并保存门禁证据。验证结果写入 `adapter_capabilities`（`verified_by=acc control verify`）并记 `control.verified` 事件；`acc board` 新增“控制通道能力”表，`unknown`/`unsupported` 显式降级展示。v1.2 静态矩阵保留为历史探测；**当前状态以 `control verify` 结果为准**。
+
+| Agent | 验证方式 | start | resume | cancel | read_status | send_message | 说明 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| WorkBuddy 国内版（CLI 2.185.0） | 非 live：`--help` 参数检查 + 真实 `--acp` 进程启动并取消 | unknown | unknown | supported | unknown | unknown | `--help` 含 `-p/--print`、`--resume`、`stream-json`、`--output-format`；`-p` 受登录门限制未做 live；真实 `--acp` 进程存活 1s 后由 `cancel_pid` 终止 |
+| WorkBuddy AI 国际版（CLI 2.181.0） | 同上 | unknown | unknown | supported | unknown | unknown | 同上（独立 home/入口） |
+| ZCode（0.18.4） | 非 live：真实 `app-server --stdio` 的 `session/list` + `session/lifecycle/getState` + 取消进程 | unknown | unknown | supported | supported | unknown | 真实返回 1 个会话、`getState=unloaded`，app-server 进程被取消；`-p` 缺模型选择；`session/create` 仍需客户端应答反向请求 `session/requestRuntimePreferences` |
+| 千问桌面 | 非 live：`transport=none` | unsupported | unsupported | unsupported | unsupported | unsupported | 无公开非 UI 控制入口 |
+| 豆包桌面 | 同上 | unsupported | unsupported | unsupported | unsupported | unsupported | 无公开非 UI 控制入口 |
+| TRAE CN | 同上 | unsupported | unsupported | unsupported | unsupported | unsupported | 无公开非 UI 控制入口 |
+
+### 方案 C 结论与下一步
+
+- 目前只有 **cancel**（WorkBuddy 双版 + ZCode）与 **read_status**（ZCode，真实 app-server 只读响应）有非 live 真实证据；`start/resume/send_message` 仍为 `unknown`。v1.6 起 `takeover apply/sweep` 只在**用户另行批准 `takeover.continue`** 且目标 Agent 的 `session_control.send_message=supported`（或具备 `wake` 能力 + `wake_command`）时才会派发；否则登记 `manual` 或记 `blocked + manual_bridge`，不伪造自动接续成功（DEC-046）。
+- 要推进 `start/resume/send_message` 的 `supported` 判定，需要在用户明确授权下执行 `--live` 最小调用（可能消耗宿主额度）：WorkBuddy 双版需先一次性 `codebuddy login`；ZCode 需补齐 `session/create` 的反向请求应答或先选模型，并验证 `session/send` / `session/resume`。2026-12-22 本机 live verify 实测：WorkBuddy 国内版/国际版均因未登录返回 `auth_required`（`Authentication required. Please use /login command to sign in...`）；ZCode 返回 `model_not_selected`，真实会话 `sess_f7ed6659-88b5-4613-a191-292ef7027384`（workspace `毕设论文`，模型 GLM-5.4，provider `account:bigmodel-start-plan`）最后一次 turn 错误为「Start Plan 余额不足，请切换模型或订阅 Coding Plan。」；三者 `cancel=supported`，ZCode `read_status=supported`，`start/resume/send_message` 保持 `unknown`。
+- ZCode 真实用量：`acc usage sync --agent zcode` 已通过 app-server `session/usage` 只读同步 1 个真实会话，`totalTokens=2142335`（`confidence=reported`，`cost=null` 保持 unknown）；`session/usage` 同时提供 `modelRequestCount/modelErrorCount`，已写入 `host_usage.evidence`。

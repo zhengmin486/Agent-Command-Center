@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""ACC v1.0 跨天值守守护（跨平台、标准库、零 LLM 调用）。
+"""ACC 跨天值守守护（跨平台、标准库、零 LLM 调用）。
 
 职责：
-- 周期调用 `acc_observe.scan_once` 读取 WorkBuddy 本地会话（只读外部数据源）；
+- 按 `--source` 周期调用各只读观察器读取本地会话：WorkBuddy（默认）、
+  WorkBuddy AI、ZCode、千问，`--source all` 一次启用四个可读源；每个源使用
+  独立 observer_id（多源时为 `<base>:<source>`）与独立异常隔离；
 - 默认开启 `--auto-handoff` + `--request-approval`：发现 needs_takeover 时生成
   draft 交接提案，并自动创建 pending 接管审批（不替用户批准）；
-- 默认开启 `--auto-apply`：每轮扫描后调用 `acc_takeover.sweep_approved`，
-  只执行用户已经通过聊天/CLI 明确批准的接管审批（幂等，一次性消费）；
+- 默认开启 `--auto-apply`：每轮扫描后调用 `acc_takeover.sweep_approved`，只执行用户
+  已经通过聊天/CLI 明确批准的接管审批（幂等，一次性消费）；交付后仅当目标 Agent 有
+  已验证的 send_message 控制通道或用户配置的 wake_command 时，才派发已批准的
+  `takeover.continue` 接续（v1.6）；门禁阻塞/无通道时只写回 blocked/manual 回执；
 - 每轮兜底保活桌面执行器（v1.4）：`kernel._executor_keepalive` —— 已授权 Node
   且 `executor serve` 进程不在时补拉（不自动 enroll、不改授权状态）；
 - 单实例锁 + 每轮心跳写回 settings，供 `acc daemon status` 与工作台查看；
 - 单轮异常回滚并退避重试，不因一次外部数据源/IO 故障退出；支持 SIGINT/SIGTERM
   与 `--max-cycles` 优雅停止。
 
-安全边界：不批准审批、不修改审批决定、不执行唤醒命令、不写 WorkBuddy 数据源。
+安全边界：不批准审批、不修改审批决定、不写 WorkBuddy 数据源；wake_command 仅在用户已
+配置且对应 takeover.continue 审批已批准时才作为接续桥执行一次。
 """
 from __future__ import annotations
 
@@ -28,10 +33,138 @@ from pathlib import Path
 
 import acc as kernel
 import acc_observe
+import acc_observe_qianwen
+import acc_observe_zcode
 import acc_takeover
 
 STATE_PREFIX = "daemon:"
 DEFAULT_INTERVAL = 15.0
+READABLE_SOURCES = ("workbuddy", "workbuddy-ai", "zcode", "qianwen")
+SOURCE_DEFAULT_AGENT = {
+    "workbuddy": "workbuddy",
+    "workbuddy-ai": "workbuddy-ai",
+    "zcode": "zcode",
+    "qianwen": "qianwen",
+}
+SOURCE_ADAPTER = {
+    "workbuddy": "workbuddy-local-v1",
+    "workbuddy-ai": "workbuddy-ai-local-v1",
+    "zcode": "zcode-local-v1",
+    "qianwen": "qianwen-local-v1",
+}
+SOURCE_PRODUCT = {
+    "workbuddy": "WorkBuddy",
+    "workbuddy-ai": "WorkBuddy AI",
+    "zcode": "ZCode",
+    "qianwen": "千问",
+}
+SOURCE_LABEL = {
+    "workbuddy": "workbuddy-local",
+    "workbuddy-ai": "workbuddy-ai-local",
+    "zcode": "zcode-local",
+    "qianwen": "qianwen-local",
+}
+SCAN_KEYS = ("sessions_scanned", "sessions_changed", "files_read", "bytes_read", "events_emitted",
+             "errors", "llm_calls", "takeover_handoffs", "takeover_approvals_created",
+             "takeover_approvals_reused", "takeover_approvals_skipped")
+
+
+def _expand_sources(raw_sources) -> list[str]:
+    raw = list(raw_sources or ["workbuddy"])
+    expanded: list[str] = []
+    for source in raw:
+        if source == "all":
+            for item in READABLE_SOURCES:
+                if item not in expanded:
+                    expanded.append(item)
+        elif source in READABLE_SOURCES:
+            if source not in expanded:
+                expanded.append(source)
+        else:
+            raise ValueError(f"未知观察源：{source}；可选：{', '.join(READABLE_SOURCES)} 或 all")
+    return expanded or ["workbuddy"]
+
+
+def _source_configs(args, base_observer_id: str) -> list[dict]:
+    """把 daemon 参数解析成每个观察源的独立配置。"""
+    sources = _expand_sources(getattr(args, "source", None))
+    single = len(sources) == 1
+    explicit_agent = getattr(args, "agent", None)
+    configs: list[dict] = []
+    for source in sources:
+        observer_id = base_observer_id if single else f"{base_observer_id}:{source}"
+        if source in ("workbuddy", "workbuddy-ai"):
+            is_ai = source == "workbuddy-ai"
+            if is_ai:
+                home = Path(getattr(args, "workbuddy_ai_home", None) or "~/.workbuddy-ai").expanduser().resolve()
+                db_raw = getattr(args, "workbuddy_ai_db", None)
+                projects_raw = getattr(args, "workbuddy_ai_projects_dir", None)
+            else:
+                home = Path(getattr(args, "home", None) or "~/.workbuddy").expanduser().resolve()
+                db_raw = getattr(args, "db", None)
+                projects_raw = getattr(args, "projects_dir", None)
+            db_path = Path(db_raw).expanduser().resolve() if db_raw else home / "workbuddy.db"
+            projects_dir = Path(projects_raw).expanduser().resolve() if projects_raw else home / "projects"
+            if is_ai and single and explicit_agent == "workbuddy":
+                raise ValueError("workbuddy-ai 观察源不能使用 --agent workbuddy；请省略 --agent 或使用独立 ID。")
+            agent = explicit_agent if (source == "workbuddy" and explicit_agent) or (single and explicit_agent) else SOURCE_DEFAULT_AGENT[source]
+            configs.append({
+                "source": source, "observer_id": observer_id, "agent": agent,
+                "adapter": SOURCE_ADAPTER[source], "source_product": SOURCE_PRODUCT[source],
+                "display_name": SOURCE_PRODUCT[source], "data_source_label": SOURCE_LABEL[source],
+                "home": home, "db_path": db_path, "projects_dir": projects_dir,
+                "data_source": str(db_path),
+            })
+        elif source == "zcode":
+            home = Path(getattr(args, "zcode_home", None) or "~/.zcode").expanduser().resolve()
+            db_raw = getattr(args, "zcode_db", None)
+            db_path = Path(db_raw).expanduser().resolve() if db_raw else home / "cli" / "db" / "db.sqlite"
+            agent = explicit_agent if single and explicit_agent else SOURCE_DEFAULT_AGENT[source]
+            configs.append({
+                "source": source, "observer_id": observer_id, "agent": agent,
+                "adapter": SOURCE_ADAPTER[source], "data_source": str(db_path),
+                "home": home, "db_path": db_path,
+            })
+        elif source == "qianwen":
+            home_raw = getattr(args, "qianwen_home", None)
+            home = (Path(home_raw).expanduser().resolve() if home_raw
+                    else acc_observe_qianwen._default_home().expanduser().resolve())
+            events_raw = getattr(args, "qianwen_events_dir", None)
+            project_filter = Path(events_raw).expanduser().resolve() if events_raw else None
+            agent = explicit_agent if single and explicit_agent else SOURCE_DEFAULT_AGENT[source]
+            configs.append({
+                "source": source, "observer_id": observer_id, "agent": agent,
+                "adapter": SOURCE_ADAPTER[source], "data_source": str(home),
+                "home": home, "project_filter": project_filter,
+            })
+    return configs
+
+
+def _scan_source(conn, cfg: dict, args, *, auto_handoff: bool, request_approval: bool) -> dict:
+    common = {
+        "observer_id": cfg["observer_id"], "agent_id": cfg["agent"],
+        "since_hours": args.since_hours, "stale_seconds": args.stale_seconds,
+        "active_seconds": args.active_seconds, "max_sessions": args.max_sessions,
+        "auto_handoff": auto_handoff, "request_approval": request_approval,
+    }
+    source = cfg["source"]
+    if source in ("workbuddy", "workbuddy-ai"):
+        result = acc_observe.scan_once(
+            conn, home=cfg["home"], db_path=cfg["db_path"], projects_dir=cfg["projects_dir"],
+            max_tail_bytes=args.max_tail_bytes, adapter_id=cfg["adapter"],
+            source_product=cfg["source_product"], display_name=cfg["display_name"],
+            data_source_label=cfg["data_source_label"], **common,
+        )
+    elif source == "zcode":
+        result = acc_observe_zcode.scan_once(conn, db_path=cfg["db_path"], **common)
+    elif source == "qianwen":
+        result = acc_observe_qianwen.scan_once(
+            conn, home=cfg["home"], project_filter=cfg.get("project_filter"), **common,
+        )
+    else:
+        raise ValueError(f"不支持的观察源：{source}")
+    result["source"] = source
+    return result
 
 
 def _state_key(observer_id: str) -> str:
@@ -128,11 +261,46 @@ def _scan_summary(result: dict) -> dict:
             "failure_reason": s.get("failure_reason"),
             "takeover_proposals": proposals,
         })
-    keys = ("sessions_scanned", "sessions_changed", "files_read", "bytes_read", "events_emitted",
-            "errors", "llm_calls", "takeover_handoffs", "takeover_approvals_created",
-            "takeover_approvals_reused", "takeover_approvals_skipped")
+    keys = SCAN_KEYS
     out = {k: result.get(k, 0) for k in keys}
+    if result.get("source"):
+        out["source"] = result["source"]
+    if result.get("note"):
+        out["note"] = result["note"]
     out["sessions"] = sessions
+    return out
+
+
+def _aggregate_scan(source_records: list[dict]) -> dict:
+    out = {k: 0 for k in SCAN_KEYS}
+    sessions: list[dict] = []
+    sources: list[dict] = []
+    notes: list[str] = []
+    for rec in source_records:
+        summary = rec.get("scan") or {}
+        for key in SCAN_KEYS:
+            out[key] += int(summary.get(key, 0) or 0)
+        for item in summary.get("sessions", []):
+            row = dict(item)
+            row["source"] = rec.get("source")
+            sessions.append(row)
+        if summary.get("note"):
+            notes.append(f"{rec.get('source')}: {summary['note']}")
+        sources.append({
+            "source": rec.get("source"), "observer_id": rec.get("observer_id"),
+            "agent": rec.get("agent"), "adapter": rec.get("adapter"),
+            "data_source": rec.get("data_source"), "error": rec.get("error"),
+            "note": summary.get("note"),
+            "sessions_scanned": summary.get("sessions_scanned", 0),
+            "sessions_changed": summary.get("sessions_changed", 0),
+            "events_emitted": summary.get("events_emitted", 0),
+            "errors": summary.get("errors", 0),
+            "llm_calls": summary.get("llm_calls", 0),
+        })
+    out["sessions"] = sessions
+    out["sources"] = sources
+    if notes:
+        out["note"] = "；".join(notes)
     return out
 
 
@@ -145,32 +313,46 @@ def _sweep_summary(result: dict | None) -> dict | None:
         "skipped": result.get("skipped", 0),
         "expired_pending": result.get("expired_pending", 0),
         "details": result.get("details", []),
+        "continuations": result.get("continuations"),
     }
 
 
-def _print_cycle(observer_id: str, cycle: int, scan: dict, sweep: dict | None, fmt: str) -> None:
+def _print_cycle(observer_id: str, cycle: int, scan_summary: dict, sweep: dict | None, fmt: str) -> None:
     record = {"observer_id": observer_id, "cycle": cycle, "at": kernel.now(),
-              "scan": _scan_summary(scan), "sweep": _sweep_summary(sweep)}
+              "scan": scan_summary, "sweep": _sweep_summary(sweep)}
     if fmt == "json":
         print(json.dumps(record, ensure_ascii=False), flush=True)
         return
-    s = record["scan"]
+    s = scan_summary
     line = (f"[daemon:{observer_id}] cycle={cycle} scanned={s['sessions_scanned']} changed={s['sessions_changed']} "
             f"events={s['events_emitted']} errors={s['errors']} "
             f"approvals(created/reused/skipped)="
             f"{s['takeover_approvals_created']}/{s['takeover_approvals_reused']}/{s['takeover_approvals_skipped']}")
     if sweep is not None:
         line += f" takeover_applied={sweep['applied']} takeover_skipped={sweep['skipped']}"
+        c = sweep.get("continuations") or {}
+        if c.get("considered"):
+            line += (f" continue_dispatched={c.get('dispatched', 0)}"
+                     f"(ok={c.get('succeeded', 0)},blocked={c.get('blocked', 0)},failed={c.get('failed', 0)})"
+                     f" continue_skipped={c.get('skipped', 0)}")
     print(line, flush=True)
+    for src in s.get("sources", []):
+        if src.get("error"):
+            print(f"[daemon:{observer_id}] source={src['source']} 错误：{src['error']}", flush=True)
+        elif src.get("note"):
+            print(f"[daemon:{observer_id}] source={src['source']} 警告：{src['note']}", flush=True)
 
 
 def run_daemon(conn, args) -> int:
     """运行值守守护主循环；返回进程退出码（不调用 sys.exit）。"""
-    observer_id = args.observer_id or acc_observe._default_observer_id()
-    home = Path(args.home or os.path.expanduser("~/.workbuddy")).expanduser().resolve()
-    db_path = Path(args.db).expanduser().resolve() if args.db else home / "workbuddy.db"
-    projects_dir = (Path(args.projects_dir).expanduser().resolve() if args.projects_dir
-                    else home / "projects")
+    raw_sources = _expand_sources(getattr(args, "source", None))
+    if args.observer_id:
+        observer_id = args.observer_id
+    elif raw_sources == ["workbuddy"]:
+        observer_id = acc_observe._default_observer_id()
+    else:
+        observer_id = f"acc-daemon:{socket.gethostname()}"
+    configs = _source_configs(args, observer_id)
     auto_handoff = bool(getattr(args, "auto_handoff", True))
     request_approval = bool(getattr(args, "request_approval", True))
     auto_apply = bool(getattr(args, "auto_apply", True))
@@ -203,14 +385,17 @@ def run_daemon(conn, args) -> int:
     base_cycles = int(prev.get("cycles_total", prev.get("cycles", 0)) or 0)
     started_at = kernel.now()
     state = {
-        "observer_id": observer_id, "agent": args.agent, "pid": os.getpid(),
+        "observer_id": observer_id,
+        "agent": getattr(args, "agent", None) or ("workbuddy" if raw_sources == ["workbuddy"] else "multi"),
+        "pid": os.getpid(),
         "status": "starting", "started_at": started_at, "heartbeat_at": started_at,
         "stopped_at": None, "updated_at": started_at,
         "cycles_this_run": 0, "cycles_total": base_cycles,
         "consecutive_errors": 0, "last_error": None, "last_cycle": None,
         "lock_file": str(lock_file),
+        "sources": [c["source"] for c in configs],
         "options": {
-            "home": str(home), "db": str(db_path), "projects_dir": str(projects_dir),
+            "sources": [c["source"] for c in configs],
             "interval": interval, "max_cycles": max_cycles,
             "auto_handoff": auto_handoff, "request_approval": request_approval,
             "auto_apply": auto_apply, "since_hours": args.since_hours,
@@ -219,8 +404,9 @@ def run_daemon(conn, args) -> int:
     }
     try:
         _save_state(conn, observer_id, state)
-        kernel.log(conn, "daemon.started", "acc", agent_id=args.agent,
+        kernel.log(conn, "daemon.started", "acc", agent_id=state["agent"],
                    payload={"observer_id": observer_id, "pid": os.getpid(), "interval": interval,
+                            "sources": [c["source"] for c in configs],
                             "auto_handoff": auto_handoff, "request_approval": request_approval,
                             "auto_apply": auto_apply, "lock_file": str(lock_file)})
         conn.commit()
@@ -230,28 +416,45 @@ def run_daemon(conn, args) -> int:
                 break
             cycle += 1
             try:
-                scan = acc_observe.scan_once(
-                    conn, home=home, db_path=db_path, projects_dir=projects_dir,
-                    observer_id=observer_id, agent_id=args.agent,
-                    since_hours=args.since_hours, stale_seconds=args.stale_seconds,
-                    active_seconds=args.active_seconds, max_sessions=args.max_sessions,
-                    max_tail_bytes=args.max_tail_bytes,
-                    auto_handoff=auto_handoff, request_approval=request_approval,
-                )
-                sweep = acc_takeover.sweep_approved(conn) if auto_apply else None
+                source_records = []
+                for cfg in configs:
+                    try:
+                        scan = _scan_source(conn, cfg, args, auto_handoff=auto_handoff,
+                                            request_approval=request_approval)
+                        source_records.append({
+                            "source": cfg["source"], "observer_id": cfg["observer_id"],
+                            "agent": cfg["agent"], "adapter": cfg["adapter"],
+                            "data_source": cfg["data_source"], "scan": _scan_summary(scan),
+                        })
+                    except Exception as exc:
+                        conn.rollback()
+                        err_text = f"{type(exc).__name__}: {exc}"
+                        empty = {k: 0 for k in SCAN_KEYS}
+                        empty.update({"errors": 1, "sessions": [], "note": err_text})
+                        source_records.append({
+                            "source": cfg["source"], "observer_id": cfg["observer_id"],
+                            "agent": cfg["agent"], "adapter": cfg["adapter"],
+                            "data_source": cfg["data_source"], "error": err_text, "scan": empty,
+                        })
+                scan_summary = _aggregate_scan(source_records)
+                sweep = acc_takeover.sweep_approved(
+                    conn, continue_timeout=float(getattr(args, "continue_timeout", 300.0) or 300.0),
+                    continue_cwd=getattr(args, "continue_cwd", None),
+                ) if auto_apply else None
                 # 兜底：已授权过的桌面执行器进程若不在（PC 重启/进程被杀），补拉；未授权则不动
                 keepalive = kernel._executor_keepalive(conn, via="daemon-keepalive")
                 now_ts = kernel.now()
+                last_error = next((r["error"] for r in source_records if r.get("error")), None)
                 state.update({
                     "status": "running", "heartbeat_at": now_ts, "updated_at": now_ts,
                     "cycles_this_run": cycle, "cycles_total": base_cycles + cycle,
-                    "consecutive_errors": 0, "last_error": None,
-                    "last_cycle": {"at": now_ts, "scan": _scan_summary(scan),
+                    "consecutive_errors": 0, "last_error": last_error,
+                    "last_cycle": {"at": now_ts, "scan": scan_summary,
                                    "sweep": _sweep_summary(sweep), "executor": keepalive},
                 })
                 _save_state(conn, observer_id, state)
                 _touch_lock(lock_file)
-                _print_cycle(observer_id, cycle, scan, sweep, fmt)
+                _print_cycle(observer_id, cycle, scan_summary, sweep, fmt)
                 if keepalive.get("spawned") and fmt != "json":
                     print(f"[daemon:{observer_id}] 桌面执行器进程不在，已补拉 pid={keepalive['spawned']}（node={keepalive['node']}）",
                           flush=True)
@@ -268,7 +471,7 @@ def run_daemon(conn, args) -> int:
                 })
                 try:
                     _save_state(conn, observer_id, state)
-                    kernel.log(conn, "daemon.cycle_error", "acc", agent_id=args.agent,
+                    kernel.log(conn, "daemon.cycle_error", "acc", agent_id=state["agent"],
                                payload={"observer_id": observer_id, "cycle": cycle, "error": err_text})
                     conn.commit()
                 except Exception:
@@ -294,7 +497,7 @@ def run_daemon(conn, args) -> int:
                       "updated_at": stopped_ts})
         try:
             _save_state(conn, observer_id, state)
-            kernel.log(conn, "daemon.stopped", "acc", agent_id=args.agent,
+            kernel.log(conn, "daemon.stopped", "acc", agent_id=state["agent"],
                        payload={"observer_id": observer_id, "cycles_this_run": state.get("cycles_this_run", 0),
                                 "consecutive_errors": state.get("consecutive_errors", 0)})
             conn.commit()
@@ -370,10 +573,10 @@ def cmd_daemon_status(args):
                 print("没有守护进程状态记录。")
             else:
                 kernel.print_table(
-                    [[e.get("observer_id", ""), e.get("status", ""), e.get("pid", ""),
-                      e.get("cycles_total", 0), e.get("heartbeat_at") or "",
+                    [[e.get("observer_id", ""), e.get("status", ""), ",".join(e.get("sources") or []),
+                      e.get("pid", ""), e.get("cycles_total", 0), e.get("heartbeat_at") or "",
                       "STALE" if e.get("stale") else "", e.get("last_error") or ""] for e in entries],
-                    ["observer", "status", "pid", "cycles", "heartbeat", "stale", "last_error"],
+                    ["observer", "status", "sources", "pid", "cycles", "heartbeat", "stale", "last_error"],
                 )
     finally:
         conn.close()

@@ -399,6 +399,39 @@
 - 验证：`prototype/test_acc_executor_autoprovision.py` 10 例通过（新增 autostart 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason 与非拉起路径）；`test_acc_v1.py` 5 例通过。2026-12-21 SORA 实测：`executor autostart enable` 写入注册表并回读；停掉运行中的 serve（settings 残留已死 pid）后，以注册表原文命令（pythonw `acc.py executor up --quiet`）执行，1 秒内探活到新 pid，`executor status` 显示“运行中 / 桌面依赖：就绪 / 登录自启：已开启”，无失败日志。
 - 边界：自启项绑定当前仓库路径与 `~/.acc/executor-venv`，移动或删除仓库/venv 后需重新 `executor autostart enable`；真实重启登录依赖 Windows 对 `Run` 键的标准行为，本轮以“杀进程后执行注册表命令”模拟验证；daemon 兜底仅在 `acc daemon run` 运行期间生效。
 
+### DEC-044：会话文字回复即用户本人审批（不强制额外强证明）
+- 状态：Accepted（2026-12-22，用户确认：“会话回复批准就行，本质就是我在审批”）
+- 背景：独立审查报告 P1-1 指出 `approval reply` 由宿主 Agent 转述用户文字回复，缺少可验证来源证明；若强制要求移动审批链接/HMAC/设备签名，会改变现有“会话里直接回复批准”的主流程。
+- 决定：
+  1. 保持现有会话审批流程：用户在会话中明确回复「批准/拒绝」后，由宿主 Agent 调用 `acc approval reply` 记账，视为用户本人决定；不额外强制移动审批链接或强证明。
+  2. `approvals.proof_type/proof_ref` 仅作为审计元数据区分来源：`user_cli`（本机 CLI）、`mobile_link`（移动审批链接）、`chat_reported`（会话文字回复）、`agent_reviewer`（reviewer Agent）；不因 `chat_reported` 改变审批效力。
+  3. `approval reply` 仍只接受明确的批准/拒绝词；含糊回复报错、不替用户推断；`risk=high` 仍禁止 Agent 自行批准，必须由 user 决定。
+- 边界：该决定基于“宿主 Agent 如实转述用户原话”的信任假设；若后续面向多用户/不可信宿主环境，再评估强证明策略。
+- 验证：`prototype/test_acc_v15_hardening.py::ApprovalProofTypeTest` 验证三类决定的 `proof_type` 记录；`test_acc.TestChatApproval`、`TestMobileApprovalBridge` 回归通过。
+
+### DEC-045：接管自动接续先做控制能力验证（方案 C）；先建 host_usage 表
+- 状态：Accepted（2026-12-22，用户确认：“方案 C先建 host_usage 表”）
+- 背景：独立审查 P0-2 指出接管后不能保证目标 Agent 真正接续执行；P1-5 指出缺少宿主 Agent 真实 token/额度成本采集。用户选择先走方案 C（先把各 Agent 控制通道能力验证清楚，再决定哪些允许自动接续），并要求先落 `host_usage` 表。
+- 决定：
+  1. 接管后自动接续默认不启用：`takeover apply/sweep` 默认只交付交接包；先按方案 C 逐 Agent 验证 `start/resume/send_message/cancel/read_status` 的真实端到端能力并更新能力矩阵，再决定自动接续策略与审批边界。（2026-12-22 由 DEC-046 落地：仅在另有已批准 `takeover.continue` 审批且能力受支持时派发；未验证通道登记 manual/blocked 并走人工桥接。）
+  2. 新增 `host_usage` 表与 `prototype/acc_host_usage.py`：记录宿主 Agent 的 token、额度/成本、来源、适配器、置信度、证据与 `dedupe_key`；未知字段存 NULL、无记录 Agent 标 `unknown`，不按 0 计。
+  3. 新增 `acc usage record/list/summary/sync`，并在 `acc metrics report` 中输出 `host_usage` 汇总；具体宿主适配器（如 ZCode `session/usage`）后续复用 `record_usage()` 接入。
+  4. 已实现 `acc control verify --agent <id> [--live]`：默认非 live 做真实进程/协议探测（`--acp` 启动+取消、ZCode app-server `session/list`+`getState`），`--live` 才做临时目录最小调用且失败/门禁保持 `unknown`；结果写入 `adapter_capabilities` 并记 `control.verified`，`acc board` 增加控制通道能力表。
+  5. 已实现 `acc usage sync --agent zcode`：通过 app-server `session/usage` 只读同步真实累计 token，`dedupe_key` 幂等且累计值变化更新同一行；本机实测 1 个会话 `totalTokens=2142335`、`confidence=reported`、`cost=null`。
+- 验证：`prototype/test_acc_v15_hardening.py::HostUsageTest` 3 例通过；`prototype/test_acc_v15_control_verify.py` 8 例通过；`test_acc_control` 17 例通过；`test_acc.TestContinuity.test_metrics_sample_and_report_zero_model_calls` 通过。2026-12-22 本机临时库非 live 验证：WorkBuddy 双版 `cancel=supported`，ZCode `cancel/read_status=supported`，其余 `start/resume/send_message=unknown`、千问/豆包/TRAE `unsupported`。
+
+### DEC-046：接管续接由独立审批 `takeover.continue` 与能力门禁驱动（v1.6，解决 P0-2）
+- 状态：Accepted（2026-12-22，用户要求“尝试解决 P0-2”并确认落地；沿用“不代用户批准”边界）
+- 背景：WorkAI 独立审查 P0-2 指出 `takeover apply/sweep` 只交付交接包，不触发目标 Agent 接续；且 `acc control verify --live` 实测 WorkBuddy 双版被登录门禁挡住（`auth_required`）、ZCode 被模型/余额门禁挡住（`model_not_selected` / `quota_exhausted`），现阶段没有可直接声明 `send_message=supported` 的 Agent。
+- 决定：
+  1. 新增 `continuations` 表与 `prototype/acc_continue.py`，提供 `continue plan|request|list|show|sweep`；每条续接记录绑定 handoff/work/to_agent/from_attempt/attempt_id/session_id/approval_id/mode/status/prompt/prompt_sha256/command/gate/failure_reason/receipt/output。
+  2. 自动派发**必须另有独立的动作级审批 `takeover.continue`**（除已批准的 `takeover.execute` 外）：payload 绑定交接包 payload SHA256 与提示词 SHA256，一次性消费（`consumed_by=continue:<CT>`），冒烟测试与真实滥用都不能绕过；未代用户批准。
+  3. 派发模式按能力选择：`control`（`session_control.send_message=supported` 且 Agent 在 `CHANNEL_SPECS` 且入口可解析）→ `wake_command`（`wake` 能力 + 用户配置的 `wake_command`）→ 否则 `manual`（仅登记并打印人工桥接提示，不建审批、不假装派发）。`wake_command` 子进程经环境变量注入 `ACC_CONTINUATION_ID/APPROVAL_ID/HANDOFF_ID/WORK_ID/ATTEMPT_ID/TO_AGENT/SESSION_ID/PROMPT_FILE/PROMPT`，提示词临时文件在调用后删除。
+  4. 门禁诚实：控制通道返回 `auth_required/quota_exhausted/model_not_selected/config_missing` 时状态记 `blocked`、事件带 `action_required=manual_bridge` 并保存 masked 回执；成功记 `succeeded`；失败记 `failed`。不伪造成功、不代登录、不改外部应用配置/数据库。
+  5. 接线：`takeover request --with-continue` 同时发起两个审批；`takeover apply --continue-approval` 交付后立即派发；`takeover sweep`/`daemon run` 自动清扫已批准的续接；`board` 新增“接管续接派发”表与计数。
+- 边界：当前首批 6 个 Agent 未有 `send_message=supported` 的真实证据，真实环境默认落在 manual/blocked；要启用自动接续仍需用户明确授权完成一次 `--live` 验证（含一次性登录/模型选择）。本轮验证均为单元/端到端夹具（6 例通过）与既有 68 + 9 例回归通过；真实 Agent 端到端仍未执行。
+- 验证：`prototype/test_acc_v16_continue.py` 6 例通过；`test_acc_takeover`/`test_acc_v14_takeover_e2e`/`test_acc_v14_auto_approval_edges`/`test_acc_control`/`test_acc_v15_control_verify`/`test_acc_v15_hardening`/`test_acc_observe` 68 例通过；`test_acc_v1` 9 例通过。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

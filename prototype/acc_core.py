@@ -339,7 +339,7 @@ class AuthError(Exception):
 
 
 class CoreHandler(BaseHTTPRequestHandler):
-    server_version = "ACC-Core/0.9"
+    server_version = f"ACC-Core/{kernel.ACC_VERSION}"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -403,7 +403,7 @@ class CoreHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/v1/health":
-                self._send_json(200, {"ok": True, "service": "acc-core", "version": "0.9", "time": kernel.now()})
+                self._send_json(200, {"ok": True, "service": "acc-core", "version": kernel.ACC_VERSION, "time": kernel.now()})
                 return
             if path == "/v1/node/me":
                 conn = kernel.connect()

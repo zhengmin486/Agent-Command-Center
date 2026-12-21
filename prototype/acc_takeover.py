@@ -2,13 +2,16 @@
 """ACC v0.13/v0.14 受控接管执行（审批门 + 新接手 Attempt + 交付 draft 交接包）。
 
 设计边界：
-- `takeover request` 只创建 pending 审批，不改变 Work/Attempt/Handoff 状态。
+- `takeover request` 只创建 pending 审批，不改变 Work/Attempt/Handoff 状态；
+  `--with-continue` 会额外创建一条 pending 的 `takeover.continue` 接续派发审批（v1.6）。
 - `takeover apply` 必须拿到已批准、未过期、未消费且绑定同一交接包内容的审批；
   校验通过后才创建（或复用目标 Agent 的）running Attempt，并把 draft 交接包
-  投递为 delivered，同时一次性消费审批。
+  投递为 delivered，同时一次性消费审批；`--continue-approval` 会在交付后立即派发接续。
 - v0.14 `request_takeover` 可由观察层 `observe --auto-handoff --request-approval`
   复用：同一交接包内容只自动发起一次审批；用户拒绝/过期后不自动重试。
-- 不执行唤醒命令、不调用外部 Agent、不修改外部产品数据源。
+- v1.6 `sweep_approved` 交付后默认调用 `acc_continue.sweep_continuations`：只在目标
+  Agent 有已验证 send_message 通道或用户配置了 wake_command 时真正派发，否则记录
+  manual/blocked 并回写回执；不修改外部产品数据源。
 """
 from __future__ import annotations
 
@@ -149,6 +152,27 @@ def cmd_takeover_request(args):
             print(f"接管审批已存在：{r['approval_id']}（handoff={r['handoff']}，目标={r['to_agent']}，"
                   f"状态={r['approval_status']}）")
             print(f"  fingerprint={r['fingerprint']}；过期时间={r['expires_at']}")
+        if getattr(args, "with_continue", False):
+            import acc_continue
+            try:
+                c = acc_continue.create_continuation(
+                    conn, args.handoff, risk=args.risk,
+                    ttl_minutes=getattr(args, "continue_ttl_minutes", None) or args.ttl_minutes,
+                    note=args.note, requested_by="acc", actor="acc", source="cli", auto=False,
+                )
+            except ValueError as e:
+                print(f"  续接派发计划未创建：{e}")
+            else:
+                if c["outcome"] == "created":
+                    print(f"  已同时创建接续派发审批 {c['approval_id']}（[pending] {acc_continue.ACTION}，"
+                          f"mode={c['mode']}，计划={c['continuation_id']}）")
+                    print(f"    fingerprint={c['fingerprint']}；过期时间={c['expires_at']}")
+                    print(f"    同样用 acc approval ask/reply 批准；批准后：acc takeover apply --handoff "
+                          f"{r['handoff']} --approval {r['approval_id']} --continue-approval {c['approval_id']}")
+                elif c["outcome"] == "manual_required":
+                    print(f"  已登记续接计划 {c['continuation_id']}，但目标 Agent 无自动派发通道：{c['gate']}")
+                else:
+                    print(f"  续接计划已存在：{c.get('continuation_id', '-')}（状态={c.get('status', '-')}）")
     finally:
         conn.close()
 
@@ -202,6 +226,17 @@ def apply_takeover(conn, handoff_id: str, approval_id: str, session_id: str | No
         ag = _row_or_error(conn, "agents", h["to_agent"], "目标 Agent")
         if ag["quota_state"] in kernel.UNAVAILABLE_QUOTA:
             raise ValueError(f"目标 Agent {ag['id']} 当前 quota_state={ag['quota_state']}，不能执行接管。")
+
+        # 先原子占住审批，再创建/复用 Attempt；后续任一步失败都会整体回滚。
+        claim_ts = kernel.now()
+        claim_by = f"takeover:{h['id']}:claim"
+        claimed = conn.execute(
+            "UPDATE approvals SET consumed_at=?, consumed_by=?"
+            " WHERE id=? AND status='approved' AND consumed_at IS NULL",
+            (claim_ts, claim_by, ap["id"]),
+        )
+        if claimed.rowcount != 1:
+            raise ValueError(f"审批 {ap['id']} 已被并发消费，不能重复执行接管。")
 
         running = conn.execute(
             "SELECT * FROM attempts WHERE work_id=? AND status='running' ORDER BY id", (w["id"],)
@@ -278,11 +313,14 @@ def apply_takeover(conn, handoff_id: str, approval_id: str, session_id: str | No
 
 
 def sweep_approved(conn, *, work_id: str | None = None, handoff_id: str | None = None,
-                   session_id: str | None = None) -> dict:
-    """批量执行已由用户批准的接管审批（一次清扫，幂等）。
+                   session_id: str | None = None, dispatch_continuations: bool = True,
+                   continue_timeout: float = 300.0, continue_cwd: str | None = None) -> dict:
+    """批量执行已由用户批准的接管审批（一次清扫，幂等），随后派发已批准的接续。
 
     - 只处理 status='approved' 且未被消费的 takeover.execute 审批；绝不创建或修改审批决定。
     - 单条失败只记入 skipped，不影响其他接管；过期/失配审批不会被消费。
+    - v1.6：交付完成后调用 acc_continue.sweep_continuations（只处理已批准的
+      takeover.continue；没有接续审批时为空操作）。
     """
     expired = kernel.expire_approvals(conn)
     conn.commit()
@@ -320,7 +358,28 @@ def sweep_approved(conn, *, work_id: str | None = None, handoff_id: str | None =
                                       "handoff": hid, "work": ap["work_id"],
                                       "to_agent": ap["agent_id"],
                                       "reason": f"{type(exc).__name__}: {exc}"})
+    if dispatch_continuations:
+        import acc_continue
+        result["continuations"] = acc_continue.sweep_continuations(
+            conn, work_id=work_id, handoff_id=handoff_id, session_id=session_id,
+            timeout=continue_timeout, cwd=continue_cwd,
+        )
     return result
+
+
+def _print_continuation_result(d) -> None:
+    if d is None:
+        return
+    if d["outcome"] == "dispatched":
+        extra = f"gate={d['gate']}" if d.get("gate") else f"failure={d.get('failure_reason') or '-'}"
+        print(f"续接已派发 {d['continuation_id']} → {d['to_agent']} / {d['attempt']}："
+              f"[{d['status']}]（{d['mode']}，{extra}）")
+        if d.get("output"):
+            print(f"  回执输出：{d['output'][:300]}")
+        if d.get("action_required") == "manual_bridge":
+            print(f"  需要人工桥接：acc resume --work {d['work']}，并由 {d['to_agent']} 执行 acc handoff ack。")
+    else:
+        print(f"续接派发未完成：{d.get('reason') or d.get('outcome')}")
 
 
 def cmd_takeover_apply(args):
@@ -338,17 +397,51 @@ def cmd_takeover_apply(args):
         print(f"  下一步（接手方）：acc resume --work {r['work']}；{r['to_agent']} 确认接手："
               f"acc handoff ack --id {r['handoff']} --attempt {r['to_attempt']} --fence {r['fence']} "
               f"--note \"...\"")
+        continue_approval = getattr(args, "continue_approval", None)
+        if continue_approval:
+            import acc_continue
+            ct = conn.execute(
+                "SELECT * FROM continuations WHERE approval_id=? ORDER BY id DESC LIMIT 1",
+                (continue_approval,),
+            ).fetchone()
+            if ct is None:
+                print(f"  续接派发失败：审批 {continue_approval} 没有对应的续接计划，请先 acc continue request --handoff {r['handoff']}。")
+            else:
+                try:
+                    d = acc_continue.dispatch_continuation(
+                        conn, ct["id"], timeout=getattr(args, "continue_timeout", 300.0),
+                        cwd=getattr(args, "continue_cwd", None),
+                    )
+                except ValueError as exc:
+                    conn.rollback()
+                    print(f"  续接派发失败：{exc}")
+                else:
+                    _print_continuation_result(d)
+        else:
+            ct = conn.execute(
+                "SELECT * FROM continuations WHERE handoff_id=? ORDER BY id DESC LIMIT 1", (r["handoff"],)
+            ).fetchone()
+            if ct is not None:
+                print(f"  续接计划 {ct['id']}：mode={ct['mode']}，status={ct['status']}，"
+                      f"approval={ct['approval_id'] or '-'}；批准后执行：acc continue sweep --handoff {r['handoff']}")
+            else:
+                print(f"  如需自动续接：acc continue request --handoff {r['handoff']}（会按能力选择控制通道/wake_command，"
+                      "都没有则提示人工桥接）。")
         if r["has_wake_command"]:
-            print(f"  如需唤醒 {r['to_agent']}：使用独立审批 acc wake --agent {r['to_agent']} "
-                  f"--work {r['work']} --approval <wake-AP> --execute（本命令不执行唤醒）。")
+            print(f"  也可使用手动唤醒：acc wake --agent {r['to_agent']} --work {r['work']} "
+                  f"--approval <wake-AP> --execute。")
     finally:
         conn.close()
 
 
 def cmd_takeover_sweep(args):
     conn = kernel.connect()
+    dispatch_continue = getattr(args, "dispatch_continuations", True)
     try:
-        r = sweep_approved(conn, work_id=args.work, handoff_id=args.handoff, session_id=args.session)
+        r = sweep_approved(conn, work_id=args.work, handoff_id=args.handoff, session_id=args.session,
+                           dispatch_continuations=dispatch_continue,
+                           continue_timeout=getattr(args, "continue_timeout", 300.0),
+                           continue_cwd=getattr(args, "continue_cwd", None))
         if args.format == "json":
             print(json.dumps(r, ensure_ascii=False, indent=2))
             return
@@ -360,5 +453,11 @@ def cmd_takeover_sweep(args):
                       f"（{'新建 Attempt' if d['created_attempt'] else '复用 running Attempt'}）")
             else:
                 print(f"  [skipped] {d.get('approval_id')} / {d.get('handoff')}：{d.get('reason')}")
+        c = r.get("continuations")
+        if c and (c["considered"] or c["dispatched"] or c["skipped"]):
+            print(f"续接清扫：检查已批准续接审批 {c['considered']} 个，派发 {c['dispatched']} 个"
+                  f"（成功 {c['succeeded']}，门禁阻塞 {c['blocked']}，失败 {c['failed']}），跳过 {c['skipped']} 个。")
+            for d in c["details"]:
+                _print_continuation_result(d)
     finally:
         conn.close()

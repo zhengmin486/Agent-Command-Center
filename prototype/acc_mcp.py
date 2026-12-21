@@ -30,7 +30,11 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 HERE = Path(__file__).resolve().parent
-ACC_PY = Path(__file__).resolve().parent / "acc.py"
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import acc as kernel  # noqa: E402
+
+ACC_PY = HERE / "acc.py"
 MAX_OUTPUT = 12000
 
 mcp = MCPServer(
@@ -42,7 +46,7 @@ mcp = MCPServer(
         "approval_decide 只有 user 或合格 reviewer 才能做，且高风险只能由 user 决定。"
         "wake 默认只生成计划；execute 需要已批准且未消费的 approval，并受能力、节点、配额约束。"
     ),
-    version="0.3.0",
+    version=kernel.ACC_VERSION,
 )
 
 

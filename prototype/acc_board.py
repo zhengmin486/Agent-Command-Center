@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACC v1.0 基础工作台：单文件 HTML / JSON 快照（零外部依赖、无 CDN/JS）。
+"""ACC 基础工作台：单文件 HTML / JSON 快照（零外部依赖、无 CDN/JS）。
 
 展示：工作项（目标/验收/Attempt/Handoff/Approval/Artifact）、Agent 与 Session、
 观察层会话、值守守护状态、最近事件。只读生成，不修改数据库。
@@ -58,12 +58,56 @@ def build_dashboard(conn, *, work_id: str | None = None, limit: int = 20) -> dic
     agents = _rows(conn, "SELECT id, name, plan, role, formats, capabilities, quota_state, node_id,"
                          " quota_reset_at, wake_command IS NOT NULL AND wake_command != '' AS has_wake_cmd"
                          " FROM agents ORDER BY id")
+    control_rows = _rows(conn, "SELECT agent_id, capability, state, evidence, verified_by, verified_at, note"
+                               " FROM adapter_capabilities WHERE layer='session_control'"
+                               " ORDER BY agent_id, capability")
+    control_by_agent: dict[str, dict] = {}
+    for r in control_rows:
+        control_by_agent.setdefault(r["agent_id"], {})[r["capability"]] = r
+    control = []
+    control_caps = ("start", "resume", "cancel", "read_status", "send_message")
+    for aid in sorted({a["id"] for a in agents} | set(control_by_agent)):
+        caps = control_by_agent.get(aid, {})
+        control.append({
+            "agent_id": aid,
+            "capabilities": {c: (caps.get(c) or {}).get("state", "unknown") for c in control_caps},
+            "notes": {c: (caps.get(c) or {}).get("note", "") for c in control_caps},
+            "evidence": {c: (caps.get(c) or {}).get("evidence", "") for c in control_caps},
+            "verified_by": sorted({(caps.get(c) or {}).get("verified_by", "") for c in caps
+                                   if (caps.get(c) or {}).get("verified_by")}),
+            "verified_at": max([(caps.get(c) or {}).get("verified_at") or "" for c in caps] or [""]) or None,
+        })
     sessions = _rows(conn, "SELECT id, agent_id, title, external_ref, managed_by, status,"
                            " source_product, observed_classification, last_seen_at"
                            " FROM sessions ORDER BY rowid DESC LIMIT ?", (limit,))
     observed = _rows(conn, "SELECT observer_id, agent_id, external_session_id, classification, confidence,"
                            " external_status, failure_reason, last_seen_at, updated_at"
                            " FROM observed_sessions ORDER BY updated_at DESC LIMIT ?", (limit,))
+    cont_sql = ("SELECT id, handoff_id, work_id, to_agent, attempt_id, session_id, approval_id, mode,"
+                " status, gate, failure_reason, receipt, output, created_at, started_at, ended_at"
+                " FROM continuations")
+    if work_id:
+        cont_total = conn.execute("SELECT COUNT(*) FROM continuations WHERE work_id=?", (work_id,)).fetchone()[0]
+        cont_rows = _rows(conn, cont_sql + " WHERE work_id=? ORDER BY id DESC LIMIT ?", (work_id, limit))
+    else:
+        cont_total = conn.execute("SELECT COUNT(*) FROM continuations").fetchone()[0]
+        cont_rows = _rows(conn, cont_sql + " ORDER BY id DESC LIMIT ?", (limit,))
+    continuations = []
+    for c in cont_rows:
+        d = dict(c)
+        receipt = {}
+        if d.get("receipt"):
+            try:
+                receipt = json.loads(d["receipt"]) or {}
+            except (TypeError, ValueError):
+                receipt = {}
+        d["receipt"] = receipt
+        d["receipt_summary"] = _short(" ".join(filter(None, [
+            f"{receipt.get('kind') or d.get('mode')}: {'ok' if receipt.get('ok') else 'not-ok'}",
+            receipt.get("detail") or "", receipt.get("failure_reason") or "",
+            d.get("gate") or "", d.get("output") or "",
+        ])), 200)
+        continuations.append(d)
     daemon_states = []
     for r in conn.execute("SELECT value FROM settings WHERE key LIKE 'daemon:%' ORDER BY key").fetchall():
         try:
@@ -89,6 +133,7 @@ def build_dashboard(conn, *, work_id: str | None = None, limit: int = 20) -> dic
         "pending_approvals": sum(1 for w in out_works for a in w["approvals"] if a["status"] == "pending"),
         "running_daemons": sum(1 for d in daemon_states if d.get("status") in ("running", "starting")),
         "observed_sessions": len(observed),
+        "continuations": cont_total,
     }
     return {
         "generated_at": kernel.now(),
@@ -97,6 +142,8 @@ def build_dashboard(conn, *, work_id: str | None = None, limit: int = 20) -> dic
         "counts": counts,
         "work_items": out_works,
         "agents": agents,
+        "control": control,
+        "continuations": continuations,
         "sessions": sessions,
         "observed_sessions": observed,
         "daemons": daemon_states,
@@ -134,8 +181,13 @@ def _badge(value) -> str:
         cls += " ok"
     elif lowered in ("blocked", "failed", "rejected", "expired", "error", "needs_takeover", "offline"):
         cls += " bad"
-    elif lowered in ("pending", "in_review", "in_progress", "stale", "draft", "delivered", "starting", "observed"):
+    elif lowered in ("pending", "in_review", "in_progress", "stale", "draft", "delivered", "starting",
+                     "observed", "manual", "planned"):
         cls += " warn"
+    elif lowered == "unknown":
+        cls += " warn"
+    elif lowered == "unsupported":
+        cls += " bad"
     return f'<span class="{cls}">{_e(v)}</span>'
 
 
@@ -156,6 +208,7 @@ def render_html(data: dict) -> str:
         ("待审批", counts["pending_approvals"], "等待用户明确批准/拒绝"),
         ("守护进程", counts["running_daemons"], "运行中/启动中"),
         ("观察会话", counts["observed_sessions"], "WorkBuddy 只读观察层"),
+        ("接管续接", counts["continuations"], "manual/blocked 需人工桥接"),
     ]
     cards_html = "".join(
         f'<div class="card"><div class="k">{_e(k)}</div><div class="v">{_e(v)}</div>'
@@ -218,6 +271,27 @@ def render_html(data: dict) -> str:
           f"<code>{_e(a.get('capabilities') or '')}</code>", _badge(a.get("quota_state")),
           _e(a.get("node_id")), "已配置" if a.get("has_wake_cmd") else "—"] for a in data["agents"]],
     )
+    control_table = _table(
+        ["Agent", "start", "resume", "cancel", "read_status", "send_message", "最近验证", "降级说明"],
+        [[_e(c.get("agent_id"))]
+         + [_badge(c["capabilities"].get(cap)) for cap in ("start", "resume", "cancel", "read_status", "send_message")]
+         + [_e(c.get("verified_at") or "—"),
+            _e(_short("；".join(
+                f"{cap}: {c['notes'].get(cap) or c['evidence'].get(cap) or '未验证'}"
+                for cap in ("start", "resume", "cancel", "read_status", "send_message")
+                if c["capabilities"].get(cap) != "supported" and (c["notes"].get(cap) or c["evidence"].get(cap))
+            ), 240))]
+         for c in data.get("control", [])],
+        empty="（尚未声明或验证控制通道能力；运行 acc control matrix / control verify）",
+    )
+    continuation_table = _table(
+        ["续接", "Handoff", "工作项", "Agent", "模式", "状态", "门禁/失败", "审批", "回执/输出", "创建时间"],
+        [[_e(c.get("id")), _e(c.get("handoff_id")), _e(c.get("work_id")), _e(c.get("to_agent")),
+          _e(c.get("mode")), _badge(c.get("status")), _e(c.get("gate") or c.get("failure_reason") or "—"),
+          _e(c.get("approval_id") or "—"), _e(_short(c.get("receipt_summary"), 200)),
+          _e(c.get("created_at"))] for c in data.get("continuations", [])],
+        empty="（尚未发起接续派发；运行 acc continue request --handoff <H>）",
+    )
     sessions_table = _table(
         ["Session", "Agent", "标题", "外部引用", "管理方", "状态", "观察分类", "最近可见"],
         [[_e(s.get("id")), _e(s.get("agent_id")), _e(_short(s.get("title"), 60)), _e(s.get("external_ref")),
@@ -278,11 +352,13 @@ footer{{margin:28px 0 8px;color:var(--muted);font-size:12px}}
 <section class="cards">{cards_html}</section>
 <h2>工作项</h2>{''.join(works_html) if works_html else '<p class="muted">（无工作项）</p>'}
 <h2>Agents</h2>{agents_table}
+<h2>控制通道能力</h2>{control_table}
+<h2>接管续接派发</h2>{continuation_table}
 <h2>会话</h2>{sessions_table}
 <h2>观察层会话</h2>{observed_table}
 <h2>值守守护</h2>{daemon_table}
 <h2>最近事件</h2>{events_table}
-<footer>ACC v1.0 基础工作台 · 单文件静态快照 · 零外部依赖 · 只读生成</footer>
+<footer>ACC v{kernel.ACC_VERSION} 基础工作台 · 单文件静态快照 · 零外部依赖 · 只读生成</footer>
 </main></body></html>
 """
 

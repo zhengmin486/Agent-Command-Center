@@ -16,17 +16,19 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_node_agent.py` | v0.6 Node 主动出站：`node pair`（`--confirm-pc`）、`node agent`（心跳/轮询/本地白名单复检/执行/回传）、`node remote-status` |
 | `acc_supervise.py` | v0.6 跨平台进程守护薄壳：指数退避重启、日志/pid、退出码 2 不重启、SIGTERM 清理子进程 |
 | `acc_continuity.py` | v0.7 能力矩阵/声明/探测、Attempt 看护与失效检测、诊断分类、incident、资源/流量度量、continuity 报告（由 `acc.py` 包装调用） |
+| `acc_host_usage.py` | v1.5 宿主 Agent 真实 token/额度/成本采集：`host_usage` 表、`usage record/list/summary/sync`、`metrics report` 集成；未知字段存 NULL、无记录 Agent 标 unknown，不按 0 计；`dedupe_key` 幂等（累计值变化更新同一行）；ZCode app-server `session/usage` 只读同步 |
+| `acc_continue.py` | v1.6 接管续接派发（DEC-046）：`continuations` 表与 `continue plan/request/list/show/sweep`；独立 `takeover.continue` 审批（绑定交接包 payload SHA256 与提示词 SHA256、一次性消费）；按能力选择 `control`/`wake_command`/`manual`；控制通道门禁记 `blocked+manual_bridge` 与 masked 回执；`wake_command` 注入 `ACC_*` 环境变量与临时提示词文件 |
 | `acc_observe.py` | v0.11/v0.12/v0.14 本地只读观察内核：WorkBuddy（国内版）`workbuddy-local-v1` 与 WorkBuddy AI `workbuddy-ai-local-v1`；SQLite `mode=ro` + JSONL 尾部/增量读取、规则分类、幂等事件、Attempt 联动、`--auto-handoff`/`--request-approval`、`observe workbuddy/workbuddy-ai/list/status` |
 | `acc_observe_common.py` | v1.1 本地只读观察共享投影：observed_sessions 写入、幂等事件、Attempt 联动、draft 交接/待批审批（零 LLM） |
 | `acc_observe_zcode.py` | v1.1 ZCode 本地只读观察（`zcode-local-v1`）：只读 `~/.zcode/cli/db/db.sqlite` 的 session/turn_usage/model_usage 与运行进程存活检查，分类 completed/error/cancelled/running/stale/idle |
 | `acc_observe_qianwen.py` | v1.1 千问桌面本地只读观察（`qianwen-local-v1`）：只读 `qwen-agent/*/projects/*/sessions/sessions.json` 与 `thread-events.jsonl`，按轮次事件分类 |
 | `acc_observe_probe.py` | v1.1 首批 6 个 Agent 本地数据源探测（`observe first-batch`）：WorkBuddy 双版/ZCode/千问 ready，豆包/TRAE 本地库 encrypted，不改外部数据 |
-| `acc_control.py` | v1.2 控制通道：按 Agent 发现非桌面 UI 入口（CLI/协议服务）、组装 argv、受控调用与进程树取消；能力按证据写 `adapter_capabilities` |
+| `acc_control.py` | v1.2/v1.5 控制通道：按 Agent 发现非桌面 UI 入口（CLI/协议服务）、组装 argv、受控调用与进程树取消；能力按证据写 `adapter_capabilities`；v1.5 新增 `control verify`（非 live 真实进程/协议探测 + `--live` 最小调用）、ZCode app-server newline-JSON 客户端与 `usage sync --agent zcode` |
 | `test_acc_control.py` | v1.2 控制通道测试（17 例：发现/argv/JSON 解析/门禁分类/超时/取消/矩阵落库） |
 | `test_acc_executor_autoprovision.py` | v1.3/v1.4 桌面执行器自动就绪 + 登录自启 + 守护兜底测试（10 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示、`autostart` 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason） |
-| `acc_takeover.py` | v0.13/v0.14/v0.15 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包，不执行唤醒）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，幂等） |
-| `acc_daemon.py` | v1.0 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管，不替用户批准、不唤醒外部 Agent；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权） |
-| `acc_board.py` | v1.0 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/最近事件），零外部依赖、HTML 转义、只读生成 |
+| `acc_takeover.py` | v0.13/v0.14/v0.15/v1.6 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求；`--with-continue` 同时发起 `takeover.continue` 续接审批）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包；`--continue-approval` 交付后立即派发续接）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，并清扫已批准的续接审批，幂等） |
+| `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权） |
+| `acc_board.py` | v1.0/v1.6 基础工作台：`board` 生成单文件 HTML/JSON 快照（工作项/Attempt/Handoff/Approval/Artifact/会话/观察层/守护状态/接管续接派发/最近事件），零外部依赖、HTML 转义、只读生成 |
 | `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
@@ -93,7 +95,7 @@ python3 prototype/acc.py daemon run --home ~/.workbuddy --observer-id workbuddy-
 python3 prototype/acc.py daemon status --observer-id workbuddy-local:local-pc --format json  # 查看守护心跳与最近循环
 python3 prototype/acc.py takeover sweep --format json             # 一次性执行已批准接管审批（也可由 daemon 每轮自动执行）
 python3 prototype/acc.py board --output board.html                # 生成单文件静态工作台
-python3 prototype/acc.py --version                                # ACC 1.1
+python3 prototype/acc.py --version                                # ACC 1.6
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
@@ -148,12 +150,25 @@ python acc.py executor revoke          # 撤销 PC 授权
 ```bash
 python acc.py control matrix                       # 6 个 Agent 的入口/版本/门禁/能力矩阵
 python acc.py control matrix --agent zcode --format json
+python acc.py control verify --agent zcode --format json       # v1.5 逐项验证（默认不调用模型）
+python acc.py control verify --agent workbuddy --live --format json  # 显式 live 最小调用（受登录/额度门禁限制）
+
+# v1.6 接管续接派发（P0-2）
+python acc.py continue plan --handoff H-1 --format json         # 查看将采用的通道（control/wake_command/manual）与原因
+python acc.py continue request --handoff H-1                    # 创建续接计划；非 manual 时生成 pending takeover.continue 审批
+python acc.py takeover request --handoff H-1 --with-continue    # 同时发起 takeover.execute 与 takeover.continue 两个审批
+python acc.py takeover apply --handoff H-1 --approval AP-1 --continue-approval AP-2  # 交付后立即派发已批准续接
+python acc.py takeover sweep --format json                      # 批量执行已批准接管，并清扫已批准续接
+python acc.py continue list|show --id CT-1 [--prompt]           # 查看续接状态/门禁/回执/提示词
+python acc.py continue sweep --format json                      # 只清扫已批准的续接审批（不替用户批准）
 python acc.py control plan --agent workbuddy --prompt "继续未完成的三件事" --resume sess_xxx
 python acc.py control send --agent workbuddy --prompt "ping" --timeout 60 --format json
 python acc.py control cancel --pid 12345
 ```
 
 - `matrix` 会解析安装根（`--install-dir` → settings → `ACC_<AGENT>_INSTALL` → Windows 卸载注册表），跑一次 `--version` 确认入口可执行，并把 `session_control` 五项能力按证据落库；`--no-probe` 复用上次版本号。
+- `verify`（v1.5，方案 C）：默认非 live 只做无模型调用探测——`--version`/`--help` 参数检查、WorkBuddy 双版真实 `--acp` 进程启动并取消、ZCode 真实 `app-server --stdio` 的 `session/list` + `session/lifecycle/getState` 只读握手并取消；`--live` 额外在临时工作目录执行一次最小 headless 调用，只有真实成功才声明 `start/send_message/resume/read_status` 为 `supported`，被登录/模型/额度门禁挡住时保持 `unknown` 并写入门禁证据；结果写入 `adapter_capabilities` 并记 `control.verified` 事件。`acc board` 新增“控制通道能力”表，`unknown`/`unsupported` 显式降级展示。
+- 本机非 live 实测（2026-12-22，临时库）：WorkBuddy 双版 `cancel=supported`（真实 `--acp` 进程启动后由 `cancel_pid` 终止），`start/resume/read_status/send_message=unknown`（未做 live 调用，`-p` 已知被登录门挡住）；ZCode `cancel/read_status=supported`（真实 app-server `session/list` 返回 1 个会话、`getState=unloaded` 并成功取消进程），`start/resume/send_message=unknown`（`-p` 缺模型选择）；千问/豆包/TRAE CN 全部 `unsupported`（无公开非 UI 控制入口）。
 - `plan` 只打印 argv/环境不执行，用来核对不同 CLI 的参数形态：WorkBuddy `-p` 是布尔开关（提示词在末尾），ZCode `-p <text>` 自带参数（提示词紧跟其后）。
 - `send` 真正 spawn 子进程，解析 `--output-format json`，并按 `auth_required`/`model_not_selected`/`quota_exhausted`/`config_missing`/`timeout`/`agent_error` 分类失败原因；这一步不代替各 Agent 自己的登录/选模型门禁。
 - 2026-12-21 实测矩阵：WorkBuddy 双版有 CLI（2.185.0 / 2.181.0）但 `-p` 报 `Authentication required`；ZCode 0.18.4 `-p` 报 `Select a model before sending a message`，`app-server --stdio` 可起；千问/豆包/TRAE CN 无非 UI 入口，记 `unsupported`。
@@ -169,10 +184,10 @@ python acc.py control cancel --pid 12345
 ## v1.0 新增：个人可用闭环（DEC-039）
 
 - `acc takeover sweep [--work W] [--handoff H] [--session S] [--format json]`：扫描并执行**已由用户批准**且未过期未消费的 `takeover.execute` 审批；每轮先清理过期 pending 审批；单条失败只记 skipped、不影响其他接管；已消费审批不会重放，重复清扫幂等。不创建/修改审批决定。
-- `acc daemon run [--home ...] [--observer-id ...] [--interval 15] [--once|--max-cycles N]`：跨天值守守护。默认开启 `--auto-handoff`、`--request-approval`、`--auto-apply`（可用 `--no-*` 关闭）；每轮执行观察扫描（含自动 draft 交接与 pending 审批）+ 执行已批准接管。单实例锁避免重复守护；每轮把心跳/计数/最近一轮结果写入 settings；单轮异常回滚并按指数退避重试，`SIGINT/SIGTERM` 优雅停止并写 `daemon.stopped` 事件。
+- `acc daemon run [--source workbuddy|workbuddy-ai|zcode|qianwen|all] [--home ...] [--observer-id ...] [--interval 15] [--once|--max-cycles N]`：跨天值守守护。`--source` 可重复，默认 `workbuddy`；`all` 一次启用四个只读源（WorkBuddy、WorkBuddy AI、ZCode、千问），并可用 `--workbuddy-ai-home/--workbuddy-ai-db/--workbuddy-ai-projects-dir`、`--zcode-home/--zcode-db`、`--qianwen-home/--qianwen-events-dir` 指定各自数据源；多源时每个源使用独立 observer_id（`<base>:<source>`）、独立异常隔离与按源摘要，单个源读取失败不阻塞其它源。默认开启 `--auto-handoff`、`--request-approval`、`--auto-apply`（可用 `--no-*` 关闭）；每轮执行观察扫描（含自动 draft 交接与 pending 审批）+ 执行已批准接管。单实例锁避免重复守护；每轮把心跳/计数/最近一轮结果写入 settings；单轮异常回滚并按指数退避重试，`SIGINT/SIGTERM` 优雅停止并写 `daemon.stopped` 事件。
 - `acc daemon status [--observer-id ...] [--format json]`：查看守护状态、PID、累计轮数、最近心跳（超过 `max(120s, 4×interval)` 标 stale）、最近错误。
 - `acc board [--work W] [--limit N] [--output board.html] [--format json]`：单文件静态工作台，展示工作项/Attempt/Handoff/Approval/Artifact、Agent、Session、观察层、守护状态与最近事件；CSS 内联、无 CDN/JS、全部字段 HTML 转义、只读生成。
-- 安全边界不变：守护只把审批单准备为 `pending`；用户仍必须在会话中明确回复「批准」后执行 `acc approval reply`。`auto-apply` 只消费已经批准的接管审批；不执行 `wake_command`（唤醒仍走独立审批 `acc wake --execute`）。
+- 安全边界不变：守护只把审批单准备为 `pending`；用户仍必须在会话中明确回复「批准」后执行 `acc approval reply`。`auto-apply` 只消费已经批准的接管审批；v1.6 起还会在**另有已批准 `takeover.continue` 审批**时派发续接（`control` 需 `send_message=supported`；`wake_command` 需 Agent `wake` 能力 + 用户配置的 `wake_command`），未批准不派发、不代登录，门禁失败如实记 `blocked + manual_bridge`。
 - 发布说明与验收边界见 `docs/V1_RELEASE.md`。
 
 ## v0.14 新增：观察层自动发起接管审批（DEC-038）
@@ -512,9 +527,15 @@ acc continuity report --work W-1 [--format md|json]
 ```bash
 acc metrics sample --component core|core-supervisor|node|node-supervisor --pid <PID> --note "..."
 acc metrics report [--format json]
+acc usage record --agent <id> --source zcode.session_usage --adapter zcode-app-server --host ZCode \
+  --model <model> --prompt-tokens 600 --completion-tokens 400 --cost 0.5 --confidence reported \
+  --dedupe-key <唯一键> [--evidence '<json>']
+acc usage list [--agent <id>] [--work W] [--limit 50] [--format json]
+acc usage summary [--agent <id>] [--format json]
+acc usage sync --agent zcode [--format json]      # v1.5 从 ZCode app-server session/usage 只读同步
 ```
 
-- v0.7 时 `metrics report` 报告 `model_calls_total=0`、`token_usage_total=0`；v0.8 改为从 `model_calls` 动态统计——默认宿主驱动层仍不调用模型，只有显式 `acc agent run` 的调用/token 才计入；外部宿主的模型消耗仍不计入 ACC。资源样本为跨平台进程累计 CPU 平均值（非瞬时）与 RSS；Core `traffic_counters` 按 UTC 小时桶累计请求数与 JSON payload 字节（不含 HTTP/TLS 头），并保存 Node 上报的 `poll_interval_s`。
+- v0.7 时 `metrics report` 报告 `model_calls_total=0`、`token_usage_total=0`；v0.8 改为从 `model_calls` 动态统计——默认宿主驱动层仍不调用模型，只有显式 `acc agent run` 的调用/token 才计入。v1.5 新增 `host_usage` 表与 `acc usage record/list/summary/sync`：宿主 Agent 自身 token/额度/成本单独记录（`source`/`adapter`/`confidence`/`evidence`/`dedupe_key`），未知字段存 NULL、无记录 Agent 在汇总中标 `unknown`，**不按 0 计**；`metrics report` 的 `host_usage` 字段与文本输出同步展示。`usage sync --agent zcode` 通过 ZCode app-server `session/list` + `session/usage` 只读采集真实 token（本机实测 1 个会话 `totalTokens=2142335`、`confidence=reported`、`cost=null`），重复同步幂等、累计值变化更新同一行。资源样本为跨平台进程累计 CPU 平均值（非瞬时）与 RSS；Core `traffic_counters` 按 UTC 小时桶累计请求数与 JSON payload 字节（不含 HTTP/TLS 头），并保存 Node 上报的 `poll_interval_s`。
 - v0.7 实测（详见 `trials/v07-continuity-2026-12-21/RESOURCE_COST.md`）：vm Core 26.0 MB / 运行 354s 平均 CPU 0.61%（冷启 78s 为 0.82%）；Core supervisor 8.6 MB / 0.04%；Sora Node 42.6 MB / 运行 319s 平均 CPU 0.60%（冷启 11.9s 为 3.01%）；Node supervisor 17.5 MB / 0.01%；2s 轮询实测约 0.56 请求/s、payload ≈110 B/s（≈0.40 MB/h，不含 TLS/HTTP 头）。
 
 ### 5. 真实/模拟/未验证（v0.7）
@@ -560,7 +581,7 @@ acc metrics report [--format json]
 
 ### 2. Approval：审批中介
 
-- 表 `approvals`：`id / work_id / attempt_id / agent_id / requested_by / action / scope / risk / fingerprint / status / expires_at / decided_by / decided_at / consumed_at / consumed_by`。
+- 表 `approvals`：`id / work_id / attempt_id / agent_id / requested_by / action / scope / risk / fingerprint / status / expires_at / decided_by / decided_at / proof_type / proof_ref / consumed_at / consumed_by`。
 - 命令：
   - `approval request --work W --agent A [--requested-by B] --action "..." --scope "..." [--risk low|medium|high] [--expires-at ISO] [--attempt A-1 --fence 1]`
   - `approval list [--work W] [--status pending|approved|rejected|expired|all]`
@@ -569,7 +590,7 @@ acc metrics report [--format json]
 - 约束：
   1. 默认指纹是对 `work_id / attempt_id / agent_id / action / scope / risk / expires_at` 的规范化 SHA-256 前 16 位；决定时传入 `--fingerprint` 可防止“批准被套到另一个动作”。
   2. 只有 `pending` 能决定；过期审批在 list/show/resume/status/decide 时自动落为 `expired`。
-  3. `--by user` 为本人；Agent 审批人必须 role=`reviewer`/`both`，且不能是目标 Agent 或 `requested_by`；`risk=high` 只能由 `user` 决定。
+  3. `--by user` 为本人；Agent 审批人必须 role=`reviewer`/`both`，且不能是目标 Agent 或 `requested_by`；`risk=high` 只能由 `user` 决定。决定时记录 `proof_type`：`user_cli`（本机 CLI）、`mobile_link`（移动审批链接，`proof_ref` 记 token_id）、`chat_reported`（宿主 Agent 转述用户文字回复）、`agent_reviewer`（reviewer Agent）；`approval show` 会展示来源类型。按 DEC-044，会话文字回复即视为用户本人审批，`proof_type` 仅用于审计区分来源，不降低 `chat_reported` 的审批效力。
   4. 批准**一次性消费**：`wake --execute` 启动时写入 `consumed_at/consumed_by`，重复使用会被拒绝。
   5. `resume` 会把待审批放在最前并给出 `approval decide` 入口；`status --work` 显示审批与唤醒记录。
 

@@ -182,7 +182,7 @@ def build_matrix(conn, only_agent=None):
     except Exception as exc:  # 能力矩阵不因可选层加载失败而不可用
         agent_layers = {"error": str(exc)}
     return {
-        "version": "0.9",
+        "version": kernel.ACC_VERSION,
         "warning": "ACC 确定性内核支持交接机制；未声明能力默认 unknown，不宣称任意商业 Agent 已自动接续。",
         "agent_layers": agent_layers,
         "layers": {k: {"label": v, "capabilities": CAPABILITY_CATALOG.get(k, {})} for k, v in LAYER_LABELS.items()},
@@ -828,13 +828,18 @@ def cmd_metrics_report(args):
             "SELECT status, COUNT(*) AS n, COALESCE(SUM(steps),0) AS steps, COALESCE(SUM(tool_calls),0) AS tool_calls,"
             " COALESCE(SUM(total_tokens),0) AS tokens FROM agent_runs GROUP BY status ORDER BY status"
         ).fetchall()]
+        try:
+            host_usage = kernel._import_v06("acc_host_usage").summarize(conn)
+        except Exception as exc:  # 宿主用量模块异常不拖垮既有 metrics 报告
+            host_usage = {"error": str(exc), "agents": [], "unknown_agents": [], "totals": {}}
         out = {
-            "version": "0.9",
+            "version": kernel.ACC_VERSION,
             "model_calls_total": model_calls_total,
             "token_usage_total": token_usage_total,
-            "model_policy_note": ("ACC v0.9 宿主驱动层默认不调用任何模型 API；仅显式运行独立 API 层"
+            "model_policy_note": ("ACC 宿主驱动层默认不调用任何模型 API；仅显式运行独立 API 层"
                                   "（acc agent run）时调用用户配置的 OpenAI 兼容 API，调用/token 记入 model_calls，"
-                                  "不保存 API Key；未调用时计数为 0。"),
+                                  "不保存 API Key；未调用时计数为 0。宿主 Agent 自身用量另见 host_usage（未知不按 0 计）。"),
+            "host_usage": host_usage,
             "standalone_runs": standalone_runs,
             "resource_samples": samples,
             "resource_samples_count": total_samples,
@@ -846,8 +851,23 @@ def cmd_metrics_report(args):
         if args.format == "json":
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return
-        print("ACC v0.9 成本/流量报告")
+        print("ACC v" + kernel.ACC_VERSION + " 成本/流量报告")
         print(f"  模型调用：{out['model_calls_total']}  tokens={out['token_usage_total']}（{out['model_policy_note']}）")
+        if host_usage.get("error"):
+            print(f"  宿主用量：读取失败（{host_usage['error']}）")
+        else:
+            hu_agents = host_usage.get("agents", [])
+            hu_unknown = host_usage.get("unknown_agents", [])
+            if hu_agents:
+                for a in hu_agents:
+                    tok = "unknown" if a["tokens"] is None else a["tokens"]
+                    cost = "unknown" if a["cost"] is None else a["cost"]
+                    print(f"  宿主用量 {a['agent_id']}: status={a['status']} tokens={tok} cost={cost} "
+                          f"confidence={','.join(a['confidence'])} sources={','.join(a['sources'])}")
+            if hu_unknown:
+                print("  宿主用量 unknown（无记录，不按 0 计）：" + "、".join(u["agent_id"] for u in hu_unknown))
+            if not hu_agents and not hu_unknown:
+                print("  宿主用量：尚无 Agent 记录")
         if standalone_runs:
             for r in standalone_runs:
                 print(f"  独立 API 运行 [{r['status']}]: 次数={r['n']} steps={r['steps']} "
@@ -953,7 +973,7 @@ def build_continuity_report(conn, work_id):
 
     resumed_at = takeover["started_at"] if takeover else None
     report = {
-        "version": "0.9",
+        "version": kernel.ACC_VERSION,
         "work": work_id,
         "work_status": w["status"],
         "goal": w["goal"],

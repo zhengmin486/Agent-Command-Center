@@ -118,7 +118,7 @@ def build_server(public_url: str, *, dcr_enabled: bool = True) -> MCPServer:
             "不能批准审批、唤醒 Agent、执行桌面操作、修改 ACC 状态或代替独立 reviewer 验收。"
             "先调用 acc_status / acc_work_list 了解授权范围，再读取具体 Work / Attempt / Artifact / Handoff。"
         ),
-        version="0.10.0",
+        version=kernel.ACC_VERSION,
         auth=auth,
         auth_server_provider=provider,
     )

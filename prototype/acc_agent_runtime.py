@@ -30,7 +30,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import acc as kernel
 
-VERSION = "0.9"
+VERSION = kernel.ACC_VERSION
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_API_KEY_ENV = "ACC_API_KEY"
 DEFAULT_AGENT_ID = "acc-standalone"

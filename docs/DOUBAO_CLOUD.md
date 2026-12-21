@@ -3,9 +3,11 @@
 日期：2026-12-21（UTC+8）
 部署副本：`~/acc-cloud`（基于本地 `3b0c0ef` / v0.10 归档）
 
+> 状态口径统一：公网/宿主接入的完整状态矩阵见 `docs/MCP_OAUTH.md` 第 0 节。本文件记录的是**云主机副本 + Pinggy 临时隧道**的试点实测；相关代码改动（多 coordinator、`issue_connector_token`、`_transport_security`）已合并进本地主仓库，但固定 HTTPS 入口、限流与真实 ChatGPT/豆包长期装载仍未验证。主仓库默认仍只监听 `127.0.0.1`。
+
 ## 1. 当前状态
 
-已完成并实测通过：
+云主机副本已完成并实测通过：
 
 - 公网 HTTPS MCP 入口（Pinggy 临时隧道）→ 云主机 `127.0.0.1:8765` 的 ACC OAuth 2.1 + Streamable HTTP MCP。
 - `doubao-cloud` 独立 coordinator Agent（显示名「豆包（云端）」，product `Doubao`），不占用本地 reviewer `doubao` 身份。
@@ -77,7 +79,7 @@ chmod 600 cloud-run/connector.json
 
 ## 5. 本次云端副本的代码改动
 
-在云主机 `acc-cloud` 副本上完成（尚未合并回本地主仓库，本地主仓库正由 WorkBuddy AI 修改 v0.11）：
+以下改动最初在云主机 `acc-cloud` 副本上完成，后续已合并回本地主仓库（本地 `prototype/acc_oauth.py`、`acc_mcp_http.py`、`acc.py` 已包含多 coordinator、`issue_connector_token`、`_transport_security` 与 `oauth connector-token`）：
 
 - `prototype/acc_oauth.py`
   - 支持多协调 Agent：`COORDINATOR_PROFILES` 增加 `doubao` / `doubao-cloud`；`record_chat_reply(..., agent_id=...)`；OAuth provider 校验客户端绑定的 agent，`load_access_token` 校验 coordinator role。

@@ -16,7 +16,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import acc as kernel
@@ -266,6 +269,12 @@ def resolve_channel(agent_id: str, *, install_dir: str | None = None,
         "home_dir": str(Path(os.path.expanduser("~")) / sp["home_dir"]) if sp.get("home_dir") else None,
         "caps": {}, "evidence": [],
     }
+    if agent_id in ("workbuddy", "workbuddy-ai"):
+        # 桌面版共享凭据文件是加密的，独立 CLI 进程缺少 keyblob 读不出 token。
+        # 登录时让 CLI 写 ACC 专用凭据文件（关闭敏感保护），调用时也读同一文件。
+        auth_file = Path(tempfile.gettempdir()) / f"acc_cli_auth_{agent_id}.json"
+        channel["env"]["CODEBUDDY_AUTH_FILE_PATH"] = str(auth_file)
+        channel["env"]["CODEBUDDY_DISABLE_SENSITIVE_PROTECTION"] = "1"
     if sp["transport"] == "none":
         channel["available"] = False
         channel["caps"] = {cap: ("unsupported", sp["reason"]) for cap in SESSION_CONTROL_CAPS}
@@ -329,9 +338,22 @@ def resolve_channel(agent_id: str, *, install_dir: str | None = None,
     return channel
 
 
+def _cli_env(channel: dict | None = None) -> dict:
+    """构造外部 CLI 子进程环境。
+
+    WorkBuddy 会话会注入 CODEBUDDY_CREDENTIALS_IN_MEMORY=1，让 CLI 只用内存认证存储。
+    ACC 调用外部 CLI 时必须移除，否则 CLI 读不到已落盘的登录凭据，误报 Authentication required。
+    """
+    env = os.environ.copy()
+    env.pop("CODEBUDDY_CREDENTIALS_IN_MEMORY", None)
+    if channel:
+        env.update({k: str(v) for k, v in (channel.get("env") or {}).items()})
+    return env
+
+
 def _run(argv: list[str], *, env: dict | None = None, cwd: str | None = None,
          timeout: float = 30.0) -> dict:
-    full_env = os.environ.copy()
+    full_env = _cli_env()
     if env:
         full_env.update({k: str(v) for k, v in env.items()})
     started = time.time()
@@ -460,6 +482,16 @@ def _parse_result_json(stdout: str) -> dict | None:
     return None
 
 
+def _close_streams(proc) -> None:
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
 def cancel_pid(pid: int, *, wait: float = 5.0) -> dict:
     """终止 ACC 自己 spawn 的受控进程（含子进程树）。"""
     out = {"pid": pid, "killed": False, "detail": ""}
@@ -469,7 +501,8 @@ def cancel_pid(pid: int, *, wait: float = 5.0) -> dict:
     if sys.platform == "win32":
         res = _run(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=wait + 5)
         text = (res["stdout"] + res["stderr"]).strip()
-        out["killed"] = res["exit_code"] == 0 or "not found" in text.lower()
+        out["killed"] = (res["exit_code"] in (0, 128) or "not found" in text.lower()
+                         or "没有找到" in text)
         out["detail"] = text[:200]
         return out
     try:
@@ -623,6 +656,465 @@ def cmd_control_cancel(args) -> None:
     print(f"pid={out['pid']} killed={out['killed']} {out['detail']}")
 
 
+class AppServerError(Exception):
+    """ZCode app-server 协议调用失败。"""
+
+
+class ZCodeAppServer:
+    """ZCode app-server 最小客户端（newline-JSON，非 JSON-RPC）。
+
+    只做受控的 stdio 调用：按 id 匹配响应、忽略通知、超时抛错，close() 终止自己拉起的进程树。
+    """
+
+    def __init__(self, channel: dict, *, timeout: float = 15.0):
+        self.channel = channel
+        self.timeout = float(timeout)
+        self.proc: subprocess.Popen | None = None
+        self._next_id = 0
+        self._responses: dict = {}
+        self._cond = threading.Condition()
+        self._stderr_lines: list[str] = []
+        self._closed = False
+
+    def start(self):
+        if not self.channel.get("node") or not self.channel.get("script"):
+            raise AppServerError("ZCode 控制入口缺少 node 或脚本")
+        env = _cli_env(self.channel)
+        argv = [self.channel["node"], self.channel["script"], "app-server", "--stdio"]
+        try:
+            self.proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", env=env,
+                cwd=self.channel.get("cwd") or None,
+            )
+        except OSError as exc:
+            raise AppServerError(f"启动 ZCode app-server 失败：{exc}")
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+        return self
+
+    def _read_stdout(self):
+        try:
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and "id" in obj and ("result" in obj or "error" in obj):
+                    with self._cond:
+                        self._responses[obj["id"]] = obj
+                        self._cond.notify_all()
+        except Exception:
+            pass
+        finally:
+            with self._cond:
+                self._closed = True
+                self._cond.notify_all()
+
+    def _read_stderr(self):
+        try:
+            for line in self.proc.stderr:
+                self._stderr_lines.append(line.rstrip())
+                if len(self._stderr_lines) > 50:
+                    self._stderr_lines = self._stderr_lines[-50:]
+        except Exception:
+            pass
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float | None = None):
+        if self.proc is None or self.proc.poll() is not None:
+            raise AppServerError("app-server 未运行或已退出")
+        self._next_id += 1
+        rid = self._next_id
+        payload = {"id": rid, "method": method, "params": params or {}}
+        try:
+            self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise AppServerError(f"写入 app-server 失败：{exc}")
+        wait_s = self.timeout if timeout is None else float(timeout)
+        deadline = time.time() + wait_s
+        with self._cond:
+            while rid not in self._responses:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise AppServerError(f"{method} 超时（{wait_s}s）")
+                if self._closed or self.proc.poll() is not None:
+                    if rid in self._responses:
+                        break
+                    tail = " ".join(self._stderr_lines)[:200]
+                    raise AppServerError(f"app-server 已退出（code={self.proc.poll()}）：{tail}")
+                self._cond.wait(min(0.2, remaining))
+            obj = self._responses.pop(rid)
+        if "error" in obj:
+            err = obj.get("error") or {}
+            raise AppServerError(f"{method} 返回错误 {err.get('code')}: {err.get('message')}")
+        return obj.get("result")
+
+    def close(self) -> dict:
+        if self.proc is None:
+            return {"pid": None, "killed": False, "detail": "not_started"}
+        if self.proc.poll() is None:
+            res = cancel_pid(self.proc.pid)
+            deadline = time.time() + 5
+            while self.proc.poll() is None and time.time() < deadline:
+                time.sleep(0.1)
+            if self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            out = {"pid": self.proc.pid, "killed": self.proc.poll() is not None,
+                   "exited": self.proc.poll() is not None, "detail": res.get("detail", "")}
+            _close_streams(self.proc)
+            return out
+        _close_streams(self.proc)
+        return {"pid": self.proc.pid, "killed": True, "exited": True, "detail": "already_exited"}
+
+
+def zcode_appserver_probe(channel: dict, *, timeout: float = 15.0) -> dict:
+    """只读探测 ZCode app-server：session/list + 首个会话 getState + 取消进程。"""
+    out = {"ok": False, "sessions": 0, "state": None, "session_id": None,
+           "close": None, "error": None}
+    client = ZCodeAppServer(channel, timeout=timeout)
+    try:
+        client.start()
+        res = client.call("session/list", {})
+        sessions = res.get("sessions") if isinstance(res, dict) else None
+        if not isinstance(sessions, list):
+            raise AppServerError("session/list 响应缺少 sessions 列表")
+        out["sessions"] = len(sessions)
+        if sessions and isinstance(sessions[0], dict):
+            sid = sessions[0].get("sessionId")
+            out["session_id"] = sid
+            if sid:
+                st = client.call("session/lifecycle/getState", {"sessionId": sid})
+                out["state"] = st.get("state") if isinstance(st, dict) else str(st)
+        out["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        out["close"] = client.close()
+    return out
+
+
+def sync_zcode_usage(conn, channel: dict, *, max_sessions: int = 100, timeout: float = 15.0) -> dict:
+    """只读同步 ZCode app-server session/usage 到 host_usage（累计快照按 dedupe_key 更新）。"""
+    import acc_host_usage as hu  # 延迟导入，避免与 acc_host_usage 的 CLI 入口形成循环
+
+    if not channel.get("node") or not channel.get("script"):
+        raise ValueError(f"ZCode 控制入口不可用：{channel.get('probe_error') or '缺少 node/script'}")
+    if conn.execute("SELECT id FROM agents WHERE id='zcode'").fetchone() is None:
+        conn.execute(
+            "INSERT INTO agents(id,name,product,plan,managed_by,formats,role,capabilities,quota_state,"
+            "host,adapter,data_source,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("zcode", "ZCode", "ZCode", "free", "user", "manual", "executor", "unknown",
+             "unknown", "local-pc", "zcode-local-v1", "zcode-app-server", kernel.now()),
+        )
+        conn.commit()
+    summary = {"agent_id": "zcode", "adapter": "zcode-app-server", "sessions": 0,
+               "created": 0, "updated": 0, "unchanged": 0, "skipped": 0,
+               "errors": [], "rows": [], "close": None}
+    client = ZCodeAppServer(channel, timeout=timeout)
+    try:
+        client.start()
+        res = client.call("session/list", {})
+        sessions = res.get("sessions") if isinstance(res, dict) else None
+        if not isinstance(sessions, list):
+            raise AppServerError("session/list 响应缺少 sessions 列表")
+        for s in sessions[:max(1, int(max_sessions))]:
+            sid = s.get("sessionId") if isinstance(s, dict) else None
+            if not sid:
+                continue
+            summary["sessions"] += 1
+            try:
+                usage = client.call("session/usage", {"sessionId": sid})
+            except AppServerError as exc:
+                summary["skipped"] += 1
+                summary["errors"].append(f"{sid}: {exc}")
+                continue
+            if not isinstance(usage, dict):
+                summary["skipped"] += 1
+                summary["errors"].append(f"{sid}: session/usage 响应非对象")
+                continue
+            total = usage.get("totalTokens")
+            inp = usage.get("inputTokens")
+            outp = usage.get("outputTokens")
+            if total is None and inp is None and outp is None:
+                summary["skipped"] += 1
+                summary["errors"].append(f"{sid}: session/usage 未返回 token 字段")
+                continue
+            updated_ms = s.get("updatedAt")
+            ts = None
+            if isinstance(updated_ms, (int, float)) and updated_ms > 0:
+                ts = datetime.fromtimestamp(updated_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            workspace = s.get("workspace") if isinstance(s.get("workspace"), dict) else {}
+            evidence = {"session_id": sid, "workspace": workspace.get("workspacePath"),
+                        "session_status": s.get("status"), "usage": usage}
+            rec = hu.record_usage(
+                conn, agent_id="zcode", source="zcode.session_usage", adapter="zcode-app-server",
+                host="ZCode", model="", prompt_tokens=inp, completion_tokens=outp,
+                total_tokens=total, cost_amount=None, confidence="reported", session_id=sid,
+                ts=ts, evidence=evidence, note="ZCode app-server session/usage（累计快照）",
+                dedupe_key=f"zcode:session_usage:{sid}",
+            )
+            outcome = rec["outcome"]
+            if outcome == "existing":
+                outcome = "unchanged"
+            if outcome in summary:
+                summary[outcome] += 1
+            row = rec["row"]
+            summary["rows"].append({"id": row["id"], "session_id": sid, "outcome": outcome,
+                                    "total_tokens": row["total_tokens"],
+                                    "confidence": row["confidence"]})
+    finally:
+        summary["close"] = client.close()
+    return summary
+
+
+def _probe_spawn_cancel(channel: dict, extra_args: list[str], *, wait: float = 1.0) -> dict:
+    """启动真实 CLI 子进程并验证 ACC cancel_pid 能终止它（不触发模型调用）。"""
+    if not channel.get("node") or not channel.get("script"):
+        return {"ok": False, "detail": "缺少 node/script", "pid": None}
+    env = _cli_env(channel)
+    argv = [channel["node"], channel["script"], *extra_args]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                errors="replace", env=env)
+    except OSError as exc:
+        return {"ok": False, "detail": f"spawn 失败：{exc}", "pid": None}
+    time.sleep(wait)
+    if proc.poll() is not None:
+        out = ""
+        try:
+            out = ((proc.stdout.read() if proc.stdout else "") + (proc.stderr.read() if proc.stderr else ""))
+        except Exception:
+            pass
+        _close_streams(proc)
+        return {"ok": False, "pid": proc.pid,
+                "detail": f"进程提前退出 rc={proc.returncode}：{' '.join(out.split())[:160]}"}
+    res = cancel_pid(proc.pid)
+    deadline = time.time() + 5
+    while proc.poll() is None and time.time() < deadline:
+        time.sleep(0.1)
+    exited = proc.poll() is not None
+    if not exited:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _close_streams(proc)
+    return {"ok": exited, "pid": proc.pid,
+            "detail": f"spawned pid={proc.pid}（{'+'.join(extra_args)}）存活 {wait}s，"
+                      f"cancel_pid killed={res.get('killed')} exit_code={proc.poll()}"}
+
+
+def _find_session_id(result_json, stdout: str) -> str | None:
+    def walk(obj):
+        if isinstance(obj, dict):
+            for key in ("session_id", "sessionId", "sessionID", "conversation_id", "thread_id"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            for val in obj.values():
+                got = walk(val)
+                if got:
+                    return got
+        elif isinstance(obj, list):
+            for val in obj:
+                got = walk(val)
+                if got:
+                    return got
+        return None
+
+    sid = walk(result_json)
+    if sid:
+        return sid
+    match = re.search(r"\bsess_[A-Za-z0-9_-]{6,}\b", stdout or "")
+    return match.group(0) if match else None
+
+
+def _live_probe(channel: dict, *, prompt: str, timeout: float, cwd: str | None) -> tuple[dict, str]:
+    caps: dict = {}
+    with tempfile.TemporaryDirectory(prefix="acc-control-probe-") as td:
+        res = run_headless(channel, prompt=prompt, timeout=timeout, cwd=cwd or td)
+    ev = (f"live exit={res['exit_code']} duration_ms={res['duration_ms']} "
+          f"failure_reason={res['failure_reason'] or '-'} ok={res['ok']}")
+    if res["ok"]:
+        caps["start"] = {"state": "supported", "evidence": f"headless 最小调用成功：{ev}",
+                         "note": "真实 CLI 调用（临时工作目录）"}
+        caps["send_message"] = {"state": "supported", "evidence": f"单次 headless 消息投递成功：{ev}",
+                                "note": ""}
+        caps["read_status"] = {"state": "supported", "evidence": f"headless 退出码/结构化结果可读：{ev}",
+                               "note": ""}
+        sid = _find_session_id(res.get("result_json"), res.get("stdout", ""))
+        flags = spec(channel["agent_id"]).get("flags") or {}
+        if sid and flags.get("resume"):
+            with tempfile.TemporaryDirectory(prefix="acc-control-probe-") as td2:
+                res2 = run_headless(channel, prompt=prompt, timeout=timeout, cwd=cwd or td2, resume=sid)
+            ev2 = (f"resume session={sid} exit={res2['exit_code']} ok={res2['ok']} "
+                   f"failure_reason={res2['failure_reason'] or '-'}")
+            if res2["ok"]:
+                caps["resume"] = {"state": "supported", "evidence": f"续会话最小调用成功：{ev2}", "note": ""}
+            else:
+                caps["resume"] = {"state": "unknown",
+                                  "evidence": f"续会话失败：{ev2} detail={res2.get('detail') or ''}",
+                                  "note": "续会话未通过，不声明 supported"}
+        else:
+            caps["resume"] = {"state": "unknown",
+                              "evidence": f"未解析到会话 ID 或该 Agent 无 --resume 开关（{ev}）", "note": ""}
+    else:
+        detail = res.get("detail") or ""
+        reason = res.get("failure_reason") or "unknown"
+        caps["start"] = {"state": "unknown",
+                         "evidence": f"live 最小调用被门禁/错误挡住：reason={reason} detail={detail}",
+                         "note": "未通过端到端验证，不声明 supported"}
+        caps["send_message"] = {"state": "unknown",
+                                "evidence": f"live 最小调用被门禁/错误挡住：reason={reason}", "note": ""}
+        caps["resume"] = {"state": "unknown",
+                          "evidence": f"未获得可用会话 ID（reason={reason}）", "note": ""}
+        caps["read_status"] = {"state": "unknown",
+                               "evidence": f"live 调用未成功，无法验证结构化状态（reason={reason}）", "note": ""}
+    return caps, ev
+
+
+def verify_channel(conn: sqlite3.Connection, agent_id: str, *, install_dir: str | None = None,
+                   live: bool = False, timeout: float = 60.0,
+                   prompt: str = "只回复 ACC_PROBE_OK", cwd: str | None = None) -> dict:
+    """按能力逐项验证控制通道并把证据写入 adapter_capabilities。
+
+    - 默认非 live：只做无模型调用探测（version/help、真实进程启动+取消、ZCode app-server 只读握手）；
+    - `live=True`：额外执行一次最小 headless 调用（临时工作目录），只有真实成功才声明 supported；
+      被登录/模型/额度门禁挡住时保持 unknown 并保存门禁证据。
+    """
+    channel = resolve_channel(agent_id, install_dir=install_dir, conn=conn, probe=True)
+    caps: dict[str, dict] = {}
+    checked_at = kernel.now()
+    if channel["transport"] == "none":
+        reason = channel.get("reason") or "无可用非 UI 控制入口"
+        for cap in SESSION_CONTROL_CAPS:
+            caps[cap] = {"state": "unsupported", "evidence": reason, "note": reason}
+    else:
+        entry_ok = bool(channel.get("available"))
+        entry_ev = "; ".join(filter(None, [
+            f"script={channel.get('script')}", f"node={channel.get('node')}",
+            f"version={channel.get('version') or '?'}", channel.get("probe_error") or "",
+        ]))
+        help_res = None
+        help_text = ""
+        if channel.get("node") and channel.get("script"):
+            help_res = _run([channel["node"], channel["script"], "--help"],
+                            env=channel.get("env"), timeout=20)
+            help_text = (help_res["stdout"] or "") + "\n" + (help_res["stderr"] or "")
+        flags = {
+            "print": bool(re.search(r"(^|\s)(-p|--print)(\s|,|$)", help_text)),
+            "resume": bool(re.search(r"(^|\s)(-r|--resume)(\s|,|$)", help_text)),
+            "stream": "stream-json" in help_text or "--input-format" in help_text,
+            "json": "--output-format" in help_text or "--json" in help_text,
+        }
+        help_ev = f"help_rc={help_res['exit_code'] if help_res else 'n/a'}; flags={flags}"
+        caps["start"] = {"state": "unknown",
+                         "evidence": f"未做 live 最小调用（{help_ev}）",
+                         "note": "help 中出现无头开关不等于端到端可用"}
+        caps["resume"] = {"state": "unknown",
+                          "evidence": f"未做 live 续会话调用（{help_ev}）", "note": ""}
+        caps["send_message"] = {"state": "unknown",
+                                "evidence": f"未做 live 消息发送验证（{help_ev}）", "note": ""}
+        if agent_id == "zcode":
+            app_probe = zcode_appserver_probe(channel, timeout=min(15.0, max(3.0, timeout)))
+            if app_probe.get("ok"):
+                close = app_probe.get("close") or {}
+                if close.get("killed"):
+                    caps["cancel"] = {
+                        "state": "supported",
+                        "evidence": f"真实 app-server pid={close.get('pid')} 启动并 cancel_pid 终止；{entry_ev}",
+                        "note": "真实 ZCode app-server 进程取消",
+                    }
+                else:
+                    caps["cancel"] = {"state": "unknown",
+                                      "evidence": f"app-server 进程未能确认终止：{close}", "note": ""}
+                caps["read_status"] = {
+                    "state": "supported",
+                    "evidence": (f"app-server session/list 返回 {app_probe.get('sessions')} 个会话；"
+                                 f"getState={app_probe.get('state')}；{entry_ev}"),
+                    "note": "真实 app-server 只读响应（session/list + session/lifecycle/getState）",
+                }
+            else:
+                err = app_probe.get("error") or "未知错误"
+                caps["cancel"] = {"state": "unknown", "evidence": f"app-server 探测失败：{err}", "note": ""}
+                caps["read_status"] = {"state": "unknown", "evidence": f"app-server 探测失败：{err}", "note": ""}
+        else:
+            cancel_probe = _probe_spawn_cancel(channel, ["--acp"])
+            if cancel_probe["ok"]:
+                caps["cancel"] = {"state": "supported",
+                                  "evidence": f"{cancel_probe['detail']}；{entry_ev}",
+                                  "note": "真实 CLI --acp 进程启动并由 ACC 取消"}
+            else:
+                caps["cancel"] = {"state": "unknown",
+                                  "evidence": f"--acp 进程取消探测未通过：{cancel_probe['detail']}", "note": ""}
+            caps["read_status"] = {
+                "state": "unknown",
+                "evidence": (f"非 live 未验证会话状态读取（{entry_ev}）；"
+                             "只读观察状态另由 workbuddy-local-v1/workbuddy-ai-local-v1 提供"),
+                "note": "会话状态读取需 --live 或无头调用成功后才声明 supported",
+            }
+        if live:
+            if not entry_ok:
+                for cap in ("start", "resume", "send_message", "read_status"):
+                    caps[cap] = {"state": "unknown",
+                                 "evidence": f"入口不可用：{channel.get('probe_error') or entry_ev}", "note": ""}
+            else:
+                live_caps, _ = _live_probe(channel, prompt=prompt, timeout=timeout, cwd=cwd)
+                for cap, info in live_caps.items():
+                    if cap == "read_status" and caps.get(cap, {}).get("state") == "supported" \
+                            and info["state"] == "unknown":
+                        continue
+                    caps[cap] = info
+    for cap in SESSION_CONTROL_CAPS:
+        info = caps.get(cap) or {"state": "unknown", "evidence": "未验证", "note": ""}
+        acc_continuity.set_capability(conn, agent_id, "session_control", cap, info["state"],
+                                      info["evidence"], verified_by="acc control verify",
+                                      note=info.get("note", ""))
+    kernel.log(conn, "control.verified", "acc", agent_id=agent_id,
+               payload={"live": bool(live), "version": channel.get("version"),
+                        "capabilities": {c: caps[c]["state"] for c in SESSION_CONTROL_CAPS}})
+    conn.commit()
+    return {
+        "agent_id": agent_id, "display": channel["display"], "product": channel["product"],
+        "transport": channel["transport"], "version": channel.get("version"),
+        "script": channel.get("script"), "install_root": channel.get("install_root"),
+        "gate": channel.get("gate"), "reason": channel.get("reason"),
+        "live": bool(live), "checked_at": checked_at, "capabilities": caps,
+    }
+
+
+def cmd_control_verify(args) -> None:
+    conn = kernel.connect()
+    try:
+        result = verify_channel(conn, args.agent, install_dir=args.install_dir, live=args.live,
+                                timeout=args.timeout, prompt=args.prompt, cwd=args.cwd)
+    finally:
+        conn.close()
+    if args.format == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    print(f"{result['agent_id']}  {result['display']}  [{result['transport']}]  "
+          f"version={result['version'] or '?'}  live={result['live']}")
+    if result.get("gate"):
+        print(f"  门禁：{result['gate']}")
+    if result.get("reason"):
+        print(f"  结论：{result['reason']}")
+    for cap in SESSION_CONTROL_CAPS:
+        info = result["capabilities"][cap]
+        print(f"  {cap}: {info['state']}")
+        print(f"    证据：{info['evidence']}")
+        if info.get("note"):
+            print(f"    说明：{info['note']}")
+
+
 def add_parser(sub) -> None:
     pc = sub.add_parser(
         "control",
@@ -636,6 +1128,16 @@ def add_parser(sub) -> None:
                    help="不重新跑 --version，用上次探测结果")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_control_matrix, probe=True)
+
+    x = pc.add_parser("verify", help="按能力逐项验证控制通道并写入 adapter_capabilities（默认不调用模型；--live 做最小真实调用）")
+    x.add_argument("--agent", required=True, choices=list(CHANNEL_SPECS))
+    x.add_argument("--install-dir", default=None)
+    x.add_argument("--live", action="store_true", help="执行一次最小 headless 真实调用（临时工作目录；可能受登录/额度门禁限制）")
+    x.add_argument("--prompt", default="只回复 ACC_PROBE_OK")
+    x.add_argument("--timeout", type=float, default=60.0)
+    x.add_argument("--cwd", default=None)
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_control_verify)
 
     x = pc.add_parser("plan", help="只打印一次受控调用的 argv/环境，不执行")
     x.add_argument("--agent", required=True, choices=list(CHANNEL_SPECS))

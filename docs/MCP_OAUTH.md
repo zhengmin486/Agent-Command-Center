@@ -1,20 +1,33 @@
 # ACC 远程 MCP 的 OAuth 2.1 接入（v0.10 本地 Phase 1）
 
-状态：**本地版已实现并跑通自动化测试；尚未接公网隧道，也未完成真实 ChatGPT 连接器联调。**
+状态：**本地版已实现并跑通自动化测试；主仓库默认仍只监听 `127.0.0.1`。公网入口只在云主机副本上用 Pinggy 临时隧道做过试点（见 `docs/DOUBAO_CLOUD.md`）；固定 HTTPS 入口、限流与真实 ChatGPT 连接器装载尚未完成/未验证。**
+
+## 0. 公网与宿主接入状态矩阵（2026-12-22 统一口径）
+
+| 能力 | 状态 | 证据 / 说明 |
+| --- | --- | --- |
+| 本地 OAuth 2.1 + Streamable HTTP MCP（`127.0.0.1`） | 已验证 | `prototype/test_acc_oauth.py` 本地客户端流程（当前环境缺 `httpx2` 时该套件需先补依赖） |
+| 静态 Bearer connector token（sha256 存储、可撤销、scope/Work allowlist/过期） | 已实现并合并到主仓库 | `acc oauth connector-token`、`acc_oauth.issue_connector_token()`；云主机副本实测调用 12 个只读工具 |
+| 多 coordinator 映射（`chatgpt` / `doubao-cloud`）与 Host allowlist（含 `public_url`） | 已实现并合并到主仓库 | `acc_oauth.COORDINATOR_PROFILES`、`acc_mcp_http._transport_security()` |
+| Pinggy 临时公网 HTTPS 隧道 + 豆包自定义连接器 | 临时试点已验证 | 云主机副本 `cloud-run/`；URL 临时、不固定 |
+| 固定 HTTPS 入口 / 固定域名 | 未验证 | 需固定 tunnel/域名与连接器侧配置后联调 |
+| 真实 ChatGPT 连接器装载 | 未验证 | 需公网 HTTPS 入口与 ChatGPT 侧连接器配置 |
+| 限流 / 公网防暴力枚举 | 未实现 | 公网长期运行前必须补齐 |
+| 多用户登录 / 租户隔离 | 未实现（当前定位个人自托管） | 不在本阶段范围 |
 
 ## 1. 范围与边界
 
 本阶段只做本地闭环：
 
 - ACC 同时作为 **OAuth 2.1 Authorization Server** 与 **Resource Server**；协议端点复用官方 MCP Python SDK（`mcp>=2.4,<3`）的 OAuth 实现，不手写授权码/PKCE 协议。
-- 默认只监听 `127.0.0.1`；不开放公网、不提供隧道。
+- 主仓库默认只监听 `127.0.0.1`；`serve` 自身不创建隧道。公网访问依赖外部隧道（云主机副本用 Pinggy 临时隧道试点）或固定 HTTPS 反向代理，并需显式传入 `--public-url` 以启用对应 Host allowlist。
 - `/mcp` 只暴露 **12 个只读协调工具**；不暴露 `approval:decide`、`wake`、`node:*`、`executor:*`、`work:accept`、`artifact:verify`、`session.message`。
 - ChatGPT 固定映射到预置的 `chatgpt` Agent（`role=coordinator`、`formats=mcp`）；客户端注册不等于授权。
 - 不透明 access/refresh token 只保存 sha256 哈希；不保存明文 token。
 - CIMD 优先，DCR 作为兼容兜底；两者都必须经过一次性配对码 + 当前聊天里用户明确回复「批准/拒绝」后才产生 grant。
 - 工作项读取默认最小权限：批准时未用 `--work` 指定 Work 时，该 grant 的 `allowed_work_ids` 为空，不返回任何 Work 数据。
 
-未包含（后续阶段）：协调写入（创建/更新 Work、dispatch request、result submit）、`session.message`、公网 HTTPS/TLS 与隧道、真实 ChatGPT 接入操作、限流/多用户登录等。
+未包含（后续阶段）：协调写入（创建/更新 Work、dispatch request、result submit）、`session.message`、固定公网 HTTPS/TLS 入口与长期隧道、限流/多用户登录等。临时公网隧道试点与 connector token 实测见 `docs/DOUBAO_CLOUD.md` 与上方状态矩阵。
 
 ## 2. 本地启动
 
