@@ -323,6 +323,18 @@
 - 验证：`python prototype/test_acc_observe.py` 9 个用例通过（新增 3 个：有候选生成 draft 且重复扫描零新事件/零新交接包、无候选降级为 `takeover.unassigned`、排除 quota 不可用候选）；`llm_calls` 仍恒为 0。
 - 边界：自动提案只是受控接管的第一步，交付与唤醒仍需显式操作/审批；候选选择尚未结合能力矩阵实时探测（payload 记录 handoff receive 能力状态，失败时仍按 unknown 处理）。
 
+### DEC-037：v0.13 受控接管执行（审批门 + 接手 Attempt + 交接包交付）
+- 状态：Accepted（2026-12-21；实现与 fixture 测试完成）
+- 背景：v0.12 能在观察到 `needs_takeover` 时生成 draft 交接包，但从 draft 到实际接手仍依赖人工拼装 `session register` / `attempt start` / `handoff deliver`，既容易漏步骤也绕开了统一审批门。1.0 需要“观察 → 提案 → 用户审批 → 执行接管”的可审计闭环。
+- 决定：
+  1. 新增 `prototype/acc_takeover.py` 与 CLI `acc takeover request/apply`，遵守单内核多入口；不改动外部数据源、不调用模型。
+  2. `takeover request --handoff H-x [--risk low|medium|high] [--ttl-minutes N] [--note ...]`：要求交接包为 `draft`、Work 为 `blocked`、目标 Agent quota 可用；创建 pending 审批 `action=takeover.execute`，`scope=takeover:<H>:<work>-><to_agent>`，payload 含 handoff/work/from_attempt/to_agent 与交接包原始 payload 的 SHA256；相同 scope+payload 的 pending 审批复用不重复创建。
+  3. `takeover apply --handoff H-x --approval AP-x [--session S-x]`：要求审批 `approved`、未过期、未消费、action/work/agent/scope 匹配、指纹重算一致且当前交接包 payload 哈希与审批绑定值一致；在单个事务内创建（或复用同目标 Agent 的）running Attempt（若需新建，默认取目标 Agent 最近 active Session，找不到则拒绝并提示显式 `--session` 或先 `session register`）、把 Work 置为 `in_progress`、把交接包置为 `delivered` 并一次性消费审批（`consumed_by=takeover:<H>:<attempt>`），写 `attempt.started`/`handoff.delivered`/`takeover.applied` 事件。
+  4. 拒绝/过期/已消费审批、交接包内容在审批后变化、Work 非 blocked、目标 Agent quota 不可用、目标无 active Session、已有其他 Agent 的 running Attempt 等情况均拒绝执行且不产生部分状态变更。
+  5. 边界：`takeover apply` 不运行 `wake_command`、不自动调用外部 Agent；唤醒仍需独立审批与 `acc wake --execute`。接手方随后用 `acc resume` 与 `acc handoff ack` 继续。
+- 验证：`python prototype/test_acc_takeover.py` 5 个端到端用例通过（pending 门禁与聊天批准后 apply+ack、重复 request 复用、一次性审批防重放、拒绝审批、交接包内容变化失配、无 active Session、quota 排除）；`python prototype/test_acc.py` 33 tests OK / 1 skipped；`python prototype/test_acc_observe.py` 9 tests OK。
+- 边界：审批内容哈希绑定的是交接包原始 JSON 文本；artifact verify 更新交接包后需重新发起接管审批。当前仅支持同一 Work 单个 running Attempt 的严格模型；自动从观察层创建 pending 审批留待后续迭代。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

@@ -3778,6 +3778,19 @@ def cmd_observe_status(args):
     _import_v06("acc_observe").cmd_observe_status(args)
 
 
+# ---------------------------------------------------------------------------
+# v0.13 受控接管执行命令入口（实现见 acc_takeover.py）
+# ---------------------------------------------------------------------------
+
+
+def cmd_takeover_request(args):
+    _import_v06("acc_takeover").cmd_takeover_request(args)
+
+
+def cmd_takeover_apply(args):
+    _import_v06("acc_takeover").cmd_takeover_apply(args)
+
+
 # --------------------------------------------------------------------------- #
 # v0.8 Agent 两层能力命令入口（实现见 acc_agent_runtime.py）
 # --------------------------------------------------------------------------- #
@@ -4301,6 +4314,17 @@ def build_parser() -> argparse.ArgumentParser:
     x = po.add_parser("status", help="查看观察计数、最近扫描与累计（llm_calls 恒为 0）")
     x.add_argument("--observer-id", default=None); x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_observe_status)
+
+    # v0.13 受控接管执行（审批门）
+    ptk = sub.add_parser("takeover", help="受控接管：发起审批并在批准后创建接手 Attempt、交付 draft 交接包（v0.13）").add_subparsers(dest="sub", required=True)
+    x = ptk.add_parser("request", help="为 draft 交接包发起 pending 接管审批（不改变状态）")
+    x.add_argument("--handoff", required=True); x.add_argument("--risk", default="medium", choices=["low", "medium", "high"])
+    x.add_argument("--ttl-minutes", type=int, default=30); x.add_argument("--note", default="")
+    x.set_defaults(func=cmd_takeover_request)
+    x = ptk.add_parser("apply", help="凭已批准的接管审批创建接手 Attempt 并交付交接包")
+    x.add_argument("--handoff", required=True); x.add_argument("--approval", required=True)
+    x.add_argument("--session", default=None, help="指定接手 active Session（默认取目标 Agent 最近 active Session）")
+    x.set_defaults(func=cmd_takeover_apply)
 
     x = sub.add_parser("status", help="总览或单个工作项详情"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_status)
     return p
