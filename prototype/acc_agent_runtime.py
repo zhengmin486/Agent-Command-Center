@@ -11,20 +11,26 @@
 - 默认零 LLM：不执行 `acc agent run` 就不会发起任何模型调用。
 - API Key 只从环境变量读取（默认 `ACC_API_KEY`，可指定环境变量名），不写数据库、不打印、
   不进入事件 payload；模型调用与 token 消耗记录在 `model_calls`。
-- 独立 Agent 只能使用窄工具白名单；不能批准审批、核验产物、验收/退回工作项、执行桌面动作、
-  修改唤醒命令或执行任意 shell。需要审批只能发起 pending 请求，由用户/宿主决定。
+- 独立 Agent 只能使用工具白名单；不能批准审批、核验产物、验收/退回工作项、执行桌面动作、
+  修改唤醒命令。需要审批只能发起 pending 请求，由用户/宿主决定。
+- v1.10 起补受限工作区通用工具：fs_list / fs_read（只读）、fs_write（写文件）与 shell_run
+  （白名单命令），全部限定在 --workspace 目录内；fs_write / shell_run 必须先创建 pending 审批，
+  用户批准并消费该审批后才能执行，支持 `acc agent run --resume RUN-id` 继续被审批暂停的运行。
 - 仅支持 OpenAI 兼容 `/chat/completions` 协议；除本机回环测试/本地网关外，API 地址必须 HTTPS。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -37,7 +43,16 @@ DEFAULT_AGENT_ID = "acc-standalone"
 MAX_TOOL_OUTPUT = 12000
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SENSITIVE_ENV_RE = re.compile(r"(API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.IGNORECASE)
 ACC_PY = Path(__file__).resolve().parent / "acc.py"
+
+# v1.10 受限工作区通用工具边界
+DEFAULT_ALLOWED_COMMANDS = ("python", "python3", "py", "pytest", "node", "npm", "pnpm", "npx", "git")
+MAX_READ_BYTES = 512 * 1024
+MAX_READ_LINES = 1000
+MAX_WRITE_BYTES = 2 * 1024 * 1024
+MAX_SHELL_TIMEOUT = 120
+APPROVAL_TTL_SECONDS = 24 * 3600
 
 
 # --------------------------------------------------------------------------- #
@@ -250,6 +265,289 @@ def _build_attempt_artifact(a, ctx):
     return argv
 
 
+def _b(desc: str):
+    return {"type": "boolean", "description": desc}
+
+
+def _a(desc: str):
+    return {"type": "array", "items": {"type": "string"}, "description": desc}
+
+
+# --------------------------------------------------------------------------- #
+# v1.10 受限工作区通用工具（文件读写 + 白名单命令）
+# --------------------------------------------------------------------------- #
+
+def resolve_workspace(explicit=None) -> str:
+    raw = explicit if explicit is not None and str(explicit).strip() else (os.environ.get("ACC_AGENT_WORKSPACE") or "")
+    raw = str(raw).strip() or os.getcwd()
+    path = Path(os.path.expanduser(raw)).resolve()
+    if not path.exists():
+        raise ValueError(f"工作区不存在：{path}")
+    if not path.is_dir():
+        raise ValueError(f"工作区不是目录：{path}")
+    return str(path)
+
+
+def _is_within(root: Path, target: Path) -> bool:
+    try:
+        root_s = os.path.normcase(str(root))
+        target_s = os.path.normcase(str(target))
+        return os.path.commonpath([root_s, target_s]) == root_s
+    except ValueError:
+        return False
+
+
+def _workspace_rel(workspace: str, raw, default: str = "") -> tuple[Path, str]:
+    value = raw if raw is not None else default
+    if not isinstance(value, str):
+        raise ValueError("路径必须是字符串")
+    value = value.strip() or default
+    if "\x00" in value:
+        raise ValueError("路径包含非法字符")
+    root = Path(workspace).resolve()
+    target = (root / value).resolve(strict=False)
+    if not _is_within(root, target):
+        raise PermissionError(f"路径越界：{value}（只允许访问工作区 {root} 内的路径）")
+    rel = os.path.relpath(str(target), str(root)).replace(os.sep, "/")
+    return target, rel
+
+
+def _allowed_commands() -> list[str]:
+    raw = os.environ.get("ACC_AGENT_ALLOWED_COMMANDS")
+    if raw is not None and raw.strip():
+        items = [x.strip().lower() for x in raw.split(",") if x.strip()]
+    else:
+        items = list(DEFAULT_ALLOWED_COMMANDS)
+    out = []
+    for item in items:
+        name = item
+        for suffix in (".exe", ".cmd", ".bat"):
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
+        name = name.strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _decode_output(raw: bytes) -> str:
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _tool_fs_list(a, ctx):
+    target, rel = _workspace_rel(ctx["workspace"], a.get("path"), ".")
+    if not target.exists():
+        raise ValueError(f"目录不存在：{rel}")
+    if not target.is_dir():
+        raise ValueError(f"不是目录：{rel}")
+    limit = 200
+    entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    lines = [f"工作区目录 {rel}（共 {len(entries)} 项，最多显示 {limit} 项）："]
+    for p in entries[:limit]:
+        if p.is_symlink():
+            kind = "link"
+        elif p.is_dir():
+            kind = "dir"
+        else:
+            kind = "file"
+        size = ""
+        if kind == "file":
+            try:
+                size = f"\t{p.stat().st_size}"
+            except OSError:
+                size = ""
+        child_rel = os.path.relpath(str(p), str(Path(ctx["workspace"]).resolve())).replace(os.sep, "/")
+        lines.append(f"{kind}\t{child_rel}{size}")
+    if len(entries) > limit:
+        lines.append(f"…还有 {len(entries) - limit} 项未显示")
+    return True, "\n".join(lines)
+
+
+def _tool_fs_read(a, ctx):
+    if not isinstance(a.get("path"), str) or not a.get("path").strip():
+        raise ValueError("缺少参数：path")
+    target, rel = _workspace_rel(ctx["workspace"], a.get("path"))
+    if not target.exists():
+        raise ValueError(f"文件不存在：{rel}")
+    if target.is_dir():
+        raise ValueError(f"是目录不是文件：{rel}；请用 fs_list 查看目录")
+    start_line = a.get("start_line", 1)
+    max_lines = a.get("max_lines", 200)
+    if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+        raise ValueError("start_line 必须是 >=1 的整数")
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or not (1 <= max_lines <= MAX_READ_LINES):
+        raise ValueError(f"max_lines 必须是 1–{MAX_READ_LINES} 的整数")
+    with target.open("rb") as f:
+        data = f.read(MAX_READ_BYTES + 1)
+    truncated = len(data) > MAX_READ_BYTES
+    data = data[:MAX_READ_BYTES]
+    if b"\x00" in data[:8192]:
+        raise ValueError(f"二进制文件不支持用 fs_read 读取：{rel}")
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    total = len(lines)
+    start_idx = start_line - 1
+    selected = lines[start_idx:start_idx + max_lines]
+    if start_idx >= total:
+        body = "（起始行超出文件总行数）"
+    else:
+        end_line = start_idx + len(selected)
+        body = "\n".join(f"{start_line + i}: {line}" for i, line in enumerate(selected))
+        header = (f"文件 {rel}（共 {total} 行；显示第 {start_line}-{end_line} 行"
+                  + ("；文件过大已截断" if truncated else "") + "）：")
+        body = header + "\n" + body
+    return True, body
+
+
+def _prepare_fs_write(a, ctx):
+    if not isinstance(a.get("path"), str) or not a.get("path").strip():
+        raise ValueError("缺少参数：path")
+    content = a.get("content")
+    if not isinstance(content, str):
+        raise ValueError("content 必须是字符串")
+    create_dirs = a.get("create_dirs", True)
+    if not isinstance(create_dirs, bool):
+        raise ValueError("create_dirs 必须是布尔值")
+    target, rel = _workspace_rel(ctx["workspace"], a.get("path"))
+    if rel == ".":
+        raise ValueError("path 不能是工作区根目录")
+    if target.exists() and target.is_dir():
+        raise ValueError(f"目标路径是目录：{rel}")
+    parent = target.parent
+    if not create_dirs and not parent.exists():
+        raise ValueError(f"父目录不存在：{parent}（可设置 create_dirs=true）")
+    if parent.exists() and not parent.is_dir():
+        raise ValueError(f"父路径不是目录：{parent}")
+    data = content.encode("utf-8")
+    if len(data) > MAX_WRITE_BYTES:
+        raise ValueError(f"内容过大（{len(data)} 字节，最多 {MAX_WRITE_BYTES} 字节）")
+    digest = hashlib.sha256(data).hexdigest()
+    payload = {
+        "tool": "fs_write",
+        "workspace": ctx["workspace"],
+        "path": rel,
+        "content_bytes": len(data),
+        "content_sha256": digest,
+        "create_dirs": create_dirs,
+        "preview": content[:200],
+    }
+    return {
+        "action": "agent.fs.write",
+        "risk": "medium",
+        "scope": f"workspace:{rel}",
+        "payload": payload,
+        "summary": f"写入文件 {rel}（{len(data)} 字节，sha256={digest[:12]}…）",
+        "target": str(target),
+        "rel": rel,
+        "content": content,
+        "digest": digest,
+        "bytes": len(data),
+        "create_dirs": create_dirs,
+    }
+
+
+def _tool_fs_write(prepared, ctx):
+    target = Path(prepared["target"])
+    if prepared["create_dirs"]:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    data = prepared["content"].encode("utf-8")
+    target.write_bytes(data)
+    return True, f"已写入 {prepared['rel']}（{len(data)} 字节，sha256={prepared['digest']}）。"
+
+
+def _prepare_shell_run(a, ctx):
+    argv = a.get("argv")
+    if not isinstance(argv, list) or not argv or any(not isinstance(x, str) for x in argv):
+        raise ValueError("argv 必须是非空字符串数组，如 [\"python\", \"--version\"]")
+    if len(argv) > 64:
+        raise ValueError("argv 参数过多（最多 64 项）")
+    if any(not x or "\x00" in x for x in argv):
+        raise ValueError("argv 不能含空字符串或非法字符")
+    if any(len(x) > 4000 for x in argv):
+        raise ValueError("argv 单个参数过长（最多 4000 字符）")
+    cmd = argv[0].strip()
+    if os.path.basename(cmd) != cmd or "/" in cmd or "\\" in cmd or ":" in cmd:
+        raise ValueError("命令名不能带路径或盘符；只允许白名单内的命令名")
+    norm = cmd.lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if norm.endswith(suffix):
+            norm = norm[:-len(suffix)]
+    allowed = _allowed_commands()
+    if norm not in allowed:
+        raise ValueError(f"命令 {cmd} 不在白名单内（允许：{', '.join(allowed)}；可用 ACC_AGENT_ALLOWED_COMMANDS 配置）")
+    cwd, rel_cwd = _workspace_rel(ctx["workspace"], a.get("cwd"), ".")
+    if not cwd.exists() or not cwd.is_dir():
+        raise ValueError(f"cwd 不是工作区内的目录：{rel_cwd}")
+    timeout_s = a.get("timeout_s", 30)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or not (1 <= timeout_s <= MAX_SHELL_TIMEOUT):
+        raise ValueError(f"timeout_s 必须是 1–{MAX_SHELL_TIMEOUT} 的整数")
+    exe = shutil.which(cmd)
+    if not exe:
+        raise ValueError(f"命令 {cmd} 在本机不可用（PATH 中未找到）")
+    payload = {
+        "tool": "shell_run",
+        "workspace": ctx["workspace"],
+        "cwd": rel_cwd,
+        "argv": list(argv),
+        "timeout_s": timeout_s,
+    }
+    return {
+        "action": "agent.shell.run",
+        "risk": "high",
+        "scope": f"workspace:{rel_cwd}",
+        "payload": payload,
+        "summary": f"执行命令：{' '.join(argv[:8])}{' …' if len(argv) > 8 else ''}（cwd={rel_cwd}，超时 {timeout_s}s）",
+        "exe": exe,
+        "argv": list(argv),
+        "cwd": str(cwd),
+        "rel_cwd": rel_cwd,
+        "timeout_s": timeout_s,
+    }
+
+
+def _tool_shell_run(prepared, ctx):
+    env = {}
+    key_env = ctx.get("api_key_env") or DEFAULT_API_KEY_ENV
+    for k, v in os.environ.items():
+        if k == key_env or SENSITIVE_ENV_RE.search(k):
+            continue
+        env[k] = v
+    env["ACC_AGENT_WORKSPACE"] = ctx["workspace"]
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    kwargs = {}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(
+            [prepared["exe"], *prepared["argv"][1:]],
+            cwd=prepared["cwd"], env=env, shell=False,
+            capture_output=True, timeout=prepared["timeout_s"], **kwargs,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = _decode_output(exc.stdout or b"")
+        err = _decode_output(exc.stderr or b"")
+        text = (f"ERROR: 命令超时（{prepared['timeout_s']}s）。\nSTDOUT:\n{out[-4000:] or '（空）'}\n"
+                f"STDERR:\n{err[-4000:] or '（空）'}")
+        return False, text
+    except OSError as exc:
+        return False, f"ERROR: 无法启动命令：{exc}"
+    out = _decode_output(proc.stdout or b"")
+    err = _decode_output(proc.stderr or b"")
+    if len(out) > 8000:
+        out = out[:8000] + "\n…（stdout 已截断）"
+    if len(err) > 4000:
+        err = err[:4000] + "\n…（stderr 已截断）"
+    text = f"exit_code={proc.returncode}\nSTDOUT:\n{out or '（空）'}\nSTDERR:\n{err or '（空）'}"
+    return proc.returncode == 0, text
+
+
 def _obj(properties=None, required=None):
     return {
         "type": "object",
@@ -351,11 +649,45 @@ TOOL_SPECS = {
         }, ["attempt", "fence", "locator"]),
         "build": _build_attempt_artifact,
     },
+    "fs_list": {
+        "description": "列出受限工作区内的目录（只读，最多 200 项）。path 为工作区相对路径，默认当前目录。",
+        "parameters": _obj({"path": _s("工作区内相对目录路径，默认 .")}),
+        "handler": _tool_fs_list,
+    },
+    "fs_read": {
+        "description": "读取受限工作区内的文本文件（只读，按行返回，最多 512KB / 1000 行）。",
+        "parameters": _obj({
+            "path": _s("工作区内相对文件路径"),
+            "start_line": _i("起始行号（从 1 开始，默认 1）"),
+            "max_lines": _i("最多读取行数（1–1000，默认 200）"),
+        }, ["path"]),
+        "handler": _tool_fs_read,
+    },
+    "fs_write": {
+        "description": "写入受限工作区内的文本文件（创建/覆盖）。属于副作用操作：会先创建 pending 审批并暂停运行，用户批准后执行 acc agent run --resume RUN-id 才会真正写入。",
+        "parameters": _obj({
+            "path": _s("工作区内相对文件路径"),
+            "content": _s("要写入的完整文本内容（UTF-8）"),
+            "create_dirs": _b("父目录不存在时是否自动创建（默认 true）"),
+        }, ["path", "content"]),
+        "prepare": _prepare_fs_write,
+        "handler": _tool_fs_write,
+    },
+    "shell_run": {
+        "description": "在受限工作区内执行白名单命令（不经过 shell，argv 数组传参）。属于高风险副作用操作：会先创建 pending 审批并暂停运行，用户批准后执行 acc agent run --resume RUN-id 才会真正运行；子进程环境已剔除 API Key/Token 等敏感变量。",
+        "parameters": _obj({
+            "argv": _a("命令与参数数组，如 [\"python\", \"-c\", \"print(1)\"] 或 [\"git\", \"status\"]"),
+            "cwd": _s("工作区内工作目录，默认 ."),
+            "timeout_s": _i("超时秒数（1–120，默认 30）"),
+        }, ["argv"]),
+        "prepare": _prepare_shell_run,
+        "handler": _tool_shell_run,
+    },
 }
 
 FORBIDDEN_TOOL_NAMES = [
     "acc_approval_decide", "acc_work_accept", "acc_work_reject", "acc_artifact_verify",
-    "acc_executor_act", "acc_wake", "acc_agent_wake_config", "shell/任意命令",
+    "acc_executor_act", "acc_wake", "acc_agent_wake_config", "任意未在白名单内的命令/绕过审批的写操作",
 ]
 
 
@@ -392,11 +724,82 @@ def _run_acc_cli(*args, timeout: int = 60):
     return proc.returncode, text
 
 
-def _execute_tool(conn, run_id: str, agent_id: str, work_id, name: str, raw_args) -> tuple[bool, str, bool]:
+def _find_or_create_approval(conn, run_id: str, agent_id: str, work_id, action: str, scope: str,
+                             risk: str, payload_obj: dict, summary: str) -> dict:
+    """查找同一动作的已批准（一次性消费）或 pending 审批；没有则创建 pending。"""
+    payload_text = kernel.canonical_payload(payload_obj)
+    try:
+        kernel.expire_approvals(conn)
+    except Exception:
+        pass
+    now = kernel.now()
+    rows = conn.execute(
+        "SELECT * FROM approvals WHERE agent_id=? AND action=? AND status IN ('approved','pending')"
+        " AND consumed_at IS NULL ORDER BY CASE status WHEN 'approved' THEN 0 ELSE 1 END, id",
+        (agent_id, action),
+    ).fetchall()
+    for r in rows:
+        if r["scope"] != scope or r["risk"] != risk or (r["payload"] or "") != payload_text:
+            continue
+        if (r["work_id"] or None) != (work_id or None):
+            continue
+        if r["expires_at"]:
+            try:
+                expired = kernel.parse_iso_dt(r["expires_at"]) <= datetime.now(timezone.utc)
+            except Exception:
+                expired = False
+            if expired:
+                if r["status"] == "approved":
+                    conn.execute("UPDATE approvals SET status='expired' WHERE id=? AND status='approved'", (r["id"],))
+                    kernel.log(conn, "approval.expired", "acc", work_id=r["work_id"], agent_id=agent_id,
+                               payload={"approval": r["id"], "expires_at": r["expires_at"]})
+                    conn.commit()
+                continue
+        if r["status"] == "approved":
+            cur = conn.execute(
+                "UPDATE approvals SET consumed_at=?, consumed_by=? WHERE id=? AND status='approved' AND consumed_at IS NULL",
+                (now, run_id, r["id"]),
+            )
+            if cur.rowcount == 1:
+                kernel.log(conn, "approval.consumed", agent_id, work_id=r["work_id"], agent_id=agent_id,
+                           payload={"approval": r["id"], "by": run_id, "via": "agent.tool", "action": action})
+                conn.commit()
+                return {"approved": True, "id": r["id"], "action": action, "scope": scope, "risk": risk,
+                        "fingerprint": r["fingerprint"], "summary": summary}
+            continue
+        return {"approved": False, "id": r["id"], "action": action, "scope": scope, "risk": risk,
+                "fingerprint": r["fingerprint"], "summary": summary}
+    rej = conn.execute(
+        "SELECT * FROM approvals WHERE agent_id=? AND action=? AND status='rejected' AND scope=? AND risk=?"
+        " AND COALESCE(payload,'')=? AND COALESCE(work_id,'')=? ORDER BY id DESC LIMIT 1",
+        (agent_id, action, scope, risk, payload_text, work_id or ""),
+    ).fetchone()
+    if rej:
+        return {"approved": False, "rejected": True, "id": rej["id"], "action": action, "scope": scope,
+                "risk": risk, "fingerprint": rej["fingerprint"], "summary": summary}
+    expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + APPROVAL_TTL_SECONDS))
+    fp = kernel.approval_fingerprint(work_id, None, agent_id, action, scope, risk, expires_at, payload_text)
+    apid = kernel.next_id(conn, "approvals", "AP")
+    note = "独立 Agent 通用工具动作，等待用户批准"
+    conn.execute(
+        "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, payload, risk, fingerprint,"
+        " status, expires_at, note, requested_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (apid, work_id, None, agent_id, action, scope, payload_text, risk, fp,
+         "pending", expires_at, note, agent_id, now),
+    )
+    kernel.log(conn, "approval.requested", agent_id, work_id=work_id, agent_id=agent_id,
+               payload={"approval": apid, "action": action, "scope": scope, "risk": risk, "fingerprint": fp,
+                        "expires_at": expires_at, "note": note, "payload": payload_text, "via": "agent.tool"})
+    conn.commit()
+    return {"approved": False, "id": apid, "action": action, "scope": scope, "risk": risk,
+            "fingerprint": fp, "summary": summary}
+
+
+def _execute_tool(conn, run_id: str, agent_id: str, work_id, name: str, raw_args, ctx=None) -> tuple[bool, str, bool]:
     """返回 (ok, content_for_model, denied)。"""
     if name not in TOOL_SPECS:
         content = (f"ERROR: 工具 {name} 不在 ACC 独立 Agent 白名单中（禁止审批决定、验收、核验产物、"
-                   "桌面执行、唤醒配置或任意 shell）。")
+                   "桌面执行、唤醒配置、非白名单命令或绕过审批的写操作）。")
         kernel.log(conn, "agent.tool_denied", agent_id, work_id=work_id, agent_id=agent_id,
                    payload={"run": run_id, "tool": name, "reason": "not_in_whitelist"})
         conn.commit()
@@ -427,7 +830,12 @@ def _execute_tool(conn, run_id: str, agent_id: str, work_id, name: str, raw_args
                    payload={"run": run_id, "tool": name, "ok": False, "error": "non_object_args"})
         conn.commit()
         return False, content, False
-    ctx = {"agent_id": agent_id, "work_id": work_id, "run_id": run_id}
+    if ctx is None:
+        ctx = {}
+    ctx.setdefault("agent_id", agent_id)
+    ctx.setdefault("work_id", work_id)
+    ctx.setdefault("run_id", run_id)
+    ctx.setdefault("waiting_approvals", [])
     # 尝试级归属校验：独立 Agent 只能推进属于自己的 Attempt（fence 仍由内核二次校验）。
     if name in ("acc_attempt_progress", "acc_attempt_artifact"):
         target = parsed.get("attempt")
@@ -439,6 +847,78 @@ def _execute_tool(conn, run_id: str, agent_id: str, work_id, name: str, raw_args
                        payload={"run": run_id, "tool": name, "reason": "attempt_not_owned"})
             conn.commit()
             return False, content, True
+    # 需要审批的副作用通用工具：先校验参数/路径边界，再查找或创建 pending 审批。
+    if "prepare" in spec:
+        try:
+            prepared = spec["prepare"](parsed, ctx)
+        except Exception as exc:
+            content = f"ERROR: 工具参数无效或越界：{exc}"
+            kernel.log(conn, "agent.tool_called", agent_id, work_id=work_id, agent_id=agent_id,
+                       payload={"run": run_id, "tool": name, "ok": False, "error": str(exc)[:300]})
+            conn.commit()
+            return False, content, False
+        approval = _find_or_create_approval(
+            conn, run_id, agent_id, work_id, prepared["action"], prepared["scope"], prepared["risk"],
+            prepared["payload"], prepared["summary"],
+        )
+        if approval.get("rejected"):
+            content = (f"ERROR: 用户已拒绝此操作（审批 {approval['id']}）：{prepared['summary']}。"
+                       "不要再次尝试同一操作；请向用户说明或调整方案。")
+            kernel.log(conn, "agent.tool_denied", agent_id, work_id=work_id, agent_id=agent_id,
+                       payload={"run": run_id, "tool": name, "reason": "approval_rejected",
+                                "approval": approval["id"], "arguments": _short(parsed, 600)})
+            conn.commit()
+            return False, content, True
+        if not approval["approved"]:
+            item = {
+                "approval_id": approval["id"], "action": approval["action"], "scope": approval["scope"],
+                "risk": approval["risk"], "fingerprint": approval["fingerprint"],
+                "summary": approval["summary"], "payload": prepared["payload"],
+            }
+            if not any(x["approval_id"] == item["approval_id"] for x in ctx["waiting_approvals"]):
+                ctx["waiting_approvals"].append(item)
+            content = (
+                f"WAITING_APPROVAL: 操作「{prepared['summary']}」需要用户批准，尚未执行。"
+                f"已创建/复用 pending 审批 {approval['id']}（action={approval['action']}，risk={approval['risk']}，"
+                f"fingerprint={approval['fingerprint']}）。请提示用户运行 acc approval ask --id {approval['id']}，"
+                f"用户回复「批准」后执行 acc approval reply --id {approval['id']} --reply \"批准\" "
+                f"--fingerprint {approval['fingerprint']}，再运行 acc agent run --resume {run_id} 继续。"
+                "不要声称操作已执行或已获批准。"
+            )
+            kernel.log(conn, "agent.tool_called", agent_id, work_id=work_id, agent_id=agent_id,
+                       payload={"run": run_id, "tool": name, "ok": False, "approval_pending": approval["id"],
+                                "arguments": _short(parsed, 600)})
+            conn.commit()
+            return False, content, False
+        try:
+            ok, text = spec["handler"](prepared, ctx)
+            ok = bool(ok)
+        except Exception as exc:
+            ok, text = False, f"ERROR: 工具执行失败：{exc}"
+        if len(text) > MAX_TOOL_OUTPUT:
+            text = text[:MAX_TOOL_OUTPUT] + "\n…（输出已截断）"
+        kernel.log(conn, "agent.tool_called", agent_id, work_id=work_id, agent_id=agent_id,
+                   payload={"run": run_id, "tool": name, "ok": ok, "approval": approval["id"],
+                            "arguments": _short(parsed, 600)})
+        conn.commit()
+        return ok, text, False
+    # 只读通用工具（fs_list / fs_read）：无需审批，但仍受工作区边界约束。
+    if "handler" in spec:
+        try:
+            ok, text = spec["handler"](parsed, ctx)
+            ok = bool(ok)
+        except Exception as exc:
+            content = f"ERROR: 工具参数无效或越界：{exc}"
+            kernel.log(conn, "agent.tool_called", agent_id, work_id=work_id, agent_id=agent_id,
+                       payload={"run": run_id, "tool": name, "ok": False, "error": str(exc)[:300]})
+            conn.commit()
+            return False, content, False
+        if len(text) > MAX_TOOL_OUTPUT:
+            text = text[:MAX_TOOL_OUTPUT] + "\n…（输出已截断）"
+        kernel.log(conn, "agent.tool_called", agent_id, work_id=work_id, agent_id=agent_id,
+                   payload={"run": run_id, "tool": name, "ok": ok, "arguments": _short(parsed, 600)})
+        conn.commit()
+        return ok, text, False
     try:
         argv = spec["build"](parsed, ctx)
     except ValueError as exc:
@@ -595,8 +1075,16 @@ def build_layers(conn=None, api_key_env=None, model=None, base_url=None) -> dict
                 "model_cost_owner": "ACC 独立 API 层（记录在 model_calls，不保存 API Key）",
                 "tool_whitelist": list(TOOL_SPECS),
                 "forbidden": FORBIDDEN_TOOL_NAMES,
+                "workspace": {
+                    "default": "cwd",
+                    "env": "ACC_AGENT_WORKSPACE",
+                    "cli": "--workspace",
+                    "approval_required_tools": ["fs_write", "shell_run"],
+                    "readonly_tools": ["fs_list", "fs_read"],
+                    "allowed_commands": _allowed_commands(),
+                },
                 "audit": {"tables": ["agent_runs", "model_calls", "events"], "stores_api_key": False},
-                "note": "只有显式执行 acc agent run 才会调用模型；批准/验收/核验/桌面执行不在工具权限内。",
+                "note": "只有显式执行 acc agent run 才会调用模型；批准/验收/核验/桌面执行不在工具权限内；通用工具限定在工作区，写文件/执行命令需先创建 pending 审批并消费批准。",
             },
         },
         "recent_runs": recent,
@@ -627,6 +1115,8 @@ def cmd_agent_layers(args):
         if s["missing"]:
             print("    未就绪：" + "；".join(s["missing"]))
         print(f"    工具白名单（{len(s['tool_whitelist'])}）：{', '.join(s['tool_whitelist'])}")
+        print(f"    通用工具工作区：--workspace / ACC_AGENT_WORKSPACE（默认当前目录）；需审批：{', '.join(s['workspace']['approval_required_tools'])}")
+        print(f"    命令白名单：{', '.join(s['workspace']['allowed_commands'])}（可用 ACC_AGENT_ALLOWED_COMMANDS 覆盖）")
         print(f"    禁止：{', '.join(s['forbidden'])}")
         print(f"    审计：{', '.join(s['audit']['tables'])}（不保存 API Key）")
         if out["recent_runs"]:
@@ -671,6 +1161,24 @@ def _message_content_text(content) -> str:
     return str(content)
 
 
+def _system_prompt_for(agent_id: str, work_id, workspace: str) -> str:
+    allowed = ", ".join(_allowed_commands())
+    return (
+        "你是 ACC 的独立 Agent 层（standalone_api），直接由用户配置的 OpenAI 兼容模型 API 驱动，"
+        "不依赖豆包或其他宿主。ACC 内核是确定性协调系统：状态必须来自工具结果，不得编造。\n"
+        "规则：\n"
+        "1. 先查询再回答；涉及工作项状态时先调用 acc_status / acc_resume 等只读工具。\n"
+        "2. 只可使用提供的工具白名单；不得尝试审批决定、验收/退回工作项、核验产物、执行桌面动作、修改唤醒命令。\n"
+        "3. 通用工具（fs_list/fs_read/fs_write/shell_run）只能访问工作区内的路径：当前工作区=" + workspace + "。\n"
+        "   fs_list/fs_read 只读直接用；fs_write 与 shell_run 是副作用/高风险动作，会创建 pending 审批并暂停运行，"
+        "用户批准后按提示执行 acc agent run --resume <RUN> 继续；绝不要声称未执行的动作已成功。\n"
+        "   shell_run 不经过 shell，必须用 argv 数组，只允许命令名：" + allowed + "。\n"
+        "4. 需要 ACC 审批时只能调用 acc_approval_request 创建 pending 请求，不能自己批准。\n"
+        "5. 工具返回 ERROR / WAITING_APPROVAL 时如实说明失败或等待原因，不要编造用户批准。\n"
+        "6. 回答简洁中文；当前 agent_id=" + agent_id + (f"，work_id={work_id}" if work_id else "") + "。"
+    )
+
+
 def cmd_agent_run(args):
     cfg = resolve_config(getattr(args, "api_key_env", None), getattr(args, "model", None),
                          getattr(args, "base_url", None))
@@ -686,15 +1194,28 @@ def cmd_agent_run(args):
         kernel.die("--max-steps 范围 1–20。")
     if timeout_s <= 0 or timeout_s > 600:
         kernel.die("--timeout 范围 1–600 秒。")
-    prompt = args.prompt
+
+    resume_id = (getattr(args, "resume", None) or "").strip()
+    prompt = getattr(args, "prompt", None)
     if prompt == "-":
         prompt = sys.stdin.read()
-    if not str(prompt or "").strip():
-        kernel.die("需要 --prompt \"...\"（或 --prompt - 从标准输入读取），不能为空。")
-    agent_id = (getattr(args, "agent", None) or DEFAULT_AGENT_ID).strip()
-    if not agent_id or re.search(r"\s", agent_id):
+    prompt = str(prompt or "")
+    explicit_ws = getattr(args, "workspace", None)
+    if not resume_id and not prompt.strip():
+        kernel.die("需要 --prompt \"...\"（或 --prompt - 从标准输入读取），或使用 --resume RUN-id 继续等待审批的运行。")
+    if resume_id and prompt.strip():
+        kernel.die("--resume 时不要再传 --prompt；继续同一运行的对话记录即可。")
+    requested_agent = (getattr(args, "agent", None) or "").strip()
+    if requested_agent and re.search(r"\s", requested_agent):
         kernel.die("--agent 不能含空白字符。")
+    agent_id = requested_agent or DEFAULT_AGENT_ID
     work_id = (getattr(args, "work", None) or "").strip() or None
+    workspace = ""
+    if not resume_id:
+        try:
+            workspace = resolve_workspace(explicit_ws)
+        except ValueError as exc:
+            kernel.die(str(exc))
     work_exists = False
 
     conn = kernel.connect()
@@ -708,40 +1229,78 @@ def cmd_agent_run(args):
     prompt_tokens = completion_tokens = total_tokens = 0
     call_count = 0
     tool_summaries = []
+    messages = []
+    ctx = {"waiting_approvals": []}
     try:
-        if work_id:
-            kernel.get_row(conn, "work_items", work_id, "工作项")
-            work_exists = True
-        _ensure_agent(conn, agent_id)
-        run_id = kernel.next_id(conn, "agent_runs", "RUN")
-        conn.execute(
-            "INSERT INTO agent_runs(id, ts, agent_id, work_id, layer, provider, model, base_url, api_key_env,"
-            " status, steps, tool_calls, prompt_tokens, completion_tokens, total_tokens, final_text, error,"
-            " started_at, ended_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (run_id, started, agent_id, work_id, "standalone_api", cfg["provider"], cfg["model"],
-             cfg["safe_base_url"], cfg["api_key_env"], "running", 0, 0, 0, 0, 0, "", "", started, None),
-        )
-        kernel.log(conn, "agent.run.started", agent_id, work_id=work_id, agent_id=agent_id,
-                   payload={"run": run_id, "layer": "standalone_api", "provider": cfg["provider"],
-                            "model": cfg["model"], "base_url": cfg["safe_base_url"],
-                            "api_key_env": cfg["api_key_env"], "max_steps": max_steps})
-        conn.commit()
+        if resume_id:
+            row = conn.execute("SELECT * FROM agent_runs WHERE id=?", (resume_id,)).fetchone()
+            if row is None:
+                kernel.die(f"独立 API Agent 运行不存在：{resume_id}")
+            if row["status"] != "waiting_approval":
+                kernel.die(f"只能 --resume waiting_approval 的运行；{resume_id} 当前状态为 {row['status']}。")
+            if requested_agent and requested_agent != row["agent_id"]:
+                kernel.die(f"--agent 与运行记录不一致：{requested_agent} != {row['agent_id']}")
+            if work_id and row["work_id"] and work_id != row["work_id"]:
+                kernel.die(f"--work 与运行记录不一致：{work_id} != {row['work_id']}")
+            agent_id = row["agent_id"]
+            work_id = row["work_id"]
+            if work_id:
+                kernel.get_row(conn, "work_items", work_id, "工作项")
+                work_exists = True
+            stored_ws = row["workspace"] or resolve_workspace(None)
+            if explicit_ws is not None and str(explicit_ws).strip():
+                try:
+                    given_ws = resolve_workspace(explicit_ws)
+                except ValueError as exc:
+                    kernel.die(str(exc))
+                if given_ws != stored_ws:
+                    kernel.die("--resume 的 --workspace 与原运行不一致；审批与工作区边界绑定，不能切换。")
+            workspace = stored_ws
+            try:
+                messages = json.loads(row["transcript"] or "[]")
+            except Exception:
+                messages = None
+            if not isinstance(messages, list) or not messages:
+                kernel.die(f"运行 {resume_id} 缺少可恢复的对话记录（transcript）。")
+            run_id = resume_id
+            started = row["started_at"] or started
+            steps = int(row["steps"] or 0)
+            tool_count = int(row["tool_calls"] or 0)
+            prompt_tokens = int(row["prompt_tokens"] or 0)
+            completion_tokens = int(row["completion_tokens"] or 0)
+            total_tokens = int(row["total_tokens"] or 0)
+            conn.execute("UPDATE agent_runs SET status='running', error='', ended_at=NULL WHERE id=?", (run_id,))
+            kernel.log(conn, "agent.run.resumed", agent_id, work_id=work_id if work_exists else None, agent_id=agent_id,
+                       payload={"run": run_id, "workspace": workspace, "steps": steps, "model": cfg["model"],
+                                "base_url": cfg["safe_base_url"]})
+            conn.commit()
+        else:
+            if work_id:
+                kernel.get_row(conn, "work_items", work_id, "工作项")
+                work_exists = True
+            _ensure_agent(conn, agent_id)
+            run_id = kernel.next_id(conn, "agent_runs", "RUN")
+            conn.execute(
+                "INSERT INTO agent_runs(id, ts, agent_id, work_id, layer, provider, model, base_url, api_key_env,"
+                " status, steps, tool_calls, prompt_tokens, completion_tokens, total_tokens, final_text, error,"
+                " started_at, ended_at, workspace, transcript) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, started, agent_id, work_id, "standalone_api", cfg["provider"], cfg["model"],
+                 cfg["safe_base_url"], cfg["api_key_env"], "running", 0, 0, 0, 0, 0, "", "", started, None,
+                 workspace, None),
+            )
+            kernel.log(conn, "agent.run.started", agent_id, work_id=work_id, agent_id=agent_id,
+                       payload={"run": run_id, "layer": "standalone_api", "provider": cfg["provider"],
+                                "model": cfg["model"], "base_url": cfg["safe_base_url"],
+                                "api_key_env": cfg["api_key_env"], "max_steps": max_steps,
+                                "workspace": workspace})
+            conn.commit()
+            messages = [
+                {"role": "system", "content": _system_prompt_for(agent_id, work_id, workspace)},
+                {"role": "user", "content": prompt},
+            ]
 
-        system_prompt = (
-            "你是 ACC 的独立 Agent 层（standalone_api），直接由用户配置的 OpenAI 兼容模型 API 驱动，"
-            "不依赖豆包或其他宿主。ACC 内核是确定性协调系统：状态必须来自工具结果，不得编造。\n"
-            "规则：\n"
-            "1. 先查询再回答；涉及工作项状态时先调用 acc_status / acc_resume 等只读工具。\n"
-            "2. 只可使用提供的工具白名单；不得尝试审批决定、验收/退回工作项、核验产物、执行桌面动作、"
-            "修改唤醒命令或执行任意 shell。\n"
-            "3. 需要审批时只能调用 acc_approval_request 创建 pending 请求，不能自己批准。\n"
-            "4. 工具返回 ERROR 时如实说明失败原因，不要假装成功；不要编造用户批准。\n"
-            "5. 回答简洁中文；当前 agent_id=" + agent_id + (f"，work_id={work_id}" if work_id else "") + "。"
-        )
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": str(prompt)},
-        ]
+        ctx = {"agent_id": agent_id, "work_id": work_id if work_exists else None, "run_id": run_id,
+               "workspace": workspace, "api_key_env": cfg["api_key_env"], "waiting_approvals": []}
         tools = tool_schemas()
 
         while steps < max_steps:
@@ -770,6 +1329,7 @@ def cmd_agent_run(args):
                     status = "failed"
                     error = "模型返回空内容且无工具调用"
                 else:
+                    messages.append({"role": "assistant", "content": content_text})
                     final_text = content_text
                     status = "completed"
                 break
@@ -802,35 +1362,60 @@ def cmd_agent_run(args):
             for call_id, name, raw_args in pending_calls:
                 tool_count += 1
                 ok, content, denied = _execute_tool(conn, run_id, agent_id, work_id if work_exists else None,
-                                                     name, raw_args)
+                                                     name, raw_args, ctx)
                 tool_summaries.append({"name": name, "ok": bool(ok), "denied": bool(denied)})
                 messages.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": content})
+            if ctx["waiting_approvals"]:
+                status = "waiting_approval"
+                ap_ids = ", ".join(str(x["approval_id"]) for x in ctx["waiting_approvals"])
+                error = f"等待用户批准：{ap_ids}"
+                break
         else:
             status = "max_steps"
             error = f"达到 max_steps={max_steps} 仍未得到最终回复"
 
-        # 状态收尾（失败也保留已发生的调用/token/工具审计）
+        # 状态收尾（失败/等待审批也保留已发生的调用/token/工具审计与对话记录）
+        try:
+            transcript_json = json.dumps(messages, ensure_ascii=False)
+        except Exception:
+            transcript_json = None
         conn.execute(
             "UPDATE agent_runs SET status=?, steps=?, tool_calls=?, prompt_tokens=?, completion_tokens=?,"
-            " total_tokens=?, final_text=?, error=?, ended_at=? WHERE id=?",
+            " total_tokens=?, final_text=?, error=?, ended_at=?, workspace=?, transcript=? WHERE id=?",
             (status, steps, tool_count, prompt_tokens, completion_tokens, total_tokens,
-             final_text, error[:1000], kernel.now(), run_id),
+             final_text, error[:1000], kernel.now(), workspace, transcript_json, run_id),
         )
-        event_type = "agent.run.completed" if status == "completed" else "agent.run.failed"
+        if status == "completed":
+            event_type = "agent.run.completed"
+            ev_payload = {"run": run_id, "status": status, "steps": steps, "model_calls": call_count,
+                          "tool_calls": tool_count, "total_tokens": total_tokens}
+        elif status == "waiting_approval":
+            event_type = "agent.run.waiting_approval"
+            ev_payload = {"run": run_id, "status": status, "steps": steps, "model_calls": call_count,
+                          "tool_calls": tool_count, "total_tokens": total_tokens,
+                          "approvals": [x["approval_id"] for x in ctx["waiting_approvals"]]}
+        else:
+            event_type = "agent.run.failed"
+            ev_payload = {"run": run_id, "status": status, "steps": steps, "model_calls": call_count,
+                          "tool_calls": tool_count, "total_tokens": total_tokens,
+                          "error": error[:500] if error else ""}
         kernel.log(conn, event_type, agent_id, work_id=work_id if work_exists else None, agent_id=agent_id,
-                   payload={"run": run_id, "status": status, "steps": steps, "model_calls": call_count,
-                            "tool_calls": tool_count, "total_tokens": total_tokens,
-                            "error": error[:500] if error else ""})
+                   payload=ev_payload)
         conn.commit()
     except SystemExit:
         raise
     except Exception as exc:
         if run_id:
             err = _redact(str(exc), cfg["api_key"])[:1000]
+            try:
+                transcript_json = json.dumps(messages, ensure_ascii=False) if messages else None
+            except Exception:
+                transcript_json = None
             conn.execute(
                 "UPDATE agent_runs SET status='failed', steps=?, tool_calls=?, prompt_tokens=?, completion_tokens=?,"
-                " total_tokens=?, final_text=?, error=?, ended_at=? WHERE id=?",
-                (steps, tool_count, prompt_tokens, completion_tokens, total_tokens, final_text, err, kernel.now(), run_id),
+                " total_tokens=?, final_text=?, error=?, ended_at=?, transcript=? WHERE id=?",
+                (steps, tool_count, prompt_tokens, completion_tokens, total_tokens, final_text, err, kernel.now(),
+                 transcript_json, run_id),
             )
             kernel.log(conn, "agent.run.failed", agent_id, work_id=work_id if work_exists else None, agent_id=agent_id,
                        payload={"run": run_id, "status": "failed", "error": err[:500]})
@@ -839,22 +1424,44 @@ def cmd_agent_run(args):
     finally:
         conn.close()
 
-    if status != "completed":
-        if getattr(args, "format", "text") == "json":
+    out_format = getattr(args, "format", "text")
+    if status == "waiting_approval":
+        waiting = ctx.get("waiting_approvals", [])
+        if out_format == "json":
             print(json.dumps({
                 "version": VERSION, "run_id": run_id, "layer": "standalone_api", "agent_id": agent_id,
-                "work_id": work_id, "status": status, "steps": steps, "model_calls": call_count,
-                "tool_calls": tool_summaries, "tokens": {"prompt": prompt_tokens, "completion": completion_tokens,
-                                                         "total": total_tokens},
+                "work_id": work_id, "workspace": workspace, "status": status, "steps": steps,
+                "model_calls": call_count, "tool_calls": tool_summaries,
+                "tokens": {"prompt": prompt_tokens, "completion": completion_tokens, "total": total_tokens},
+                "final": final_text, "error": error, "waiting_approvals": waiting,
+                "resume": f"acc agent run --resume {run_id}",
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(f"[ACC standalone_api] run={run_id} 已暂停，等待用户批准：")
+            for item in waiting:
+                print(f"  - {item['approval_id']} [{item['risk']}] {item['action']}：{item['summary']}"
+                      f"（fingerprint={item['fingerprint']}）")
+            if waiting:
+                apid = waiting[0]["approval_id"]
+                print(f"  下一步：acc approval ask --id {apid} → 用户回复「批准」→ acc approval reply --id {apid} "
+                      f"--reply \"批准\" --fingerprint <fp> → acc agent run --resume {run_id}")
+        return
+    if status != "completed":
+        if out_format == "json":
+            print(json.dumps({
+                "version": VERSION, "run_id": run_id, "layer": "standalone_api", "agent_id": agent_id,
+                "work_id": work_id, "workspace": workspace, "status": status, "steps": steps,
+                "model_calls": call_count, "tool_calls": tool_summaries,
+                "tokens": {"prompt": prompt_tokens, "completion": completion_tokens, "total": total_tokens},
                 "final": final_text, "error": error,
             }, ensure_ascii=False, indent=2))
         kernel.die(f"独立 API Agent 运行未完成（run={run_id}, status={status}）：{error}")
-    if getattr(args, "format", "text") == "json":
+    if out_format == "json":
         print(json.dumps({
             "version": VERSION, "run_id": run_id, "layer": "standalone_api", "agent_id": agent_id,
-            "work_id": work_id, "status": status, "steps": steps, "model_calls": call_count,
-            "tool_calls": tool_summaries, "tokens": {"prompt": prompt_tokens, "completion": completion_tokens,
-                                                     "total": total_tokens},
+            "work_id": work_id, "workspace": workspace, "status": status, "steps": steps,
+            "model_calls": call_count, "tool_calls": tool_summaries,
+            "tokens": {"prompt": prompt_tokens, "completion": completion_tokens, "total": total_tokens},
             "final": final_text,
         }, ensure_ascii=False, indent=2))
     else:

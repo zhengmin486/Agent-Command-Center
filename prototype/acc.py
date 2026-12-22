@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.9"
+ACC_VERSION = "1.10"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -436,7 +436,9 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   final_text TEXT,
   error TEXT,
   started_at TEXT,
-  ended_at TEXT
+  ended_at TEXT,
+  workspace TEXT,                            -- v1.10 受限工作区根目录（fs_* / shell_run 只能在此目录内）
+  transcript TEXT                            -- v1.10 持久化消息记录（--resume 恢复用；不存 API Key）
 );
 CREATE TABLE IF NOT EXISTS model_calls (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -711,6 +713,10 @@ def ensure_columns(conn: sqlite3.Connection):
         ],
         "nodes": [
             ("poll_interval_s", "REAL"),
+        ],
+        "agent_runs": [
+            ("workspace", "TEXT"),
+            ("transcript", "TEXT"),
         ],
     }
     for table, cols in wanted.items():
@@ -4567,14 +4573,16 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--model", default=None, help="覆盖 ACC_API_MODEL 的模型名")
     x.add_argument("--base-url", default=None, help="覆盖 ACC_API_BASE_URL 的 OpenAI 兼容 API 基地址")
     x.set_defaults(func=cmd_agent_layers)
-    x = pa.add_parser("run", help="显式运行独立 API Agent 层（OpenAI 兼容 API + 窄工具白名单；默认不调用模型）")
-    x.add_argument("--prompt", required=True, help="任务提示；传 - 从标准输入读取")
+    x = pa.add_parser("run", help="显式运行独立 API Agent 层（OpenAI 兼容 API；协调工具 + 受限工作区文件读写/白名单命令，写操作需审批）")
+    x.add_argument("--prompt", default=None, help="任务提示；传 - 从标准输入读取（使用 --resume 时可省略）")
+    x.add_argument("--resume", default=None, help="继续一个等待审批（waiting_approval）的 Run ID，如 RUN-1")
+    x.add_argument("--workspace", default=None, help="受限工作区根目录（默认 ACC_AGENT_WORKSPACE 或当前目录）；fs_*/shell_run 不能越界")
     x.add_argument("--agent", default=None, help="独立 Agent ID（默认 acc-standalone；不存在则自动登记）")
     x.add_argument("--work", default=None, help="可选工作项上下文（只记审计/事件与提示，不自动改状态）")
     x.add_argument("--model", default=None, help="覆盖 ACC_API_MODEL 的模型名")
     x.add_argument("--base-url", default=None, help="覆盖 ACC_API_BASE_URL 的 OpenAI 兼容 API 基地址")
     x.add_argument("--api-key-env", default=None, help="API Key 所在环境变量名（默认 ACC_API_KEY）")
-    x.add_argument("--max-steps", type=int, default=6, help="最多模型调用轮数（1–20，默认 6）")
+    x.add_argument("--max-steps", type=int, default=6, help="累计最多模型调用轮数（1–20，默认 6；--resume 时沿用累计值）")
     x.add_argument("--timeout", type=float, default=60, help="单次 API 调用超时秒数（默认 60）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_agent_run)

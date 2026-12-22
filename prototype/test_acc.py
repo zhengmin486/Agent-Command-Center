@@ -1660,6 +1660,183 @@ class TestAgentLayers(AccTestCase):
             conn.close()
 
 
+    def test_standalone_agent_general_readonly_tools_and_workspace_boundary(self):
+        ws = Path(self.tmp.name) / "ws"
+        ws.mkdir()
+        (ws / "note.txt").write_text("第一行\n第二行\n", encoding="utf-8")
+        (Path(self.tmp.name) / "secret.txt").write_text("OUTSIDE-SECRET", encoding="utf-8")
+        srv, base = self._start_fake([
+            {"tool": ("fs_list", {"path": "."})},
+            {"tool": ("fs_read", {"path": "note.txt", "max_lines": 10})},
+            {"tool": ("fs_read", {"path": "../secret.txt"})},
+            {"tool": ("fs_write", {"path": "../evil.txt", "content": "越界"})},
+            {"final": "已读取 note.txt；越界路径被拒绝。"},
+        ])
+        env = self._api_env(base)
+        p = self._run("agent", "run", "--prompt", "读取工作区文件", "--workspace", str(ws),
+                      "--format", "json", env=env)
+        self.assertEqual(p.returncode, 0, msg=p.stdout + p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["workspace"], str(ws.resolve()))
+        self.assertEqual([t["name"] for t in out["tool_calls"]],
+                         ["fs_list", "fs_read", "fs_read", "fs_write"])
+        self.assertEqual([t["ok"] for t in out["tool_calls"]], [True, True, False, False])
+        self.assertFalse((Path(self.tmp.name) / "evil.txt").exists())
+        last_messages = srv.requests[-1]["body"]["messages"]
+        tool_texts = [str(m.get("content") or "") for m in last_messages if m.get("role") == "tool"]
+        joined = "\n".join(tool_texts)
+        self.assertIn("note.txt", joined)
+        self.assertIn("第一行", joined)
+        self.assertIn("路径越界", joined)
+        tool_names = [t["function"]["name"] for t in srv.requests[0]["body"]["tools"]]
+        for name in ("fs_list", "fs_read", "fs_write", "shell_run"):
+            self.assertIn(name, tool_names)
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 0)
+            run = dict(conn.execute("SELECT * FROM agent_runs WHERE id=?", (out["run_id"],)).fetchone())
+            self.assertEqual(run["workspace"], str(ws.resolve()))
+            transcript = json.loads(run["transcript"])
+            self.assertTrue(any(m.get("role") == "tool" and "第一行" in str(m.get("content"))
+                                for m in transcript))
+            called = conn.execute("SELECT COUNT(*) FROM events WHERE type='agent.tool_called'").fetchone()[0]
+            self.assertEqual(called, 4)
+        finally:
+            conn.close()
+
+    def test_standalone_agent_fs_write_waiting_approval_resume_and_reuse(self):
+        ws = Path(self.tmp.name) / "ws"
+        ws.mkdir()
+        srv, base = self._start_fake([
+            {"tool": ("fs_write", {"path": "out/hello.txt", "content": "你好 ACC"})},
+            {"tool": ("fs_write", {"path": "out/hello.txt", "content": "你好 ACC"})},
+            {"final": "已写入 out/hello.txt。"},
+            {"tool": ("fs_write", {"path": "out/hello.txt", "content": "你好 ACC"})},
+            {"final": "不应到达"},
+        ])
+        env = self._api_env(base)
+        p1 = self._run("agent", "run", "--prompt", "写文件", "--workspace", str(ws),
+                       "--format", "json", env=env)
+        self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+        out1 = json.loads(p1.stdout)
+        self.assertEqual(out1["status"], "waiting_approval")
+        self.assertEqual(out1["resume"], "acc agent run --resume RUN-1")
+        self.assertEqual(len(out1["waiting_approvals"]), 1)
+        ap = out1["waiting_approvals"][0]
+        self.assertEqual(ap["action"], "agent.fs.write")
+        self.assertEqual(ap["risk"], "medium")
+        self.assertTrue(ap["approval_id"].startswith("AP-"))
+        self.assertEqual(ap["payload"]["path"], "out/hello.txt")
+        self.assertEqual(ap["payload"]["content_sha256"],
+                         __import__("hashlib").sha256("你好 ACC".encode("utf-8")).hexdigest())
+        self.assertFalse((ws / "out" / "hello.txt").exists())
+        conn = self._db()
+        try:
+            run = dict(conn.execute("SELECT * FROM agent_runs WHERE id='RUN-1'").fetchone())
+            self.assertEqual(run["status"], "waiting_approval")
+            self.assertEqual(run["workspace"], str(ws.resolve()))
+            self.assertTrue(run["transcript"])
+            ap_row = dict(conn.execute("SELECT * FROM approvals WHERE id=?", (ap["approval_id"],)).fetchone())
+            self.assertEqual(ap_row["status"], "pending")
+            self.assertEqual(ap_row["requested_by"], "acc-standalone")
+            self.assertIsNone(ap_row["work_id"])
+            self.assertIn("approval.requested", [r[0] for r in conn.execute("SELECT type FROM events")])
+            self.assertIn("agent.run.waiting_approval", [r[0] for r in conn.execute("SELECT type FROM events")])
+        finally:
+            conn.close()
+        # 未批准前 --resume 仍不会执行写操作（这里直接批准后继续）
+        self.run_acc("approval", "decide", "--id", ap["approval_id"], "--decision", "approve",
+                     "--by", "user", "--fingerprint", ap["fingerprint"])
+        p2 = self._run("agent", "run", "--resume", "RUN-1", "--format", "json", env=env)
+        self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
+        out2 = json.loads(p2.stdout)
+        self.assertEqual(out2["status"], "completed")
+        self.assertIn("已写入", out2["final"])
+        self.assertEqual([t["name"] for t in out2["tool_calls"]], ["fs_write"])
+        self.assertTrue(out2["tool_calls"][0]["ok"])
+        self.assertEqual((ws / "out" / "hello.txt").read_text(encoding="utf-8"), "你好 ACC")
+        conn = self._db()
+        try:
+            ap_row = dict(conn.execute("SELECT * FROM approvals WHERE id=?", (ap["approval_id"],)).fetchone())
+            self.assertEqual(ap_row["status"], "approved")
+            self.assertIsNotNone(ap_row["consumed_at"])
+            self.assertEqual(ap_row["consumed_by"], "RUN-1")
+            run = dict(conn.execute("SELECT * FROM agent_runs WHERE id='RUN-1'").fetchone())
+            self.assertEqual(run["status"], "completed")
+            self.assertEqual(run["steps"], 3)
+            transcript = json.loads(run["transcript"])
+            self.assertTrue(any(m.get("role") == "assistant" and "已写入" in str(m.get("content"))
+                                for m in transcript))
+            events = [r[0] for r in conn.execute("SELECT type FROM events")]
+            for ev in ("approval.requested", "approval.approved", "approval.consumed",
+                       "agent.run.resumed", "agent.run.completed"):
+                self.assertIn(ev, events)
+        finally:
+            conn.close()
+        # 已消费的批准不能复用：再次相同写入需要新的 pending 审批
+        p3 = self._run("agent", "run", "--prompt", "再写一次", "--workspace", str(ws),
+                       "--format", "json", env=env)
+        self.assertEqual(p3.returncode, 0, msg=p3.stdout + p3.stderr)
+        out3 = json.loads(p3.stdout)
+        self.assertEqual(out3["status"], "waiting_approval")
+        self.assertNotEqual(out3["waiting_approvals"][0]["approval_id"], ap["approval_id"])
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 2)
+        finally:
+            conn.close()
+
+    def test_standalone_agent_shell_run_allowlist_approval_and_env_scrub(self):
+        ws = Path(self.tmp.name) / "ws"
+        ws.mkdir()
+        secret = "sk-shell-secret-987654"
+        script = [
+            {"tool": ("shell_run", {"argv": ["cmd", "/c", "echo hi"]})},
+            {"tool": ("shell_run", {"argv": ["python", "-c", "import os; print('hello-shell', os.environ.get('ACC_API_KEY','NO'))"]})},
+            {"tool": ("shell_run", {"argv": ["python", "-c", "import os; print('hello-shell', os.environ.get('ACC_API_KEY','NO'))"]})},
+            {"final": "命令已执行。"},
+        ]
+        srv, base = self._start_fake(script)
+        env = self._api_env(base, key=secret)
+        env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
+        p1 = self._run("agent", "run", "--prompt", "运行命令", "--workspace", str(ws),
+                       "--format", "json", env=env)
+        self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+        out1 = json.loads(p1.stdout)
+        self.assertEqual(out1["status"], "waiting_approval")
+        self.assertEqual([t["ok"] for t in out1["tool_calls"]], [False, False])
+        ap = out1["waiting_approvals"][0]
+        self.assertEqual(ap["action"], "agent.shell.run")
+        self.assertEqual(ap["risk"], "high")
+        self.assertEqual(ap["payload"]["argv"][0], "python")
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 1)
+        finally:
+            conn.close()
+        self.run_acc("approval", "decide", "--id", ap["approval_id"], "--decision", "approve",
+                     "--by", "user", "--fingerprint", ap["fingerprint"])
+        p2 = self._run("agent", "run", "--resume", "RUN-1", "--format", "json", env=env)
+        self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
+        out2 = json.loads(p2.stdout)
+        self.assertEqual(out2["status"], "completed")
+        self.assertEqual(out2["tool_calls"][0]["name"], "shell_run")
+        self.assertTrue(out2["tool_calls"][0]["ok"])
+        self.assertNotIn(secret, p1.stdout + p1.stderr + p2.stdout + p2.stderr)
+        last_messages = srv.requests[-1]["body"]["messages"]
+        tool_texts = [str(m.get("content") or "") for m in last_messages if m.get("role") == "tool"]
+        self.assertTrue(any("hello-shell NO" in t for t in tool_texts), msg=tool_texts)
+        self.assertTrue(any("不在白名单" in t for t in tool_texts), msg=tool_texts)
+        self._assert_secret_not_stored(secret)
+        conn = self._db()
+        try:
+            ap_row = dict(conn.execute("SELECT * FROM approvals WHERE id=?", (ap["approval_id"],)).fetchone())
+            self.assertEqual(ap_row["consumed_by"], "RUN-1")
+        finally:
+            conn.close()
+
+
 class TestMigration(AccTestCase):
     def test_old_v0_database_is_migrated(self):
         conn = sqlite3.connect(self.db)

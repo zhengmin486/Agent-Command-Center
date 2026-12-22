@@ -67,6 +67,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v1.7 本地环境补丁账本**：新增 `agent_patches` 表与 `acc patch add|list|check|remove`，登记宿主补丁目标/版本基线/期望 sha256/重打脚本/回滚备份；升级或覆盖后自动判定 `stale/version_changed/missing` 并写 `patch.invalidated`，提示重打脚本；`observe qianwen` 每轮自动校验并返回失效补丁。
 - **v1.8 实时工作台**：重构 `acc board` 前端（页签分区、待处理聚合、搜索与按工作项筛选、可折叠明细、补丁账本展示），新增 `acc board serve` 本地只读 HTTP 服务（默认 `127.0.0.1:8767`，页面自动刷新，`/api/board` JSON、`/partial` 片段，每次请求只读查库；非回环绑定需显式 `--allow-remote`）。
 - **v1.9 一键工作台（轻量桌面化第 1 步）**：新增 `acc workbench` 一条命令启动单实例守护（`~/.acc/workbench` 状态/锁、`~/.acc/logs/workbench.log`）、健康检查后自动打开浏览器、服务子进程异常退出指数退避自动拉起；`acc workbench status|stop`；`acc workbench autostart enable|disable|status` 配置登录自启（Windows `HKCU\...\Run\ACCWorkbench`，Linux `~/.config/autostart`）。
+- **v1.10 独立 Agent 通用工具（受限工作区 + 审批 + 恢复）**：独立 API Agent 层新增 `fs_list` / `fs_read`（只读）、`fs_write` 与 `shell_run`（白名单命令，`shell=False`）共 4 个通用工具（白名单 14 个）；全部限定在 `--workspace` / `ACC_AGENT_WORKSPACE` 目录内（解析 symlink 后校验越界）；`fs_write`（risk=medium）与 `shell_run`（risk=high）先创建 pending 审批并暂停为 `status=waiting_approval`，用户批准后 `acc agent run --resume RUN-id` 继续并一次性消费审批；`agent_runs` 新增 `workspace` / `transcript` 持久化与自动迁移；`shell_run` 子进程剔除 API Key/Token 等敏感环境变量。诚实边界：`shell_run` 不是 OS 级沙箱，批准前需核对 argv；仍未用真实外部 API Key 联调（本机假 OpenAI 服务测试 11 个用例通过）。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。
 
