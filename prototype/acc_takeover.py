@@ -280,7 +280,7 @@ def apply_takeover(conn, handoff_id: str, approval_id: str, session_id: str | No
                 (aid, w["id"], s["id"], h["to_agent"], n, n, "running",
                  f"takeover via {h['id']} / {ap['id']}", ts, ts),
             )
-            conn.execute("UPDATE work_items SET status='in_progress', updated_at=? WHERE id=?", (ts, w["id"]))
+            conn.execute("UPDATE work_items SET status='in_progress', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (ts, w["id"]))
             kernel.log(conn, "attempt.started", h["to_agent"], work_id=w["id"], attempt_id=aid,
                        agent_id=h["to_agent"],
                        payload={"session": s["id"], "attempt_no": n, "fence": n,

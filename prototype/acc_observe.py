@@ -477,7 +477,7 @@ def _link_attempts(conn, session_id: str, classification: str, result: dict, ext
                        f"{result['evidence'].get('stop_reason') or 'none'}")
             conn.execute("UPDATE attempts SET status='delivered', ended_at=?, note=?, summary=? WHERE id=?",
                          (ts, summary, summary, a["id"]))
-            conn.execute("UPDATE work_items SET status='in_review', updated_at=? WHERE id=?", (ts, a["work_id"]))
+            conn.execute("UPDATE work_items SET status='in_review', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (ts, a["work_id"]))
             _emit(conn, "attempt.completed", source,
                   {"attempt": a["id"], "classification": classification, "summary": summary, "source": source},
                   None, work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"])
@@ -488,7 +488,7 @@ def _link_attempts(conn, session_id: str, classification: str, result: dict, ext
                 "UPDATE attempts SET status='failed', ended_at=?, note=?, failure_reason=?, failure_detail=? WHERE id=?",
                 (ts, f"{reason}: {detail}", reason, detail, a["id"]),
             )
-            conn.execute("UPDATE work_items SET status='blocked', updated_at=? WHERE id=?", (ts, a["work_id"]))
+            conn.execute("UPDATE work_items SET status='blocked', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (ts, a["work_id"]))
             conn.execute("UPDATE attempt_watches SET status='detected', last_check_at=? WHERE attempt_id=?",
                          (ts, a["id"]))
             _emit(conn, "attempt.failed", source,

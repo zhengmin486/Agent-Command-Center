@@ -499,6 +499,16 @@
 - 边界：本次不引入外部依赖、不搬 AGPL/私有代码；grant 是本地个人工具的约束层，不替代 ACC 原有高风险审批的 user 身份规则；`control.send` job 的 `permission_mode` 等参数只透传，不代用户登录/改宿主配置；`job run` 目前只内置执行 `control.send`，其他 kind 明确标 failed 交由外部 worker 处理。
 - 验证：新增 `prototype/test_acc_v19_control_plane.py` 8 例通过（grant 路径/花费/过期/撤销、approval auto-grant、job 幂等/lease 重领/attempts/ack、control enqueue + job run、checkpoint 脱敏/上限/压力、脱敏正则）；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 66 例通过。
 
+### DEC-053：工作项认领与乐观锁——claim / lease / expected_version（v1.20）
+- 状态：Accepted（2026-12-23，用户“继续”）
+- 背景：v1.19 已补授权、队列与 checkpoint，但多个 Agent 并发接手同一 work 时仍缺少“谁在负责”的显式占位；旧页/旧会话按过期快照写状态也可能覆盖新接手者。Concord 用 claim + expected_version + ownership history 解决同类问题。
+- 决定：
+  1. **work_claims 表（C-n）**：`work claim` 认领带租约（默认 60 分钟），同一工作项通过部分唯一索引只允许一个 active claim；同 Agent 重复认领即续租；`work release` 释放；租约过期由 `expire_claims` 惰性标记 expired，之后可被其他 Agent 认领。
+  2. **work_items.version 乐观锁**：所有工作项状态/认领变更统一 `version = COALESCE(version,1)+1`；`work accept/reject`、`attempt start` 支持 `--expected-version`，不匹配直接拒绝并提示重新读取。`work claim` 同样支持 `--expected-version`。
+  3. **可观测入口**：`work show [--format json]` 返回 version、活跃 claim 与最近 Attempt；`work claims` 列认领历史；`work list`/`status --work` 显示版本。
+- 边界：本版 claim 是协调占位而非权限门禁；`attempt start` 暂不强制要求先 claim，避免破坏既有调用；未搬入 Concord 的 transfer_work/ownership history 表，仅通过 `work_claims` 历史行保留释放/过期记录。
+- 验证：新增 `prototype/test_acc_v20_claims.py` 9 例通过；`test_acc_v19_control_plane`、`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 75 例通过。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

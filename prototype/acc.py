@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.19"
+ACC_VERSION = "1.20"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -95,9 +95,26 @@ CREATE TABLE IF NOT EXISTS work_items (
   acceptance_checks TEXT,
   status TEXT DEFAULT 'open',             -- open / in_progress / blocked / in_review / done
   reviewer TEXT,
+  version INTEGER DEFAULT 1,              -- v1.20 乐观锁版本；任何工作项状态/认领变更都 +1
   created_at TEXT,
   updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS work_claims (
+  id TEXT PRIMARY KEY,
+  work_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  session_id TEXT,
+  status TEXT DEFAULT 'active',           -- active / released / expired
+  lease_expires_at TEXT,
+  note TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  released_at TEXT,
+  release_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_work_claims_active
+  ON work_claims(work_id) WHERE status='active';
+CREATE INDEX IF NOT EXISTS idx_work_claims_agent ON work_claims(agent_id, status);
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -741,6 +758,7 @@ def ensure_columns(conn: sqlite3.Connection):
         ],
         "work_items": [
             ("acceptance_checks", "TEXT"),
+            ("version", "INTEGER DEFAULT 1"),
         ],
         "artifacts": [
             ("verification", "TEXT DEFAULT 'registered'"),
@@ -3296,9 +3314,9 @@ def cmd_work_create(args):
         if c and c not in checks:
             checks.append(c)
     conn.execute(
-        "INSERT INTO work_items(id, title, goal, acceptance, acceptance_checks, status, reviewer, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO work_items(id, title, goal, acceptance, acceptance_checks, status, reviewer, version, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (wid, args.title, args.goal, args.acceptance, json.dumps(checks, ensure_ascii=False) if checks else None,
-         "open", args.reviewer, t, t),
+         "open", args.reviewer, 1, t, t),
     )
     log(conn, "work.created", "user", work_id=wid,
         payload={"title": args.title, "reviewer": args.reviewer, "acceptance_checks": checks})
@@ -3309,7 +3327,8 @@ def cmd_work_create(args):
 def cmd_work_list(args):
     conn = connect()
     rows = conn.execute("SELECT * FROM work_items ORDER BY id").fetchall()
-    print_table([[r["id"], r["status"], r["title"], r["reviewer"]] for r in rows], ["id", "status", "title", "reviewer"])
+    print_table([[r["id"], r["status"], f"v{r['version'] or 1}", r["title"], r["reviewer"]] for r in rows],
+                ["id", "status", "version", "title", "reviewer"])
 
 
 def _latest_attempt(conn, work_id: str):
@@ -3334,6 +3353,7 @@ def _validate_reviewer(conn, w, agent_id: str, attempt):
 def cmd_work_accept(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
+    _import_v06("acc_claims").check_work_version(w, getattr(args, "expected_version", None))
     if w["status"] != "in_review":
         die(f"工作项 {w['id']} 状态为 {w['status']}，只有 in_review 才能验收。")
     latest = _latest_attempt(conn, w["id"])
@@ -3347,7 +3367,7 @@ def cmd_work_accept(args):
     if has_handoff and not verified_art:
         die(f"工作项 {w['id']} 存在交接包，但尚无已核验产物（verification=verified）；"
             "交接确认 ≠ 完成，不能仅凭接手方 complete 验收。先用 acc artifact verify 核验至少一个产物。")
-    conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
+    conn.execute("UPDATE work_items SET status='done', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (now(), w["id"]))
     hs = conn.execute(
         "SELECT id FROM handoffs WHERE work_id=? AND to_attempt=? AND status='acknowledged'",
         (w["id"], latest["id"]),
@@ -3367,13 +3387,14 @@ def cmd_work_accept(args):
 def cmd_work_reject(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
+    _import_v06("acc_claims").check_work_version(w, getattr(args, "expected_version", None))
     if w["status"] != "in_review":
         die(f"工作项 {w['id']} 状态为 {w['status']}，只有 in_review 才能退回。")
     latest = _latest_attempt(conn, w["id"])
     if latest is None or latest["status"] != "delivered":
         die(f"工作项 {w['id']} 最新的 Attempt 尚未 delivered，不能退回。")
     _validate_reviewer(conn, w, args.agent, latest)
-    conn.execute("UPDATE work_items SET status='open', updated_at=? WHERE id=?", (now(), w["id"]))
+    conn.execute("UPDATE work_items SET status='open', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (now(), w["id"]))
     log(conn, "work.rejected", args.agent, work_id=w["id"], attempt_id=latest["id"], agent_id=args.agent,
         payload={"note": args.note, "attempt": latest["id"]})
     conn.commit()
@@ -3407,6 +3428,7 @@ def cmd_session_close(args):
 def cmd_attempt_start(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
+    _import_v06("acc_claims").check_work_version(w, getattr(args, "expected_version", None))
     s = get_row(conn, "sessions", args.session, "Session")
     if w["status"] == "done":
         die(f"工作项 {w['id']} 已完成（done），不能开始新的 Attempt；如需返工请新建工作项。")
@@ -3427,7 +3449,7 @@ def cmd_attempt_start(args):
         " VALUES (?,?,?,?,?,?,?,?,?,?)",
         (aid, w["id"], s["id"], s["agent_id"], n, n, "running", args.note, now(), now()),
     )
-    conn.execute("UPDATE work_items SET status='in_progress', updated_at=? WHERE id=?", (now(), w["id"]))
+    conn.execute("UPDATE work_items SET status='in_progress', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (now(), w["id"]))
     log(conn, "attempt.started", s["agent_id"], work_id=w["id"], attempt_id=aid, agent_id=s["agent_id"],
         payload={"session": s["id"], "attempt_no": n, "fence": n})
     conn.commit()
@@ -3544,7 +3566,7 @@ def cmd_attempt_fail(args):
         (ts, f"{args.reason}: {args.detail}" if args.detail else args.reason,
          args.reason, args.detail or f"failure_reason={args.reason}", a["id"]),
     )
-    conn.execute("UPDATE work_items SET status='blocked', updated_at=? WHERE id=?", (ts, a["work_id"]))
+    conn.execute("UPDATE work_items SET status='blocked', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (ts, a["work_id"]))
     conn.execute("UPDATE attempt_watches SET status='detected', last_check_at=? WHERE attempt_id=?", (ts, a["id"]))
     log(conn, "attempt.failed", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
         payload={"reason": args.reason, "detail": args.detail, "source": "explicit_report"})
@@ -3565,7 +3587,7 @@ def cmd_attempt_complete(args):
     _require_resume_ack(conn, a["work_id"], "完成 Attempt")
     conn.execute("UPDATE attempts SET status='delivered', ended_at=?, note=?, summary=? WHERE id=?",
                  (now(), args.summary, args.summary, a["id"]))
-    conn.execute("UPDATE work_items SET status='in_review', updated_at=? WHERE id=?", (now(), a["work_id"]))
+    conn.execute("UPDATE work_items SET status='in_review', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (now(), a["work_id"]))
     log(conn, "attempt.completed", a["agent_id"], work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
         payload={"summary": args.summary, "source": "agent_self_report"})
     conn.commit()
@@ -3930,7 +3952,7 @@ def cmd_handoff_verify(args):
         die(f"交接包 {h['id']} 完整性自检 needs_review（缺少：{', '.join(failed)}），"
             "请补齐 --decision/--in-progress/--do-not-revert 后重新生成。")
     conn.execute("UPDATE handoffs SET status='verified', updated_at=? WHERE id=?", (now(), h["id"]))
-    conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
+    conn.execute("UPDATE work_items SET status='done', version=COALESCE(version,1)+1, updated_at=? WHERE id=?", (now(), w["id"]))
     log(conn, "handoff.verified", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
         payload={"handoff": h["id"], "note": args.note, "completeness": completeness})
     log(conn, "work.accepted", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
@@ -4413,7 +4435,7 @@ def cmd_status(args):
     conn.commit()
     if args.work:
         w = get_row(conn, "work_items", args.work, "工作项")
-        print(f"{w['id']}  {w['title']}   [{w['status']}]")
+        print(f"{w['id']}  {w['title']}   [{w['status']}]  v{w['version'] or 1}")
         print(f"  目标：{w['goal'] or '（无）'}")
         print(f"  验收：{w['acceptance'] or '（无）'}")
         print(f"  验收人：{w['reviewer'] or '（未指定）'}")
@@ -5263,10 +5285,14 @@ def build_parser() -> argparse.ArgumentParser:
     x = pw.add_parser("list"); x.set_defaults(func=cmd_work_list)
     x = pw.add_parser("accept", help="验收通过（in_review → done）")
     x.add_argument("--work", required=True); x.add_argument("--agent", required=True); x.add_argument("--note", default="")
+    x.add_argument("--expected-version", type=int, default=None, help="乐观锁：必须等于当前 work version")
     x.set_defaults(func=cmd_work_accept)
     x = pw.add_parser("reject", help="验收退回（in_review → open）")
     x.add_argument("--work", required=True); x.add_argument("--agent", required=True); x.add_argument("--note", required=True)
+    x.add_argument("--expected-version", type=int, default=None, help="乐观锁：必须等于当前 work version")
     x.set_defaults(func=cmd_work_reject)
+    # v1.20 工作项认领与乐观锁（claim / release / claims / show）
+    _import_v06("acc_claims").add_parser(pw)
 
     # session
     ps = sub.add_parser("session", help="会话").add_subparsers(dest="sub", required=True)
@@ -5278,7 +5304,9 @@ def build_parser() -> argparse.ArgumentParser:
     # attempt
     pt = sub.add_parser("attempt", help="执行尝试").add_subparsers(dest="sub", required=True)
     x = pt.add_parser("start"); x.add_argument("--work", required=True); x.add_argument("--session", required=True)
-    x.add_argument("--note", default=None); x.set_defaults(func=cmd_attempt_start)
+    x.add_argument("--note", default=None)
+    x.add_argument("--expected-version", type=int, default=None, help="乐观锁：必须等于当前 work version")
+    x.set_defaults(func=cmd_attempt_start)
     x = pt.add_parser("progress"); x.add_argument("--attempt", required=True); x.add_argument("--fence", type=int, required=True)
     x.add_argument("--note", default=None, help="自由文本（自述）")
     x.add_argument("--done", default=None, help="已完成的小步")

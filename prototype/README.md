@@ -24,6 +24,8 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `acc_grants.py` | v1.19 作用域授权（`consent_grants` 表，`GR-n`）：`grant add/list/show/check/revoke`；按 agent/action/workspace/allow-path/deny-path/max-runs/max-spend/expires 约束，`check --consume` 原子扣减；供 `approval request --auto-grant` 与 `control send --auto-grant` 复用 |
 | `acc_jobs.py` | v1.19 持久任务队列（`jobs` 表，`JOB-n`）：`job submit/list/show/claim/ack/heartbeat/retry/cancel/run`；幂等 key、lease 过期重领、attempts 上限与回执状态机；`control send --enqueue` 入队，`job run` 执行 `control.send` |
 | `acc_checkpoint.py` | v1.19 脱敏 checkpoint：`checkpoint build/show` 从 handoff snapshot + decisions.jsonl + host_usage 生成 ≤N 字符的 `.acc/CHECKPOINT.md/.json`，含已决策/进行中/禁止回滚/压力信号并脱敏 |
+| `acc_claims.py` | v1.20 工作项认领与乐观锁（`work_claims` 表，`C-n`；`work_items.version`）：`work claim/release/claims/show`；租约认领、同工作项单 active claim、过期自动回收、`--expected-version` CAS 校验；工作项状态流转与认领变更统一递增 version |
+| `test_acc_v20_claims.py` | v1.20 认领/乐观锁测试（9 例：claim/续租/重叠拒绝、release 后接管、租约过期回收、expected_version 拦截旧 claim/attempt、完整 start→complete→reject→start→complete→accept 版本链、fail 递增、show/status/list 输出版本、旧库迁移、未知 Agent/非法 TTL 拒绝） |
 | `test_acc_v19_control_plane.py` | v1.19 控制面可靠性测试（8 例：grant 路径/花费/过期/撤销、approval auto-grant、job 幂等/lease/attempts/ack、control enqueue+job run、checkpoint 脱敏/上限/压力、脱敏正则） |
 | `acc_observe.py` | v0.11/v0.12/v0.14 本地只读观察内核：WorkBuddy（国内版）`workbuddy-local-v1` 与 WorkBuddy AI `workbuddy-ai-local-v1`；SQLite `mode=ro` + JSONL 尾部/增量读取、规则分类、幂等事件、Attempt 联动、`--auto-handoff`/`--request-approval`、`observe workbuddy/workbuddy-ai/list/status` |
 | `acc_observe_common.py` | v1.1 本地只读观察共享投影：observed_sessions 写入、幂等事件、Attempt 联动、draft 交接/待批审批（零 LLM） |

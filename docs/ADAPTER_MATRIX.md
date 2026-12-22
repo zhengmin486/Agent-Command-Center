@@ -188,3 +188,16 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 - 设计来源：coding-fleet（回执/幂等/decision gate）、AgenticHub（consent gate + audit）、hcp（会话尾 checkpoint + 压力/脱敏）、Concord（工作项决策随行）、acpx/harnessmux（lease/owner 与事件模型）。均为机制借鉴、独立实现，不复制源码。
 - 边界：`grant` 是个人工具的约束层，不替代高风险审批的 user 身份校验；`job run` 目前只内置 `control.send`，其他 kind 显式 failed 交由外部 worker；checkpoint 只读取本地可见证据，不读取外部云端会话。
 - 验证：`prototype/test_acc_v19_control_plane.py` 8 例通过；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 66 例通过。
+
+## v1.20 工作项认领与乐观锁（2026-12-23，合成 fixture 验证）
+
+在 v1.19 控制面可靠性之上补协调层占位与并发保护，不改变 adapter 能力声明：
+
+| 能力 | 入口 | 存储 | 关键语义 |
+| --- | --- | --- | --- |
+| 工作项认领 | `acc work claim/release/claims/show` | `work_claims`（`C-n`） | 认领带租约（默认 60 分钟）；同工作项部分唯一索引只允许一个 active claim；同 Agent 重复认领续租；租约过期惰性回收；释放/过期保留历史行 |
+| 乐观锁 | `work accept/reject`、`attempt start`、`work claim/release` 的 `--expected-version` | `work_items.version` | 版本不匹配直接拒绝并提示重新读取；claim/release/状态流转/观察/接管/连续性联动统一递增 version |
+
+- 设计来源：Concord 的 claim / overlap / expected_version 思路，按 ACC 现有 SQLite + CLI 结构独立实现；未复制源码，也未搬入 transfer_work 等跨 harness 协议。
+- 边界：claim 目前是协调占位而非权限门禁；`attempt start` 不强制要求先 claim，保持旧调用兼容；未新增独立 ownership history 表，历史由 `work_claims` 的 released/expired 行承载。
+- 验证：`prototype/test_acc_v20_claims.py` 9 例通过；`test_acc_v19_control_plane`、`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 75 例通过。

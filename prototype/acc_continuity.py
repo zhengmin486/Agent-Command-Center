@@ -469,7 +469,7 @@ def _mark_attempt_failed(conn, a, reason, detail, source, actor="agent"):
         " summary=COALESCE(summary, ?) WHERE id=? AND status='running'",
         (ts, reason, detail or f"failure_reason={reason}", detail[:500] if detail else None, a["id"]),
     )
-    conn.execute("UPDATE work_items SET status='blocked', updated_at=? WHERE id=? AND status NOT IN ('done','cancelled')", (ts, a["work_id"]))
+    conn.execute("UPDATE work_items SET status='blocked', version=COALESCE(version,1)+1, updated_at=? WHERE id=? AND status NOT IN ('done','cancelled')", (ts, a["work_id"]))
     conn.execute("UPDATE attempt_watches SET status='detected', last_check_at=? WHERE attempt_id=?", (ts, a["id"]))
     kernel.log(conn, "attempt.failed", actor, work_id=a["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
                payload={"reason": reason, "detail": detail, "fence": a["fence"], "source": source})
