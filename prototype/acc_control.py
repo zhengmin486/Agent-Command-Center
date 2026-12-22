@@ -48,6 +48,7 @@ CHANNEL_SPECS: dict[str, dict] = {
             "resume": ["--resume"], "session_id": ["--session-id"],
             "continue": ["-c"], "stream_in": ["--input-format", "stream-json"],
             "acp": ["--acp"], "serve": ["--serve"], "bg": ["--bg"],
+            "permission_mode": ["--permission-mode"], "acp_probe": ["--acp"],
             "session_cli": ["ps", "logs", "attach", "kill", "respawn", "daemon"],
         },
         "gate": "登录：CLI 与桌面端凭据不共享，需一次性 codebuddy login（浏览器授权）",
@@ -74,6 +75,7 @@ CHANNEL_SPECS: dict[str, dict] = {
             "resume": ["--resume"], "session_id": ["--session-id"],
             "continue": ["-c"], "stream_in": ["--input-format", "stream-json"],
             "acp": ["--acp"], "serve": ["--serve"], "bg": ["--bg"],
+            "permission_mode": ["--permission-mode"], "acp_probe": ["--acp"],
             "session_cli": ["ps", "logs", "attach", "kill", "respawn", "daemon"],
         },
         "gate": "登录：需一次性 codebuddy login（浏览器授权）",
@@ -95,6 +97,12 @@ CHANNEL_SPECS: dict[str, dict] = {
         "env_rel": {"ZCODE_BUILTIN_PROVIDER_CONFIG_FILE": "resources/config/provider/zcode-builtin.json"},
         "env_note": "缺此变量会报“无法定位 CLI ZCode Built-in Provider Config”",
         "registry_names": ["ZCode"],
+        "external_cli": {
+            "commands": ["zcode"],
+            "transport": "cli-headless",
+            "version_args": ["--version"],
+            "gate": "模型：独立 zcode CLI 需先选模型；--prompt 省略 --mode 默认 yolo，脚本调用应显式传 --mode",
+        },
         "prompt_mode": "inline",
         "flags": {
             "prompt_flag": "-p", "prompt_extra": ["--json"],
@@ -122,40 +130,94 @@ CHANNEL_SPECS: dict[str, dict] = {
         },
     },
     "qianwen": {
-        "display": "千问桌面",
-        "product": "Qianwen",
-        "transport": "none",
+        "display": "千问 / Qwen Code",
+        "product": "Qwen Code",
+        "transport": "cli-headless",
         "home_dir": "AppData/Local/Qianwen",
-        "registry_names": ["千问", "Qianwen", "通义"],
-        "reason": "agent_host.exe 是 Node SEA，只暴露命名管道 + 内部 ticket；无公开 CLI/本地 HTTP 会话接口",
-        "caps": {},
+        "registry_names": ["千问", "Qianwen", "通义", "Qwen Code"],
+        "external_cli": {
+            "commands": ["qwen", "qwen-code"],
+            "version_args": ["--version"],
+            "gate": "登录/模型：Qwen Code CLI 需先完成 qwen 登录与模型配置",
+        },
+        "flags": {
+            "prompt_flag": "-p", "prompt_mode": "inline",
+            "prompt_extra": ["--output-format", "json"],
+            "resume": ["--resume"], "continue": ["--continue"],
+            "permission_mode": ["--approval-mode"],
+        },
+        "gate": "登录/模型：需先完成 qwen CLI 登录与模型配置",
+        "reason": "桌面端 agent_host.exe 只暴露命名管道；未在 PATH 找到官方 qwen CLI",
+        "caps": {
+            "start": ("unknown", "官方 qwen CLI 需探测登录/模型后才声明 supported"),
+            "resume": ("unknown", "--resume 存在但未验证"),
+            "cancel": ("supported", "ACC 自己 spawn 的 CLI 子进程拥有 PID，可终止"),
+            "read_status": ("supported", "子进程退出码 + --output-format json"),
+            "send_message": ("unknown", "单轮 headless 未验证"),
+        },
     },
     "doubao": {
-        "display": "豆包桌面",
-        "product": "Doubao",
-        "transport": "none",
+        "display": "豆包 / 豆包 CLI",
+        "product": "Doubao CLI",
+        "transport": "cli-headless",
         "home_dir": "AppData/Local/Doubao",
         "registry_names": ["豆包", "Doubao"],
-        "reason": "本地消息库非明文（加密），本地端口只回 404 未知路由；无公开会话控制 API",
-        "caps": {},
+        "external_cli": {
+            "commands": ["doubao"],
+            "version_args": ["--version"],
+            "gate": "登录：豆包 CLI 需先完成 doubao 登录（桌面与 headless 凭据可能分离）",
+        },
+        "flags": {
+            "prompt_flag": "-p", "prompt_mode": "inline",
+            "resume": ["--resume"], "cwd": ["-C"],
+            "permission_mode": ["--permission-mode"],
+        },
+        "gate": "登录：需先完成 doubao CLI 登录",
+        "reason": "桌面消息库非明文；未在 PATH 找到官方 doubao CLI",
+        "caps": {
+            "start": ("unknown", "官方 doubao CLI 需探测登录后才声明 supported"),
+            "resume": ("unknown", "--resume 存在但未验证"),
+            "cancel": ("supported", "ACC 自己 spawn 的 CLI 子进程拥有 PID，可终止"),
+            "read_status": ("supported", "子进程退出码 + stdout 文本；未提供 JSON 事件流"),
+            "send_message": ("unknown", "单轮 headless 未验证"),
+        },
     },
     "trae": {
-        "display": "TRAE CN 免费版",
-        "product": "TRAE CN",
-        "transport": "none",
+        "display": "TRAE CN / TRAE CLI 2.0",
+        "product": "TRAE CLI 2.0",
+        "transport": "cli-headless",
         "home_dir": "AppData/Roaming/Trae CN",
         "registry_names": ["Trae"],
-        "reason": "CLI 只能开窗口（--mode ide|agent），无会话控制子命令；无本地监听端口；会话库非明文",
-        "caps": {},
+        "external_cli": {
+            "commands": ["traecli", "trae-cli"],
+            "version_args": ["--version"],
+            "gate": "权益：TRAE CLI 2.0 需单独安装 traecli 并登录；个人版/企业旗舰版权限需实测",
+        },
+        "flags": {
+            "prefix_args": ["exec", "--json", "--sandbox", "workspace-write"],
+            "prompt_flag": None, "prompt_mode": "positional",
+            "resume": ["--resume"], "resume_equals": True,
+            "cwd": ["-C"], "permission_mode": ["--permission-mode"],
+        },
+        "gate": "权益：需单独安装 traecli 并拥有 CLI 登录权益",
+        "reason": "桌面 trae-cn CLI 只能开窗口；未在 PATH 找到官方 traecli",
+        "caps": {
+            "start": ("unknown", "官方 traecli 需探测登录与套餐权益后才声明 supported"),
+            "resume": ("unknown", "--resume=<session> 存在但未验证"),
+            "cancel": ("supported", "ACC 自己 spawn 的 CLI 子进程拥有 PID，可终止"),
+            "read_status": ("supported", "子进程退出码 + exec --json JSONL 事件流"),
+            "send_message": ("unknown", "单轮 headless 未验证"),
+        },
     },
 }
 
 SESSION_CONTROL_CAPS = ("start", "resume", "cancel", "read_status", "send_message")
 GATE_PATTERNS = (
     (re.compile(r"Authentication required", re.I), "auth_required"),
-    (re.compile(r"请先登录|未登录|not logged in", re.I), "auth_required"),
-    (re.compile(r"余额不足|quota|insufficient", re.I), "quota_exhausted"),
+    (re.compile(r"请先登录|未登录|not logged in|login required|not authenticated|please log ?in", re.I), "auth_required"),
+    (re.compile(r"余额不足|quota|insufficient|insufficient balance", re.I), "quota_exhausted"),
     (re.compile(r"Select a model", re.I), "model_not_selected"),
+    (re.compile(r"仅企业|企业旗舰版|enterprise plan|not available on your plan|upgrade your plan", re.I), "entitlement_required"),
     (re.compile(r"无法定位 CLI ZCode Built-in Provider Config"), "config_missing"),
 )
 
@@ -257,13 +319,83 @@ def _settings_set(conn: sqlite3.Connection, key: str, value: str) -> None:
     )
 
 
+def _external_candidates(cmd: str) -> list[str]:
+    """官方独立 CLI 的候选路径：PATH + npm/用户级 bin 常见位置。"""
+    found: list[str] = []
+    which = shutil.which(cmd)
+    if which:
+        found.append(which)
+    names = [cmd]
+    if sys.platform == "win32":
+        names = [cmd + ext for ext in (".cmd", ".exe", ".bat")]
+        bases = [
+            Path(os.environ.get("APPDATA", "")) / "npm",
+            Path.home() / "AppData" / "Roaming" / "npm",
+            Path.home() / ".local" / "bin",
+            Path.home() / ".bun" / "bin",
+        ]
+    else:
+        bases = [
+            Path.home() / ".local" / "bin",
+            Path.home() / ".npm-global" / "bin",
+            Path.home() / ".bun" / "bin",
+            Path("/usr/local/bin"),
+            Path("/opt/homebrew/bin"),
+        ]
+    for base in bases:
+        if not str(base):
+            continue
+        for name in names:
+            cand = base / name
+            if cand.is_file() and str(cand) not in found:
+                found.append(str(cand))
+    return found
+
+
+def _resolve_external_cli(agent_id: str, sp: dict, cli_path: str | None = None) -> tuple[str | None, str | None]:
+    ext = sp.get("external_cli")
+    if not ext:
+        return None, None
+    env_key = f"ACC_{agent_id.upper().replace('-', '_')}_CLI"
+    candidates: list[str] = []
+    if cli_path:
+        candidates.append(str(Path(cli_path.strip('"'))))
+    if os.environ.get(env_key):
+        candidates.append(str(Path(os.environ[env_key].strip('"'))))
+    for cmd in ext.get("commands") or []:
+        candidates.extend(_external_candidates(cmd))
+    seen: set[str] = set()
+    for cand in candidates:
+        key = os.path.normcase(os.path.abspath(cand))
+        if key in seen:
+            continue
+        seen.add(key)
+        if Path(cand).is_file():
+            return str(Path(cand)), None
+    if cli_path:
+        return None, f"指定的 CLI 不存在：{cli_path}"
+    return None, f"未找到官方 CLI：{' / '.join(ext.get('commands') or [])}"
+
+
+def _entry_argv(channel: dict, args: list[str] | None = None) -> list[str]:
+    """按入口类型组装 argv：独立可执行文件优先，其次 node+script。"""
+    extra = [str(a) for a in (args or [])]
+    if channel.get("executable"):
+        return [channel["executable"], *extra]
+    if channel.get("node") and channel.get("script"):
+        return [channel["node"], channel["script"], *extra]
+    raise ValueError(f"{channel.get('agent_id', '?')} 没有可执行的 CLI 入口")
+
+
 def resolve_channel(agent_id: str, *, install_dir: str | None = None,
-                    conn: sqlite3.Connection | None = None, probe: bool = True) -> dict:
-    """解析某 Agent 的控制入口：安装根、启动脚本、解释器、环境变量。只读探测。"""
+                    conn: sqlite3.Connection | None = None, probe: bool = True,
+                    cli_path: str | None = None) -> dict:
+    """解析某 Agent 的控制入口：官方独立 CLI 优先，桌面内置脚本回退。只读探测。"""
     sp = spec(agent_id)
     channel = {
         "agent_id": agent_id, "display": sp["display"], "product": sp["product"],
-        "transport": sp["transport"], "install_root": None, "script": None, "node": None,
+        "transport": sp["transport"], "entry_kind": None, "executable": None,
+        "install_root": None, "script": None, "node": None,
         "env": dict(sp.get("env") or {}), "version": None, "probe_error": None,
         "gate": sp.get("gate", ""), "reason": sp.get("reason", ""),
         "home_dir": str(Path(os.path.expanduser("~")) / sp["home_dir"]) if sp.get("home_dir") else None,
@@ -275,10 +407,39 @@ def resolve_channel(agent_id: str, *, install_dir: str | None = None,
         auth_file = Path(tempfile.gettempdir()) / f"acc_cli_auth_{agent_id}.json"
         channel["env"]["CODEBUDDY_AUTH_FILE_PATH"] = str(auth_file)
         channel["env"]["CODEBUDDY_DISABLE_SENSITIVE_PROTECTION"] = "1"
-    if sp["transport"] == "none":
+
+    exe, ext_error = _resolve_external_cli(agent_id, sp, cli_path=cli_path)
+    if exe:
+        ext = sp.get("external_cli") or {}
+        channel["transport"] = ext.get("transport") or "cli-headless"
+        channel["entry_kind"] = "external-cli"
+        channel["executable"] = exe
+        channel["install_root"] = str(Path(exe).parent)
+        channel["env"].update({k: str(v) for k, v in (ext.get("env") or {}).items()})
+        channel["gate"] = ext.get("gate") or sp.get("gate", "")
+        if probe:
+            channel["version"], channel["probe_error"] = _probe_version(channel, sp)
+            if conn is not None and channel["version"]:
+                _settings_set(conn, f"control.version.{agent_id}", channel["version"])
+        else:
+            channel["version"] = (_settings_get(conn, f"control.version.{agent_id}")
+                                  if conn is not None else None) or None
+        channel["available"] = bool(exe and not channel["probe_error"]
+                                    and (channel["version"] or not probe))
+        channel["caps"] = dict(ext.get("caps") or sp.get("caps") or {})
+        channel["evidence"].append(
+            f"executable={exe}; kind=external-cli; version={channel['version'] or '?'}")
+        if conn is not None and channel["install_root"]:
+            _settings_set(conn, f"control.install_root.{agent_id}", channel["install_root"])
+        return channel
+
+    if sp["transport"] == "none" or not sp.get("script_rel"):
+        channel["transport"] = "none"
         channel["available"] = False
-        channel["caps"] = {cap: ("unsupported", sp["reason"]) for cap in SESSION_CONTROL_CAPS}
-        channel["evidence"].append(sp["reason"])
+        channel["probe_error"] = ext_error or "未找到可用的非 UI 控制入口"
+        reason = sp.get("reason") or channel["probe_error"]
+        channel["caps"] = {cap: ("unsupported", reason) for cap in SESSION_CONTROL_CAPS}
+        channel["evidence"].append(reason)
         return channel
 
     roots: list[str] = []
@@ -313,6 +474,7 @@ def resolve_channel(agent_id: str, *, install_dir: str | None = None,
         channel["caps"] = {cap: ("unknown", f"未找到 {sp['script_rel']}") for cap in SESSION_CONTROL_CAPS}
         return channel
 
+    channel["entry_kind"] = "bundled-script"
     channel["script"] = str(script_path)
     root = Path(channel["install_root"])
     channel["node"] = _find_node(home, root)
@@ -373,9 +535,9 @@ def _run(argv: list[str], *, env: dict | None = None, cwd: str | None = None,
 
 
 def _probe_version(channel: dict, sp: dict) -> tuple[str | None, str | None]:
-    if not channel.get("node") or not channel.get("script"):
-        return None, "缺少 node 或启动脚本"
-    argv = [channel["node"], channel["script"], *sp.get("version_args", ["--version"])]
+    if not channel.get("executable") and not (channel.get("node") and channel.get("script")):
+        return None, "缺少可执行文件或 node+启动脚本"
+    argv = _entry_argv(channel, sp.get("version_args", ["--version"]))
     res = _run(argv, env=channel["env"], timeout=45)
     text = (res["stdout"] or "") + (res["stderr"] or "")
     if res["timed_out"]:
@@ -396,27 +558,39 @@ def plan_command(channel: dict, *, prompt: str, resume: str | None = None,
 
     prompt_mode:
       positional  无头开关是布尔（`-p`），提示词作为位置参数放在末尾（WorkBuddy）
-      inline      无头开关自带参数（`-p <text>`），提示词紧跟其后（ZCode）
+      inline      无头开关自带参数（`-p <text>`），提示词紧跟其后（ZCode/Qwen/豆包）
+    prefix_args 用于子命令型 CLI（如 `traecli exec --json ...`）。
     """
     sp = spec(channel["agent_id"])
     flags = sp.get("flags") or {}
-    if channel.get("transport") == "none" or not channel.get("node"):
+    if channel.get("transport") == "none":
         raise ValueError(f"{channel['agent_id']} 没有可用的无头控制入口：{sp.get('reason')}")
-    inline = sp.get("prompt_mode", "positional") == "inline"
-    argv = [channel["node"], channel["script"], flags.get("prompt_flag", "-p")]
-    if inline:
-        argv.append(prompt)
+    try:
+        argv = _entry_argv(channel)
+    except ValueError as exc:
+        raise ValueError(f"{channel['agent_id']} 没有可用的无头控制入口：{sp.get('reason')}") from exc
+    argv.extend([str(a) for a in (flags.get("prefix_args") or sp.get("prefix_args") or [])])
+    inline = (flags.get("prompt_mode") or sp.get("prompt_mode", "positional")) == "inline"
+    prompt_flag = flags.get("prompt_flag", "-p")
+    if prompt_flag:
+        argv.append(prompt_flag)
+        if inline:
+            argv.append(prompt)
     argv.extend(flags.get("prompt_extra") or [])
     if session_id and flags.get("session_id"):
         argv.extend([*flags["session_id"], session_id])
     if resume:
-        argv.extend([*flags.get("resume", ["--resume"]), resume])
+        resume_flag = flags.get("resume", ["--resume"])[0]
+        if flags.get("resume_equals"):
+            argv.append(f"{resume_flag}={resume}")
+        else:
+            argv.extend([*flags.get("resume", ["--resume"]), resume])
     elif cont and flags.get("continue"):
         argv.extend(flags["continue"])
     if cwd and flags.get("cwd"):
         argv.extend([*flags["cwd"], cwd])
-    if permission_mode and channel["agent_id"].startswith("workbuddy"):
-        argv.extend(["--permission-mode", permission_mode])
+    if permission_mode and flags.get("permission_mode"):
+        argv.extend([*flags["permission_mode"], permission_mode])
     if surface and flags.get("surface"):
         argv.extend([*flags["surface"], surface])
     if extra_args:
@@ -524,6 +698,8 @@ def record_capabilities(conn: sqlite3.Connection, channel: dict,
         state, note = caps.get(cap, ("unknown", "未探测"))
         evidence = "; ".join(filter(None, [
             f"transport={channel['transport']}",
+            f"entry_kind={channel.get('entry_kind')}",
+            f"executable={channel.get('executable')}",
             f"script={channel.get('script')}",
             f"version={channel.get('version')}",
             channel.get("gate") or "",
@@ -539,17 +715,20 @@ def record_capabilities(conn: sqlite3.Connection, channel: dict,
 
 
 def matrix(conn: sqlite3.Connection, *, agents: list[str] | None = None,
-           install_dir: str | None = None, probe: bool = True) -> list[dict]:
+           install_dir: str | None = None, probe: bool = True,
+           cli_path: str | None = None) -> list[dict]:
     ids = agents or list(CHANNEL_SPECS)
     rows = []
     for agent_id in ids:
-        channel = resolve_channel(agent_id, install_dir=install_dir, conn=conn, probe=probe)
+        channel = resolve_channel(agent_id, install_dir=install_dir, conn=conn, probe=probe,
+                                  cli_path=cli_path)
         record_capabilities(conn, channel)
         stored = {}
         for cap in SESSION_CONTROL_CAPS:
             stored[cap] = acc_continuity.get_capability(conn, agent_id, "session_control", cap)
         rows.append({
             "agent_id": agent_id, "display": channel["display"], "transport": channel["transport"],
+            "entry_kind": channel.get("entry_kind"), "executable": channel.get("executable"),
             "install_root": channel.get("install_root"), "script": channel.get("script"),
             "version": channel.get("version"), "gate": channel.get("gate"),
             "reason": channel.get("reason"), "probe_error": channel.get("probe_error"),
@@ -563,14 +742,15 @@ def matrix(conn: sqlite3.Connection, *, agents: list[str] | None = None,
 def cmd_control_matrix(args) -> None:
     conn = kernel.connect()
     ids = [args.agent] if args.agent else None
-    rows = matrix(conn, agents=ids, install_dir=args.install_dir, probe=args.probe)
+    rows = matrix(conn, agents=ids, install_dir=args.install_dir, probe=args.probe,
+                  cli_path=getattr(args, "cli", None))
     if args.format == "json":
         print(json.dumps(rows, ensure_ascii=False, indent=2))
         return
     for row in rows:
         print(f"\n{row['agent_id']}  {row['display']}  [{row['transport']}]")
-        if row["script"]:
-            print(f"  入口: {row['script']}")
+        if row["executable"] or row["script"]:
+            print(f"  入口: {row['executable'] or row['script']}")
             print(f"  版本: {row['version'] or '?'}   安装根: {row['install_root'] or '?'}")
         if row["gate"]:
             print(f"  门禁: {row['gate']}")
@@ -584,7 +764,8 @@ def cmd_control_matrix(args) -> None:
 
 def cmd_control_plan(args) -> None:
     conn = kernel.connect()
-    channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn)
+    channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn,
+                              cli_path=getattr(args, "cli", None))
     try:
         argv = plan_command(channel, prompt=args.prompt, resume=args.resume,
                             session_id=args.session_id, cont=args.continue_latest,
@@ -611,7 +792,8 @@ def cmd_control_plan(args) -> None:
 
 def cmd_control_send(args) -> None:
     conn = kernel.connect()
-    channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn)
+    channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn,
+                              cli_path=getattr(args, "cli", None))
     result = run_headless(channel, prompt=args.prompt, timeout=args.timeout, cwd=args.cwd,
                           dry_run=args.dry_run, resume=args.resume, session_id=args.session_id,
                           cont=args.continue_latest, permission_mode=args.permission_mode,
@@ -677,10 +859,13 @@ class ZCodeAppServer:
         self._closed = False
 
     def start(self):
-        if not self.channel.get("node") or not self.channel.get("script"):
-            raise AppServerError("ZCode 控制入口缺少 node 或脚本")
+        if not self.channel.get("executable") and not (self.channel.get("node") and self.channel.get("script")):
+            raise AppServerError("ZCode 控制入口缺少可执行文件或 node/脚本")
         env = _cli_env(self.channel)
-        argv = [self.channel["node"], self.channel["script"], "app-server", "--stdio"]
+        try:
+            argv = _entry_argv(self.channel, ["app-server", "--stdio"])
+        except ValueError as exc:
+            raise AppServerError(str(exc))
         try:
             self.proc = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -804,8 +989,8 @@ def sync_zcode_usage(conn, channel: dict, *, max_sessions: int = 100, timeout: f
     """只读同步 ZCode app-server session/usage 到 host_usage（累计快照按 dedupe_key 更新）。"""
     import acc_host_usage as hu  # 延迟导入，避免与 acc_host_usage 的 CLI 入口形成循环
 
-    if not channel.get("node") or not channel.get("script"):
-        raise ValueError(f"ZCode 控制入口不可用：{channel.get('probe_error') or '缺少 node/script'}")
+    if not channel.get("executable") and not (channel.get("node") and channel.get("script")):
+        raise ValueError(f"ZCode 控制入口不可用：{channel.get('probe_error') or '缺少可执行文件或 node/script'}")
     if conn.execute("SELECT id FROM agents WHERE id='zcode'").fetchone() is None:
         conn.execute(
             "INSERT INTO agents(id,name,product,plan,managed_by,formats,role,capabilities,quota_state,"
@@ -876,10 +1061,13 @@ def sync_zcode_usage(conn, channel: dict, *, max_sessions: int = 100, timeout: f
 
 def _probe_spawn_cancel(channel: dict, extra_args: list[str], *, wait: float = 1.0) -> dict:
     """启动真实 CLI 子进程并验证 ACC cancel_pid 能终止它（不触发模型调用）。"""
-    if not channel.get("node") or not channel.get("script"):
-        return {"ok": False, "detail": "缺少 node/script", "pid": None}
+    if not channel.get("executable") and not (channel.get("node") and channel.get("script")):
+        return {"ok": False, "detail": "缺少可执行文件或 node/script", "pid": None}
     env = _cli_env(channel)
-    argv = [channel["node"], channel["script"], *extra_args]
+    try:
+        argv = _entry_argv(channel, extra_args)
+    except ValueError as exc:
+        return {"ok": False, "detail": str(exc), "pid": None}
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -930,9 +1118,20 @@ def _find_session_id(result_json, stdout: str) -> str | None:
                     return got
         return None
 
-    sid = walk(result_json)
-    if sid:
-        return sid
+    candidates = []
+    if result_json is not None:
+        candidates.append(result_json)
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                candidates.append(json.loads(line))
+            except ValueError:
+                continue
+    for obj in candidates:
+        sid = walk(obj)
+        if sid:
+            return sid
     match = re.search(r"\bsess_[A-Za-z0-9_-]{6,}\b", stdout or "")
     return match.group(0) if match else None
 
@@ -983,14 +1182,16 @@ def _live_probe(channel: dict, *, prompt: str, timeout: float, cwd: str | None) 
 
 def verify_channel(conn: sqlite3.Connection, agent_id: str, *, install_dir: str | None = None,
                    live: bool = False, timeout: float = 60.0,
-                   prompt: str = "只回复 ACC_PROBE_OK", cwd: str | None = None) -> dict:
+                   prompt: str = "只回复 ACC_PROBE_OK", cwd: str | None = None,
+                   cli_path: str | None = None) -> dict:
     """按能力逐项验证控制通道并把证据写入 adapter_capabilities。
 
     - 默认非 live：只做无模型调用探测（version/help、真实进程启动+取消、ZCode app-server 只读握手）；
     - `live=True`：额外执行一次最小 headless 调用（临时工作目录），只有真实成功才声明 supported；
       被登录/模型/额度门禁挡住时保持 unknown 并保存门禁证据。
     """
-    channel = resolve_channel(agent_id, install_dir=install_dir, conn=conn, probe=True)
+    channel = resolve_channel(agent_id, install_dir=install_dir, conn=conn, probe=True,
+                              cli_path=cli_path)
     caps: dict[str, dict] = {}
     checked_at = kernel.now()
     if channel["transport"] == "none":
@@ -1000,14 +1201,19 @@ def verify_channel(conn: sqlite3.Connection, agent_id: str, *, install_dir: str 
     else:
         entry_ok = bool(channel.get("available"))
         entry_ev = "; ".join(filter(None, [
+            f"entry_kind={channel.get('entry_kind')}",
+            f"executable={channel.get('executable')}",
             f"script={channel.get('script')}", f"node={channel.get('node')}",
             f"version={channel.get('version') or '?'}", channel.get("probe_error") or "",
         ]))
         help_res = None
         help_text = ""
-        if channel.get("node") and channel.get("script"):
-            help_res = _run([channel["node"], channel["script"], "--help"],
-                            env=channel.get("env"), timeout=20)
+        try:
+            help_argv = _entry_argv(channel, ["--help"])
+        except ValueError:
+            help_argv = None
+        if help_argv:
+            help_res = _run(help_argv, env=channel.get("env"), timeout=20)
             help_text = (help_res["stdout"] or "") + "\n" + (help_res["stderr"] or "")
         flags = {
             "print": bool(re.search(r"(^|\s)(-p|--print)(\s|,|$)", help_text)),
@@ -1047,14 +1253,20 @@ def verify_channel(conn: sqlite3.Connection, agent_id: str, *, install_dir: str 
                 caps["cancel"] = {"state": "unknown", "evidence": f"app-server 探测失败：{err}", "note": ""}
                 caps["read_status"] = {"state": "unknown", "evidence": f"app-server 探测失败：{err}", "note": ""}
         else:
-            cancel_probe = _probe_spawn_cancel(channel, ["--acp"])
-            if cancel_probe["ok"]:
-                caps["cancel"] = {"state": "supported",
-                                  "evidence": f"{cancel_probe['detail']}；{entry_ev}",
-                                  "note": "真实 CLI --acp 进程启动并由 ACC 取消"}
+            acp_probe_args = ((spec(agent_id).get("flags") or {}).get("acp_probe"))
+            if acp_probe_args:
+                cancel_probe = _probe_spawn_cancel(channel, acp_probe_args)
+                if cancel_probe["ok"]:
+                    caps["cancel"] = {"state": "supported",
+                                      "evidence": f"{cancel_probe['detail']}；{entry_ev}",
+                                      "note": "真实 CLI --acp 进程启动并由 ACC 取消"}
+                else:
+                    caps["cancel"] = {"state": "unknown",
+                                      "evidence": f"--acp 进程取消探测未通过：{cancel_probe['detail']}", "note": ""}
             else:
                 caps["cancel"] = {"state": "unknown",
-                                  "evidence": f"--acp 进程取消探测未通过：{cancel_probe['detail']}", "note": ""}
+                                  "evidence": f"该入口没有非模型的长驻探测参数，未做取消实测（{entry_ev}）",
+                                  "note": "需用真实长任务或后续 app-server/daemon 探测补齐"}
             caps["read_status"] = {
                 "state": "unknown",
                 "evidence": (f"非 live 未验证会话状态读取（{entry_ev}）；"
@@ -1084,7 +1296,8 @@ def verify_channel(conn: sqlite3.Connection, agent_id: str, *, install_dir: str 
     conn.commit()
     return {
         "agent_id": agent_id, "display": channel["display"], "product": channel["product"],
-        "transport": channel["transport"], "version": channel.get("version"),
+        "transport": channel["transport"], "entry_kind": channel.get("entry_kind"),
+        "executable": channel.get("executable"), "version": channel.get("version"),
         "script": channel.get("script"), "install_root": channel.get("install_root"),
         "gate": channel.get("gate"), "reason": channel.get("reason"),
         "live": bool(live), "checked_at": checked_at, "capabilities": caps,
@@ -1095,7 +1308,8 @@ def cmd_control_verify(args) -> None:
     conn = kernel.connect()
     try:
         result = verify_channel(conn, args.agent, install_dir=args.install_dir, live=args.live,
-                                timeout=args.timeout, prompt=args.prompt, cwd=args.cwd)
+                                timeout=args.timeout, prompt=args.prompt, cwd=args.cwd,
+                                cli_path=getattr(args, "cli", None))
     finally:
         conn.close()
     if args.format == "json":
@@ -1124,6 +1338,7 @@ def add_parser(sub) -> None:
     x = pc.add_parser("matrix", help="控制通道矩阵（入口、版本、门禁、session_control 能力）")
     x.add_argument("--agent", default=None, choices=list(CHANNEL_SPECS))
     x.add_argument("--install-dir", default=None)
+    x.add_argument("--cli", default=None, help="显式指定官方独立 CLI 路径（也可用 ACC_<AGENT>_CLI）")
     x.add_argument("--no-probe", dest="probe", action="store_false",
                    help="不重新跑 --version，用上次探测结果")
     x.add_argument("--format", default="text", choices=["text", "json"])
@@ -1132,6 +1347,7 @@ def add_parser(sub) -> None:
     x = pc.add_parser("verify", help="按能力逐项验证控制通道并写入 adapter_capabilities（默认不调用模型；--live 做最小真实调用）")
     x.add_argument("--agent", required=True, choices=list(CHANNEL_SPECS))
     x.add_argument("--install-dir", default=None)
+    x.add_argument("--cli", default=None, help="显式指定官方独立 CLI 路径")
     x.add_argument("--live", action="store_true", help="执行一次最小 headless 真实调用（临时工作目录；可能受登录/额度门禁限制）")
     x.add_argument("--prompt", default="只回复 ACC_PROBE_OK")
     x.add_argument("--timeout", type=float, default=60.0)
@@ -1149,6 +1365,7 @@ def add_parser(sub) -> None:
     x.add_argument("--permission-mode", default=None)
     x.add_argument("--surface", default=None)
     x.add_argument("--install-dir", default=None)
+    x.add_argument("--cli", default=None, help="显式指定官方独立 CLI 路径")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_control_plan)
 
@@ -1163,6 +1380,7 @@ def add_parser(sub) -> None:
     x.add_argument("--permission-mode", default=None)
     x.add_argument("--surface", default=None)
     x.add_argument("--install-dir", default=None)
+    x.add_argument("--cli", default=None, help="显式指定官方独立 CLI 路径")
     x.add_argument("--timeout", type=float, default=300.0)
     x.add_argument("--dry-run", action="store_true")
     x.add_argument("--format", default="text", choices=["text", "json"])

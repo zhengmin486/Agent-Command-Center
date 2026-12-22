@@ -157,3 +157,20 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 - 目前只有 **cancel**（WorkBuddy 双版 + ZCode）与 **read_status**（ZCode，真实 app-server 只读响应）有非 live 真实证据；`start/resume/send_message` 仍为 `unknown`。v1.6 起 `takeover apply/sweep` 只在**用户另行批准 `takeover.continue`** 且目标 Agent 的 `session_control.send_message=supported`（或具备 `wake` 能力 + `wake_command`）时才会派发；否则登记 `manual` 或记 `blocked + manual_bridge`，不伪造自动接续成功（DEC-046）。
 - 要推进 `start/resume/send_message` 的 `supported` 判定，需要在用户明确授权下执行 `--live` 最小调用（可能消耗宿主额度）：WorkBuddy 双版需先一次性 `codebuddy login`；ZCode 需补齐 `session/create` 的反向请求应答或先选模型，并验证 `session/send` / `session/resume`。2026-12-22 本机 live verify 实测：WorkBuddy 国内版/国际版均因未登录返回 `auth_required`（`Authentication required. Please use /login command to sign in...`）；ZCode 返回 `model_not_selected`，真实会话 `sess_f7ed6659-88b5-4613-a191-292ef7027384`（workspace `毕设论文`，模型 GLM-5.4，provider `account:bigmodel-start-plan`）最后一次 turn 错误为「Start Plan 余额不足，请切换模型或订阅 Coding Plan。」；三者 `cancel=supported`，ZCode `read_status=supported`，`start/resume/send_message` 保持 `unknown`。
 - ZCode 真实用量：`acc usage sync --agent zcode` 已通过 app-server `session/usage` 只读同步 1 个真实会话，`totalTokens=2142335`（`confidence=reported`，`cost=null` 保持 unknown）；`session/usage` 同时提供 `modelRequestCount/modelErrorCount`，已写入 `host_usage.evidence`。
+
+## v1.18 官方独立 CLI 控制通道（2026-12-23，合成 fixture 验证）
+
+目标：把“首批 6 个 Agent 没有非 UI 入口”的旧结论修正为“桌面内置入口没有；官方独立 CLI 是更稳定的控制面”。`acc control matrix|verify|plan|send` 现在先找官方独立 CLI，再回退桌面内置脚本；发现顺序：`--cli` 显式路径 → `ACC_<AGENT>_CLI` 环境变量 → `PATH` → npm/用户级 bin 常见位置（Windows 含 `%APPDATA%\\npm`）。
+
+| Agent | 官方独立入口 | ACC 组装的 headless 调用 | 门禁 / 边界 |
+| --- | --- | --- | --- |
+| 千问 / Qwen Code | `qwen` / `qwen-code` | `qwen -p <prompt> --output-format json [--resume <id>] [--continue] [--approval-mode <mode>]` | 需完成 Qwen Code 登录与模型配置；未安装时回退 `transport=none` / unsupported |
+| 豆包 | `doubao` | `doubao -p <prompt> [--resume <id>] [-C <dir>] [--permission-mode <mode>]` | 需完成 doubao CLI 登录；官方非交互 `-p` 未提供 JSON 事件流，ACC 只按退出码 + stdout 解析，不假设结构化状态；未安装时回退 none / unsupported |
+| TRAE CN | `traecli` / `trae-cli` | `traecli exec --json --sandbox workspace-write [--resume=<id>] [-C <dir>] [--permission-mode <mode>] <prompt>` | 需单独安装并登录；个人版/企业旗舰版权限需实测，门禁分类含 `entitlement_required`；未安装时回退 none / unsupported |
+| ZCode | 独立 `zcode` 优先，桌面内置 `zcode.cjs` 回退 | `zcode -p <prompt> --json [--resume <id>] [--cwd <dir>] [--surface terminal]`；app-server/usage 同步仍走 `app-server --stdio` | 独立 CLI 需先选模型；`--prompt` 省略 `--mode` 时默认 yolo，脚本调用应显式传 `--mode`；桌面内置脚本路径保持原 v1.2/v1.5 行为 |
+
+- `plan/send` 新增 `--cli <path>`；独立 CLI 渠道会把 `entry_kind=external-cli`、`executable` 写入矩阵/证据，桌面内置脚本为 `entry_kind=bundled-script`。
+- `verify`：非 live 只做 version/help 探测；`--live` 仍只在真实成功且解析到会话 ID 时声明 `start/resume/send_message/read_status=supported`。独立 CLI 没有可用的非模型长驻探测参数时，`cancel` 保持 `unknown`，不借用旧 ACP 结论。
+- `_find_session_id` 现在同时扫描 stdout 中的 JSONL 事件和最终结果，覆盖 TRAE `exec --json`、Qwen 会话字段等；`acc continue` 的 control 模式兼容独立可执行文件入口。
+- 测试：`prototype/test_acc_v18_external_cli.py` 14 例通过（发现/回退、四类 argv、JSONL 会话 ID、登录/权益门禁、live verify、`--cli` 矩阵）；相关回归 48 例通过。
+- 真实本机（Sora）当前未安装 `qwen` / `doubao` / `traecli`，矩阵仍显示 workbuddy/workbuddy-ai/zcode 内置脚本可发现，qianwen/doubao/trae 为 none/unsupported；实机 live 证据需安装并登录对应 CLI 后再补。

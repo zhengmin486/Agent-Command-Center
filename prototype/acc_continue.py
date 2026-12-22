@@ -100,7 +100,15 @@ def plan_mode(conn, h, ag) -> tuple[str, str]:
     agent_id = h["to_agent"]
     cap = acc_continuity.get_capability(conn, agent_id, "session_control", "send_message")
     sp = acc_control.CHANNEL_SPECS.get(agent_id)
-    if cap.get("state") == "supported" and sp and sp.get("transport") != "none":
+    channel = None
+    if sp:
+        try:
+            channel = acc_control.resolve_channel(agent_id, conn=conn, probe=False)
+        except ValueError:
+            channel = None
+    if cap.get("state") == "supported" and channel \
+            and channel.get("transport") != "none" \
+            and (channel.get("executable") or channel.get("node")):
         return "control", ""
     wake_cmd = (ag["wake_command"] or "").strip()
     if wake_cmd and "wake" in kernel._caps_set(ag):
@@ -392,7 +400,7 @@ def dispatch_continuation(conn, continuation_id: str, *, timeout: float = DEFAUL
             channel = acc_control.resolve_channel(h["to_agent"], conn=conn)
         except ValueError as exc:
             raise ValueError(f"控制通道不可用：{exc}")
-        if channel.get("transport") == "none" or not channel.get("node"):
+        if channel.get("transport") == "none" or not (channel.get("node") or channel.get("executable")):
             raise ValueError(f"目标 Agent {h['to_agent']} 没有可用的非 UI 控制通道：{channel.get('reason')}")
         if sess is not None:
             resume = (sess["external_ref"] or "").strip()

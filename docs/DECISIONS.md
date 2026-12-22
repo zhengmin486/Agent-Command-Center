@@ -477,6 +477,18 @@
 - 边界：`acc_continue_request` 依赖既有 handoff 处于 draft/delivered 且目标 Agent 配额可用；`preview` 不返回完整提示词（仅哈希），完整提示词仍通过 `continue show --id` 查看；实际派发结果需由宿主查询 `continue show/list` 或事件。
 - 验证：新增 `prototype/test_acc_v17_agent_dispatch.py` 3 例通过（wake_command 目标仅生成 pending 审批、不派发不批准；preview 不写库；manual 目标仅登记 manual）；`test_acc_v16_continue.py` 6 例、`test_acc_v16_agent_runtime.py` 10 例、`TestAgentLayers` 11 例、`test_acc_v14_from.py` 4 例通过。
 
+### DEC-051：控制通道优先接官方独立 CLI，桌面内置脚本仅作回退（v1.18）
+- 状态：Accepted（2026-12-23，用户“可以动手吧”）
+- 背景：v1.2/v1.5 只探测桌面安装目录里的内置 CLI/协议脚本，得出“千问/豆包/TRAE 无非 UI 入口”的结论；但官方后来均提供独立 CLI（Qwen Code `qwen`、豆包 `doubao`、TRAE 2.0 `traecli`、ZCode 独立 `zcode`），是比桌面内置脚本更稳定、可脚本化、可跨机器使用的控制面。同时用户此前把《动画制作委员会》交给桌面 TRAE 失败的根因正是依赖 GUI/内置桥接，而不是任务本身。
+- 决定：
+  1. `acc_control.CHANNEL_SPECS` 为 qianwen/doubao/trae 增加 `external_cli` 规格（zcode 也增加独立 CLI 规格并优先于内置 `zcode.cjs`）；发现顺序固定为 `--cli` 显式路径 → `ACC_<AGENT>_CLI` 环境变量 → `PATH` → npm/用户级 bin 常见位置（Windows 匹配 `.cmd/.exe/.bat`）。
+  2. 未找到独立 CLI 时保持旧回退：qianwen/doubao/trae 继续 `transport=none` / 全 `unsupported`；zcode/workbuddy 回退桌面内置脚本。不因“官方有 CLI”就假设本机已安装或已登录。
+  3. `plan_command` 支持 `executable` 入口、`prefix_args`、可选 `prompt_flag`、`resume_equals`（TRAE `--resume=<id>`）与通用 `--permission-mode`；`verify_channel` 接受 `cli_path` 并用 `_entry_argv` 做 help 探测。非 live 阶段仅对具备 `acp_probe` 的内置入口做真实进程取消探测；独立 CLI 的 `cancel` 保持 `unknown`，避免把旧 ACP 证据错误迁移到新入口。
+  4. 门禁分类新增 `entitlement_required`（TRAE 套餐权益）与更多登录提示；TRAE 个人版/企业版权限存在官方资料冲突，文档与代码均要求 live 实测后再声明 `supported`。
+  5. `acc continue` 的 control 模式改为通过 `resolve_channel` 判断入口，兼容 `entry_kind=executable`；`--cli` 下发到 matrix/verify/plan/send。
+- 边界：ACC 不代用户安装/登录 CLI；CLI 凭据可能与桌面端不共享；豆包 `-p` 无官方 JSON 事件流，ACC 只按退出码与 stdout 解析，不伪造结构化状态；本次仅做合成 fixture 验证（本机未装 `qwen`/`doubao`/`traecli`，未做真实 live 调用）。
+- 验证：新增 `prototype/test_acc_v18_external_cli.py` 14 例通过；`test_acc_control.py`、`test_acc_v15_control_verify.py`、`test_acc_v16_continue.py`、`test_acc_v17_agent_dispatch.py` 合计 48 例通过；Sora 临时库真实 `control matrix --format json` 返回 workbuddy/workbuddy-ai/zcode 内置脚本可发现，qianwen/doubao/trae 为 none/unsupported。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
