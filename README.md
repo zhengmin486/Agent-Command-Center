@@ -6,7 +6,7 @@
 
 Agent Command Center（ACC）协调多个独立 Agent、模型与执行会话，重点处理单个 Agent 难以独立解决的跨执行者问题，例如执行恢复、模型资源切换、会话接续和上下文交接。
 
-ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层；v0.9 完成豆包与 WorkBuddy AI 真实对象验证；v1.11/v1.12 增加项目级自动交接包、记忆校验与输入指纹自动刷新）。
+ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层；v0.9 完成豆包与 WorkBuddy AI 真实对象验证；v1.11/v1.12 增加项目级自动交接包、记忆校验与输入指纹自动刷新；v1.13 增加运行态轻记忆与项目入口自动注入）。
 
 ACC 具有**双重身份**（DEC-010）：
 
@@ -70,6 +70,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v1.10 独立 Agent 通用工具（受限工作区 + 审批 + 恢复）**：独立 API Agent 层新增 `fs_list` / `fs_read`（只读）、`fs_write` 与 `shell_run`（白名单命令，`shell=False`）共 4 个通用工具（白名单 14 个）；全部限定在 `--workspace` / `ACC_AGENT_WORKSPACE` 目录内（解析 symlink 后校验越界）；`fs_write`（risk=medium）与 `shell_run`（risk=high）先创建 pending 审批并暂停为 `status=waiting_approval`，用户批准后 `acc agent run --resume RUN-id` 继续并一次性消费审批；`agent_runs` 新增 `workspace` / `transcript` 持久化与自动迁移；`shell_run` 子进程剔除 API Key/Token 等敏感环境变量。诚实边界：`shell_run` 不是 OS 级沙箱，批准前需核对 argv；仍未用真实外部 API Key 联调（本机假 OpenAI 服务测试 11 个用例通过）。
 - **v1.11 项目级自动交接包（切换 Agent 不必人工复述）**：`acc handoff snapshot --repo <目录>` 以本地确定性解析（零 LLM、不发网络请求）收集 git 状态/diff、项目内 `.workbuddy/memory` 与 `.workbuddy-ai/memory` 日志、WorkBuddy 双版项目的会话日志，生成 `.acc/HANDOFF.md` + `.acc/HANDOFF.json`（结构：最近在做什么 / 为什么这样做 / 工作区事实 / 下一步与未决 / 不要重复做 / 未知与边界），并在 `AGENTS.md` 顶部维护受管引用块（只写 2 行指针，幂等）；`acc handoff resume --repo <目录>` 输出给新会话的启动摘要（默认 ≤6000 字符，超长截断并指向完整文件）。不替代已有的 `handoff prepare/ack/verify` 工作项交接，而是补齐“用户手动切换客户端”场景下无需上个 Agent 主动配合的默认入口。仅在本地项目实测（真实 WorkBuddy/WorkBuddy AI 会话 + git 未提交改动）；豆包桌面会话未接入，仍列入未知项；3 个测试通过。
 - **v1.12 记忆校验 + 自动刷新（让交接包持续可信且保持最新）**：`handoff snapshot` 新增第 7 节“记忆校验”，把 memory/会话自述逐条对照工作区事实——引用文件缺失标 `missing_file`，提交/完成声明遇到未提交改动标 `needs_review`，测试/验收声明无结果记录标 `unverified`，工作区干净且提交可核对标 `ok`，并写入 `verification.summary` 与未知项；新增 `acc handoff auto --repo <目录> [--interval 30 --once]`，用输入指纹（git HEAD/status/diff、memory 与会话文件 mtime、非 git 源码、剥离受管块后的 AGENTS.md）判断是否变化，未变跳过、变化才重写（零 LLM）；`acc daemon run --handoff-repo <目录>`（可重复）在每轮值守自动刷新并只在变化时记 `handoff.snapshot` 事件（`trigger=auto|daemon|manual`）；ACC 生成的 `.acc`、`.workbuddy*`、AGENTS.md 受管块不会自触发。真实 getjob 项目实测刷新幂等，7 个交接包测试通过。
+- **v1.13 运行态轻记忆 + 项目入口自动注入（让 Agent 自动接入 ACC）**：新增 `acc runtime note --repo <目录> --kind pitfall|rule|fixed|open --text "..."`、`acc runtime brief --repo <目录> [--topic ...]`、`acc runtime refresh`，生成小而精的 `.acc/RUNTIME.md` + `.acc/RUNTIME.json`（手工条目写 `.acc/runtime-notes.jsonl`，并旁路从 memory/会话自动抽取运行规则、踩坑与修复，零 LLM、无网络；brief 默认 ≤800 字符，用于异常/限流/规则不确定时按需查询，日常运行默认不用读）；新增 `acc integrate install|status|uninstall --repo <目录>`，幂等写入极短受管块 `ACC:ENTRY` 到 `AGENTS.md`（总是）及已存在的 `CLAUDE.md`/`.workbuddy*/memory/MEMORY.md`，只放触发指令、不放交接内容，`status` 自检入口块/交接包/运行记忆/最近使用迹象与宿主 skill；`handoff auto` 与 `daemon --handoff-repo` 同步刷新 RUNTIME 并记 `runtime.refresh` 事件。边界：写可全自动，读只能入口触发+按需调用；不改宿主二进制/全局 skill，桌面 UI 类宿主无法被可靠注入。真实 getjob 项目实测接入就绪（HANDOFF 9868 字符、RUNTIME 2021 字符/10 条经验），5 个新测试与既有交接/守护测试通过。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。
 

@@ -33,6 +33,7 @@ from pathlib import Path
 
 import acc as kernel
 import acc_handoff_collect
+import acc_runtime
 import acc_observe
 import acc_observe_qianwen
 import acc_observe_zcode
@@ -346,11 +347,33 @@ def _refresh_handoff_repos(conn, args) -> list[dict]:
                     "llm_calls": 0,
                 })
                 conn.commit()
+            runtime_res = None
+            try:
+                runtime_res = acc_runtime.refresh_runtime(repo, since_hours=since_hours, max_sessions=6)
+                if runtime_res.get("changed"):
+                    kernel.log(conn, "runtime.refresh", "acc", payload={
+                        "repo": str(repo), "rel": runtime_res.get("rel"),
+                        "sha256": runtime_res.get("sha256"),
+                        "fingerprint": runtime_res.get("fingerprint"),
+                        "counts": runtime_res.get("counts") or {},
+                        "items": runtime_res.get("items", 0),
+                        "trigger": "daemon", "llm_calls": 0,
+                    })
+                    conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                runtime_res = {"changed": False, "error": f"{type(exc).__name__}: {exc}"}
             results.append({
                 "repo": str(repo), "changed": bool(res.get("changed")),
                 "rel": res.get("rel"), "sha256": res.get("sha256"),
                 "fingerprint": res.get("fingerprint"),
                 "verification": res.get("verification_summary") or {},
+                "runtime": {
+                    "changed": bool((runtime_res or {}).get("changed")),
+                    "rel": (runtime_res or {}).get("rel"),
+                    "counts": (runtime_res or {}).get("counts") or {},
+                    **({"error": runtime_res["error"]} if (runtime_res or {}).get("error") else {}),
+                },
             })
         except Exception as exc:
             conn.rollback()
@@ -386,6 +409,11 @@ def _print_cycle(observer_id: str, cycle: int, scan_summary: dict, sweep: dict |
         elif h.get("changed"):
             print(f"[daemon:{observer_id}] handoff={h.get('repo')} 已刷新（{h.get('rel')}，sha256={(h.get('sha256') or '')[:12]}）",
                   flush=True)
+        rt = h.get("runtime") or {}
+        if rt.get("error"):
+            print(f"[daemon:{observer_id}] runtime={h.get('repo')} 错误：{rt['error']}", flush=True)
+        elif rt.get("changed"):
+            print(f"[daemon:{observer_id}] runtime={h.get('repo')} 已刷新（{rt.get('rel')}）", flush=True)
     for src in s.get("sources", []):
         if src.get("error"):
             print(f"[daemon:{observer_id}] source={src['source']} 错误：{src['error']}", flush=True)

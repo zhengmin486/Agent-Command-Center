@@ -28,10 +28,12 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_control.py` | v1.2 控制通道测试（17 例：发现/argv/JSON 解析/门禁分类/超时/取消/矩阵落库） |
 | `test_acc_executor_autoprovision.py` | v1.3/v1.4 桌面执行器自动就绪 + 登录自启 + 守护兜底测试（10 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示、`autostart` 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason） |
 | `acc_takeover.py` | v0.13/v0.14/v0.15/v1.6 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求；`--with-continue` 同时发起 `takeover.continue` 续接审批）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包；`--continue-approval` 交付后立即派发续接）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，并清扫已批准的续接审批，幂等） |
-| `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权）；v1.12 起 `--handoff-repo`（可重复）每轮按输入指纹自动刷新项目交接包（零 LLM） |
+| `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权）；v1.12 起 `--handoff-repo`（可重复）每轮按输入指纹自动刷新项目交接包（零 LLM）；v1.13 同步刷新 `.acc/RUNTIME.md/.json` 并记 `runtime.refresh` |
 | `acc_board.py` | v1.0/v1.8 工作台：`board` 生成单文件 HTML/JSON 快照（待处理事项、工作项/Attempt/Handoff/Approval/Artifact、Agents/控制通道、会话与观察层、补丁账本、守护状态、接管续接、最近事件）；`board serve` 启动本地只读 HTTP 服务（默认 `127.0.0.1:8767`，页面自动刷新、可搜索/按工作项筛选、服务每次请求重新读库）；零外部依赖、无 CDN、HTML 转义、只读生成 |
 | `acc_workbench.py` | v1.9 一键工作台：`workbench` 启动单实例守护（`~/.acc/workbench/` 状态/锁 + `~/.acc/logs/workbench.log` 子进程日志），自动打开浏览器，子进程异常退出指数退避自动拉起；`workbench status/stop`；`workbench autostart enable\|disable\|status`（Windows `HKCU\...\Run\ACCWorkbench`、Linux `~/.config/autostart`） |
 | `acc_handoff_collect.py` | v1.11/v1.12 项目级自动交接包：本地确定性采集 git 状态/未提交改动、近期改动文件、`.workbuddy/memory` / `.workbuddy-ai/memory` 日志、WorkBuddy 双版项目会话日志；生成 `.acc/HANDOFF.md` + `.acc/HANDOFF.json` 并维护 `AGENTS.md` 受管引用块；v1.12 增加记忆校验（自述 vs 文件/git/测试证据）与输入指纹刷新（`handoff snapshot/resume/auto`，零 LLM、零网络、单份 markdown 有上限） |
+| `acc_runtime.py` | v1.13 运行态轻记忆：`runtime note/brief/refresh`，生成 `.acc/RUNTIME.md` + `.acc/RUNTIME.json`（手工条目 `.acc/runtime-notes.jsonl`），旁路从 memory/会话自动抽取规则/踩坑/修复/开放问题，输入指纹未变跳过，brief 默认 ≤800 字符；零 LLM、零网络 |
+| `acc_integrate.py` | v1.13 项目入口自动接入：`integrate install/status/uninstall`，向 `AGENTS.md`（总是）与已存在的 `CLAUDE.md`/`.workbuddy*/memory/MEMORY.md` 幂等写入/移除 `ACC:ENTRY` 受管触发块，并自检入口/交接包/运行记忆/最近使用迹象 |
 | `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
@@ -56,6 +58,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_board.py` | v1.8 工作台测试（3 个用例：待处理聚合/补丁失效可见与 HTML 转义、`board serve` 首页/`/api/board`/`/partial` 与新增数据即时反映、非回环绑定需显式 `--allow-remote`） |
 | `test_acc_workbench.py` | v1.9 一键工作台测试（3 个用例：启动/幂等重复启动/杀子进程后自动重启/停止、登录自启 enable/status/disable 与事件、非回环需显式 `--allow-remote`） |
 | `test_acc_handoff_snapshot.py` | v1.11/v1.12 项目级自动交接包测试（7 个用例：git+memory+WorkBuddy 双版会话采集、AGENTS.md 受管块幂等与 resume 摘要、dry-run 不落盘与非 git 项目、记忆校验缺失/未提交/未验证与提交后通过、输入指纹跳过未变与检测改动、`handoff auto --once` 事件只在变化时记录、daemon `--handoff-repo` 集成；断言 `llm_calls=0`、外部路径不入包） |
+| `test_acc_runtime_integrate.py` | v1.13 运行态轻记忆与入口接入测试（5 个用例：runtime note/brief 字符上限与 refresh 幂等、memory 自动抽取与指纹跳过、integrate install 幂等/status/uninstall 保留原文、空项目自检、handoff auto 顺带刷新 runtime） |
 | `test_acc.py` | v0.2–v1.10 端到端回归测试（标准库 unittest，`TestAgentLayers` 11 个：两层状态/密钥不打印、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、仅 pending 审批与进度/产物、Attempt 归属拒绝、缺配置零调用、HTTP 401 脱敏、max_steps、v1.10 受限工作区只读通用工具与越界拒绝、`fs_write` 审批→批准→resume→一次性消费→新审批、`shell_run` 白名单/审批/敏感环境变量剔除；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
@@ -114,9 +117,16 @@ python3 prototype/acc.py workbench autostart enable               # 登录自启
 python3 prototype/acc.py handoff snapshot --repo <项目目录>       # v1.11 生成项目级自动交接包（零 LLM）并更新 AGENTS.md 引用块
 python3 prototype/acc.py handoff auto --repo <项目目录> --once     # v1.12 按输入指纹自动刷新（未变跳过；变化才重写）
 python3 prototype/acc.py handoff resume --repo <项目目录>         # 新会话读取交接摘要（默认 ≤6000 字符）
+python3 prototype/acc.py runtime note --repo <项目目录> --kind pitfall --text "限流时先退避重试"  # v1.13 记录运行经验
+python3 prototype/acc.py runtime brief --repo <项目目录> --topic 限流   # v1.13 异常时按需查运行简报（默认 ≤800 字符）
+python3 prototype/acc.py runtime refresh --repo <项目目录>         # v1.13 刷新 .acc/RUNTIME.md/.json（指纹未变跳过）
+python3 prototype/acc.py integrate install --repo <项目目录>       # v1.13 写入 ACC:ENTRY 受管入口块并刷新 HANDOFF/RUNTIME
+python3 prototype/acc.py integrate status --repo <项目目录>        # v1.13 自检接入状态
+python3 prototype/acc.py integrate uninstall --repo <项目目录>     # v1.13 移除 ACC:ENTRY 受管块（保留原文）
+python3 prototype/test_acc_runtime_integrate.py                   # v1.13 runtime/integrate 5 个测试
 python3 prototype/test_acc_handoff_snapshot.py                    # v1.11/v1.12 交接包 7 个测试
 python3 prototype/acc.py daemon run --handoff-repo <项目目录>      # 值守守护每轮顺带刷新项目交接包（可重复 --handoff-repo）
-python3 prototype/acc.py --version                                # ACC 1.12
+python3 prototype/acc.py --version                                # ACC 1.13
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
@@ -134,6 +144,19 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.13 新增：运行态轻记忆 + 项目入口自动注入（让 Agent 自动接入 ACC）
+
+- **运行态轻记忆（`.acc/RUNTIME.md` / `.acc/RUNTIME.json`）**：与开发交接包分开，只存“日常运行用得上”的小而精经验，分四类：`rule`（运行规则/口径）、`pitfall`（踩坑/绕过）、`fixed`（近期修复）、`open`（开放/待修）。
+  - 手工追加：`acc runtime note --repo <目录> --kind pitfall|rule|fixed|open --text "一句话"`（追加到 `.acc/runtime-notes.jsonl` 并立即刷新）。
+  - 旁路自动抽取：`acc runtime refresh` 从项目 `.workbuddy/memory` / `.workbuddy-ai/memory` 的决策/下一步/完成声明与近期会话中按关键词抽取，去重限量；输入指纹（memory 文件、runtime-notes、会话文件）未变则跳过。全程零 LLM、零网络。
+  - 按需简报：`acc runtime brief --repo <目录> [--topic 限流] [--max-chars 800] [--format json]`，日常运行**默认不要每轮调用**；只在异常/限流/规则不确定时查，输出默认 ≤800 字符。
+  - `acc handoff auto --repo <目录> --once` 与 `acc daemon run --handoff-repo <目录>` 同步刷新 RUNTIME，变化时记 `runtime.refresh` 事件（`trigger=auto|daemon|note`）。
+- **项目入口自动接入（`ACC:ENTRY` 受管块）**：
+  - `acc integrate install --repo <目录>` 幂等写入极短的触发规则块：接手前 `acc handoff resume --repo .`；日常运行不要每轮读；异常/限流/规则不确定时 `acc runtime brief --repo . --topic <主题>`；踩坑/改规则/修复后 `acc runtime note ...`；变更后 `acc handoff auto --repo . --once`。
+  - 写入目标：`AGENTS.md` 总是处理（不存在则创建）；`CLAUDE.md`、`.workbuddy/memory/MEMORY.md`、`.workbuddy-ai/memory/MEMORY.md` 仅当已存在时处理；块只放触发指令、不放交接内容；`--dry-run` 只报告不落盘；`--no-refresh` 跳过刷新。
+  - `acc integrate status --repo <目录> [--days 7] [--format json]` 自检：入口块是否存在、HANDOFF/RUNTIME 是否生成、最近 N 天会话/记忆是否出现 `acc handoff/runtime` 调用提示、宿主全局 skill 是否发现；`uninstall` 仅移除受管块并保留原文。
+  - 边界：写可全自动（daemon/auto），读只能入口触发 + 按需调用；不修改宿主 Agent 二进制或全局 skill；桌面 UI 类宿主无法被可靠注入，不假装能自动执行 ACC。
 
 ## v1.12 新增：记忆校验 + 自动刷新（让交接包持续可信且保持最新）
 

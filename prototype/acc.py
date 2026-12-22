@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.12"
+ACC_VERSION = "1.13"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -4349,6 +4349,21 @@ def _log_handoff_snapshot(res: dict, repo: Path, trigger: str, verification: dic
         print(f"提示：交接包已写入，但记录 ACC 事件失败：{e}", file=sys.stderr)
 
 
+def _log_runtime_refresh(res: dict, repo: Path, trigger: str) -> None:
+    try:
+        conn = connect()
+        log(conn, "runtime.refresh", "acc", payload={
+            "repo": str(repo), "rel": res.get("rel"), "sha256": res.get("sha256"),
+            "fingerprint": res.get("fingerprint"),
+            "counts": res.get("counts") or {}, "items": res.get("items", 0),
+            "trigger": trigger, "llm_calls": 0,
+        })
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"提示：RUNTIME 已写入，但记录 ACC 事件失败：{e}", file=sys.stderr)
+
+
 def cmd_handoff_snapshot_auto(args):
     """v1.11/v1.12 项目级自动交接包：本地确定性采集（零 LLM），写入 .acc/HANDOFF.md。"""
     hc = _import_v06("acc_handoff_collect")
@@ -4394,6 +4409,7 @@ def cmd_handoff_snapshot_auto(args):
 def cmd_handoff_auto(args):
     """v1.12 周期检查项目输入指纹，变化时自动刷新交接包（本地零 LLM）。"""
     hc = _import_v06("acc_handoff_collect")
+    rt = _import_v06("acc_runtime")
     repo = Path(args.repo).expanduser()
     try:
         repo = repo.resolve()
@@ -4412,12 +4428,19 @@ def cmd_handoff_auto(args):
             if args.once:
                 die(f"刷新交接包失败：{e}")
             print(f"[{datetime.now().strftime('%H:%M:%S')}] 刷新失败：{e}", file=sys.stderr, flush=True)
+        rt_res = None
+        try:
+            rt_res = rt.refresh_runtime(repo, since_hours=args.since_hours, max_sessions=args.max_sessions)
+            if rt_res.get("changed"):
+                _log_runtime_refresh(rt_res, repo, "auto")
+        except Exception as e:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] 刷新 RUNTIME 失败：{e}", file=sys.stderr, flush=True)
         if res is not None:
             if res.get("changed"):
                 _log_handoff_snapshot(res, repo, "auto")
             if args.format == "json":
                 print(json.dumps({"ok": True, "trigger": "auto", "repo": str(repo),
-                                  "llm_calls": 0, **res},
+                                  "llm_calls": 0, "runtime": rt_res, **res},
                                  ensure_ascii=False), flush=True)
             elif res.get("changed") or args.once or first:
                 status = "已刷新" if res.get("changed") else "无变化（跳过）"
@@ -4435,6 +4458,57 @@ def cmd_handoff_auto(args):
             time.sleep(interval)
         except KeyboardInterrupt:
             break
+
+
+def cmd_runtime_refresh(args):
+    return _import_v06("acc_runtime").cmd_runtime_refresh(args)
+
+
+def cmd_runtime_brief(args):
+    return _import_v06("acc_runtime").cmd_runtime_brief(args)
+
+
+def cmd_runtime_note(args):
+    rt = _import_v06("acc_runtime")
+    repo = Path(args.repo).expanduser()
+    try:
+        repo = repo.resolve()
+    except Exception:
+        pass
+    try:
+        note = rt.add_note(repo, args.kind, args.text)
+    except Exception as e:
+        die(f"记录运行经验失败：{e}")
+    res = rt.refresh_runtime(repo, since_hours=72, force=True)
+    _log_runtime_refresh(res, repo, "note")
+    try:
+        conn = connect()
+        log(conn, "runtime.note", "acc", payload={
+            "repo": str(repo), "kind": note["kind"], "text_len": len(note["text"]),
+            "llm_calls": 0,
+        })
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    if args.format == "json":
+        print(json.dumps({"ok": True, "note": note, "runtime": res}, ensure_ascii=False, indent=2))
+    else:
+        print(f"已记录运行经验 [{note['kind']}]：{note['text'][:120]}")
+        print(f"已更新：{res['md_path']}（条目 {res.get('items', 0)}，零 LLM）")
+    return 0
+
+
+def cmd_integrate_install(args):
+    return _import_v06("acc_integrate").cmd_integrate_install(args)
+
+
+def cmd_integrate_uninstall(args):
+    return _import_v06("acc_integrate").cmd_integrate_uninstall(args)
+
+
+def cmd_integrate_status(args):
+    return _import_v06("acc_integrate").cmd_integrate_status(args)
 
 
 def cmd_handoff_resume_repo(args):
@@ -5071,6 +5145,47 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--format", default="prompt", choices=["prompt", "md", "json"])
     x.add_argument("--max-chars", type=int, default=6000, help="prompt 输出最大字符数（默认 6000）")
     x.set_defaults(func=cmd_handoff_resume_repo)
+
+    # v1.13 运行态轻记忆（runtime note/brief/refresh）
+    pr = sub.add_parser("runtime", help="运行态轻记忆（v1.13：运行规则/踩坑/修复/开放问题；零 LLM）").add_subparsers(dest="sub", required=True)
+    x = pr.add_parser("note", help="手工追加一条运行经验（pitfall|rule|fixed|open）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--kind", required=True, choices=["pitfall", "rule", "fixed", "open"])
+    x.add_argument("--text", required=True, help="一句话经验（会写入 .acc/runtime-notes.jsonl 并刷新 RUNTIME）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_runtime_note)
+    x = pr.add_parser("brief", help="按需输出运行简报（默认 ≤800 字符；日常运行不要每轮调用）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--topic", default=None, help="主题/关键词（空白或逗号分隔）")
+    x.add_argument("--max-chars", type=int, default=800, help="输出最大字符数（默认 800）")
+    x.add_argument("--since-hours", type=int, default=72, help="缺少 RUNTIME 时回看小时数（默认 72）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_runtime_brief)
+    x = pr.add_parser("refresh", help="刷新 .acc/RUNTIME.md/.json（输入指纹未变则跳过）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--since-hours", type=int, default=72, help="回看小时数（默认 72）")
+    x.add_argument("--max-sessions", type=int, default=6, help="最多采集会话数（默认 6）")
+    x.add_argument("--force", action="store_true", help="忽略输入指纹强制刷新")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_runtime_refresh)
+
+    # v1.13 项目入口自动注入/自检（integrate install/status/uninstall）
+    pi = sub.add_parser("integrate", help="项目入口自动接入 ACC（v1.13：写入受管 ACC:ENTRY 块）").add_subparsers(dest="sub", required=True)
+    x = pi.add_parser("install", help="幂等写入 ACC:ENTRY 受管块到 AGENTS.md 等入口，并刷新 HANDOFF/RUNTIME")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--no-refresh", action="store_true", help="不刷新 HANDOFF/RUNTIME")
+    x.add_argument("--dry-run", action="store_true", help="只报告将写入哪些文件，不实际写入")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_integrate_install)
+    x = pi.add_parser("uninstall", help="移除入口文件中的 ACC:ENTRY 受管块（保留原文）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_integrate_uninstall)
+    x = pi.add_parser("status", help="自检 ACC 接入状态（入口块/交接包/运行记忆/最近使用迹象）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--days", type=int, default=7, help="使用迹象回看天数（默认 7）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_integrate_status)
 
     x = sub.add_parser("inbox", help="查看某 Agent 待处理的交接包"); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_inbox)
