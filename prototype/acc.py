@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.10"
+ACC_VERSION = "1.11"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -4328,6 +4328,92 @@ def cmd_handoff_question(args):
     _import_v06("acc_continuity").cmd_handoff_question(args)
 
 
+def cmd_handoff_snapshot_auto(args):
+    """v1.11 项目级自动交接包：本地确定性采集（零 LLM），写入 .acc/HANDOFF.md。"""
+    hc = _import_v06("acc_handoff_collect")
+    repo = Path(args.repo).expanduser()
+    try:
+        repo = repo.resolve()
+    except Exception:
+        pass
+    if not repo.is_dir():
+        die(f"项目目录不存在：{repo}")
+    try:
+        snap = hc.build_snapshot(repo, since_hours=args.since_hours, max_sessions=args.max_sessions)
+    except Exception as e:
+        die(f"生成交接包失败：{e}")
+    if args.dry_run:
+        if args.format == "json":
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+        else:
+            print(hc.render_markdown(snap), end="")
+        return
+    try:
+        res = hc.write_snapshot(repo, snap, agents_md=not args.no_agents_md)
+    except Exception as e:
+        die(f"写入交接包失败：{e}")
+    try:
+        conn = connect()
+        log(conn, "handoff.snapshot", "acc", payload={
+            "repo": str(repo), "rel": res["rel"], "sha256": res["sha256"],
+            "sessions": len(snap.get("timeline") or []),
+            "memory_files": len(snap.get("memory_files") or []),
+            "git_repos": len((snap.get("workspace") or {}).get("git") or []),
+            "agents_md_updated": res["agents_md_updated"],
+            "llm_calls": 0,
+        })
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"提示：交接包已写入，但记录 ACC 事件失败：{e}", file=sys.stderr)
+    if args.format == "json":
+        print(json.dumps({"ok": True, **res, "sessions": len(snap.get("timeline") or []),
+                          "llm_calls": 0}, ensure_ascii=False, indent=2))
+        return
+    print(f"已生成自动交接包：{res['md_path']}（{res['chars']} 字符，sha256={res['sha256'][:12]}）")
+    print(f"机器可读：{res['json_path']}")
+    print(f"采集：会话 {len(snap.get('timeline') or [])} 个；memory 文件 {len(snap.get('memory_files') or [])} 个；"
+          f"git 仓库 {len((snap.get('workspace') or {}).get('git') or [])} 个；零 LLM 调用")
+    if not args.no_agents_md:
+        print("AGENTS.md 引用块：" + ("已更新" if res["agents_md_updated"] else "已是最新"))
+    print(f"接手方启动摘要：acc handoff resume --repo {repo}")
+
+
+def cmd_handoff_resume_repo(args):
+    """v1.11 读取 .acc/HANDOFF.md/.json，输出给新会话的启动摘要。"""
+    hc = _import_v06("acc_handoff_collect")
+    repo = Path(args.repo).expanduser()
+    try:
+        repo = repo.resolve()
+    except Exception:
+        pass
+    if not repo.is_dir():
+        die(f"项目目录不存在：{repo}")
+    json_path = repo / ".acc" / "HANDOFF.json"
+    md_path = repo / ".acc" / "HANDOFF.md"
+    if json_path.exists():
+        try:
+            snap = json.loads(json_path.read_text(encoding="utf-8"))
+            print(hc.render_resume(snap, fmt=args.format, max_chars=args.max_chars), end="")
+            return
+        except Exception as e:
+            die(f"读取交接包失败：{e}")
+    if md_path.exists():
+        if args.format == "json":
+            die("只有 .acc/HANDOFF.md，没有 .acc/HANDOFF.json；请先重新运行 acc handoff snapshot。")
+        text = md_path.read_text(encoding="utf-8", errors="ignore")
+        if args.format == "prompt":
+            header = f"你正在接手项目 `{repo}`。先读 `.acc/HANDOFF.md`；请先核对工作区事实，不要重复已完成事项。\n\n---\n\n"
+            limit = max(1000, args.max_chars - len(header))
+            if len(text) > limit:
+                text = text[: max(0, limit - 30)].rstrip() + "\n…（已截断）\n"
+            print(header + text, end="")
+        else:
+            print(text, end="")
+        return
+    die(f"未找到 {md_path}；请先运行：acc handoff snapshot --repo {repo}")
+
+
 # --------------------------------------------------------------------------- #
 # v0.11 本地只读观察层命令入口（实现见 acc_observe.py）
 # --------------------------------------------------------------------------- #
@@ -4905,6 +4991,19 @@ def build_parser() -> argparse.ArgumentParser:
     x = ph.add_parser("question", help="记录接手方对交接包的追问次数（v0.7 连续性指标）")
     x.add_argument("--id", required=True); x.add_argument("--note", required=True); x.add_argument("--by", default="agent")
     x.set_defaults(func=cmd_handoff_question)
+    x = ph.add_parser("snapshot", help="项目级自动交接包（v1.11，本地确定性解析、零 LLM）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--since-hours", type=int, default=72, help="回看小时数（1–720，默认 72）")
+    x.add_argument("--max-sessions", type=int, default=6, help="最多采集会话数（1–30，默认 6）")
+    x.add_argument("--dry-run", action="store_true", help="只输出，不写入 .acc/HANDOFF.md 与 AGENTS.md")
+    x.add_argument("--no-agents-md", action="store_true", help="不更新 AGENTS.md 引用块")
+    x.add_argument("--format", default="md", choices=["md", "json"], help="标准输出格式")
+    x.set_defaults(func=cmd_handoff_snapshot_auto)
+    x = ph.add_parser("resume", help="读取项目交接包，输出给新会话的启动摘要（v1.11）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--format", default="prompt", choices=["prompt", "md", "json"])
+    x.add_argument("--max-chars", type=int, default=6000, help="prompt 输出最大字符数（默认 6000）")
+    x.set_defaults(func=cmd_handoff_resume_repo)
 
     x = sub.add_parser("inbox", help="查看某 Agent 待处理的交接包"); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_inbox)
