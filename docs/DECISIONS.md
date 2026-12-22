@@ -456,6 +456,17 @@
 - 边界：决策与中断提取仍是规则式（否定词和 `§N`/引号/反引号等关键词），不理解隐含语义；`rollback_conflict_count` 按命中词计，`rollback_conflict_rate` 按发生冲突的决策占比；仅对文本文件扫描，不含二进制产物。
 - 验证：`prototype/test_acc_v15_handoff_semantics.py` 3 例通过（qianwen 提取 + build 落盘 + verify 无冲突/恢复 §8 冲突率 1.0 且返回 1；observe 自动同步 decisions；work resume 门禁与 `--ack` 放行）；`test_acc_v14_from.py` 4 例、`test_acc_handoff_snapshot.py` 7 例、`test_acc_v1.py` 5 例、`test_acc.py` 36 例（skipped=2）、`test_acc_takeover.py` 9 例回归通过。
 
+### DEC-049：独立 API Agent 运行时从 minimal-agent-runtime 选择性移植三块代码（v1.16）
+- 状态：Accepted（2026-12-23，用户明确“如果能搬代码就最好”）
+- 背景：`E:\-minimal-agent-runtime` 是作者独立单 Agent 项目，其审批指纹/工作区边界/URL 脱敏本就从 ACC 借鉴；整仓搬回会重复实现并引入 FastAPI/httpx，但它有三块 ACC 独立层缺失的成熟实现：上下文预算与压缩、LLM 瞬态错误重试与 reasoning 解析、工具参数 JSON Schema 递归校验。
+- 决定：
+  1. 移植 `app/agent/context.py` 为 `prototype/acc_agent_context.py`（纯标准库）：按 user 分轮、消息/token 预算（`ACC_AGENT_MAX_CONTEXT_MESSAGES` 默认 20、`ACC_AGENT_MAX_CONTEXT_TOKENS` 默认 3000）、旧轮规则摘要（零 LLM）、超长 tool 结果截断（默认 1200 字符）、发给模型前剥离 `reasoning/reasoning_content`；只构造模型上下文副本，完整 transcript 继续持久化在 `agent_runs` 中用于审计/恢复。
+  2. 在 `acc_agent_runtime.py::_chat_completion` 加入 408/409/429/5xx 与传输错误指数退避重试（`ACC_LLM_MAX_RETRIES` 默认 2、`ACC_LLM_RETRY_BACKOFF` 默认 0.5s，401 等非瞬态不重试）；解析 `reasoning_content`/`reasoning` 写入 transcript 但不回传模型。
+  3. 移植 `app/tools/registry.py` 的校验子集为 `prototype/acc_agent_schema.py`：type（含类型列表）、enum、minimum/maximum、minLength/maxLength、required、properties、additionalProperties、items/minItems/maxItems；在 `_execute_tool` 里先校验再分发，失败返回 `ERROR: 工具参数校验失败：...` 让模型自行修正。
+  4. 不搬：FastAPI/HTTP API/Web UI、独立 sessions/approvals/memories/trace 表（ACC 内核已有且是超集）、按用户记忆检索（ACC 用项目级 RUNTIME/HANDOFF）、工具线程超时（SQLite 连接有线程归属，`shell_run`、`_run_acc_cli` 已有子进程超时）。
+- 边界：上下文预算默认值偏保守（3000 tokens）；预算/摘要主要在当前单 prompt 运行内体现为 tool 结果截断，多轮 user 对话压缩要等后续多轮会话接入后才会发挥完整作用；重试只覆盖瞬态 HTTP/网络错误，不重试 JSON 解析失败。
+- 验证：新增 `prototype/test_acc_v16_agent_runtime.py` 10 例通过（context 预算/摘要/截断/reasoning 剥离、schema 校验、429 重试成功、reasoning 不回传、tool 结果截断且 transcript 全量、非法参数交回模型继续）；`test_acc.py` 36 例（skipped=2）、`test_acc_v14_from.py` 4 例、`test_acc_v15_handoff_semantics.py` 3 例通过。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

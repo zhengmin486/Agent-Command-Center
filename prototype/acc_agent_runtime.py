@@ -35,6 +35,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import acc as kernel
+import acc_agent_context as agent_ctx
+import acc_agent_schema as agent_schema
 
 VERSION = kernel.ACC_VERSION
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -53,6 +55,11 @@ MAX_READ_LINES = 1000
 MAX_WRITE_BYTES = 2 * 1024 * 1024
 MAX_SHELL_TIMEOUT = 120
 APPROVAL_TTL_SECONDS = 24 * 3600
+
+# OpenAI 兼容 API 的瞬态错误重试（与 minimal-agent-runtime 适配器一致）
+RETRYABLE_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
+DEFAULT_LLM_MAX_RETRIES = 2
+DEFAULT_LLM_RETRY_BACKOFF_S = 0.5
 
 
 # --------------------------------------------------------------------------- #
@@ -830,6 +837,15 @@ def _execute_tool(conn, run_id: str, agent_id: str, work_id, name: str, raw_args
                    payload={"run": run_id, "tool": name, "ok": False, "error": "non_object_args"})
         conn.commit()
         return False, content, False
+    try:
+        agent_schema.validate_arguments(spec["parameters"], parsed)
+    except ValueError as exc:
+        content = f"ERROR: 工具参数校验失败：{exc}"
+        kernel.log(conn, "agent.tool_called", agent_id, work_id=work_id, agent_id=agent_id,
+                   payload={"run": run_id, "tool": name, "ok": False, "error": "invalid_arguments",
+                            "detail": str(exc)[:300]})
+        conn.commit()
+        return False, content, False
     if ctx is None:
         ctx = {}
     ctx.setdefault("agent_id", agent_id)
@@ -963,6 +979,29 @@ def _usage_tokens(usage) -> tuple[int, int, int]:
     return prompt, completion, total
 
 
+def _extract_reasoning(raw_message) -> str | None:
+    """DeepSeek/Qwen 用 reasoning_content，部分兼容网关用 reasoning；只存不回传。"""
+    if not isinstance(raw_message, dict):
+        return None
+    for key in ("reasoning_content", "reasoning"):
+        value = raw_message.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _retry_settings() -> tuple[int, float]:
+    try:
+        retries = int(os.environ.get("ACC_LLM_MAX_RETRIES", str(DEFAULT_LLM_MAX_RETRIES)))
+    except (TypeError, ValueError):
+        retries = DEFAULT_LLM_MAX_RETRIES
+    try:
+        backoff = float(os.environ.get("ACC_LLM_RETRY_BACKOFF", str(DEFAULT_LLM_RETRY_BACKOFF_S)))
+    except (TypeError, ValueError):
+        backoff = DEFAULT_LLM_RETRY_BACKOFF_S
+    return max(0, min(retries, 5)), max(0.0, backoff)
+
+
 def _chat_completion(cfg: dict, messages: list, tools: list, timeout_s: float) -> dict:
     payload = {
         "model": cfg["model"],
@@ -971,50 +1010,63 @@ def _chat_completion(cfg: dict, messages: list, tools: list, timeout_s: float) -
         "tool_choice": "auto",
     }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        cfg["endpoint"], data=body, method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {cfg['api_key']}",
-            "User-Agent": f"ACC-Standalone-Agent/{VERSION}",
-        },
-    )
-    t0 = time.time()
-    try:
-        host = (urlsplit(cfg["endpoint"]).hostname or "").lower()
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if host in LOOPBACK_HOSTS else urllib.request.build_opener()
-        with opener.open(req, timeout=timeout_s) as resp:
-            http_status = getattr(resp, "status", None) or resp.getcode()
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
+    host = (urlsplit(cfg["endpoint"]).hostname or "").lower()
+    max_retries, backoff_s = _retry_settings()
+    attempts = max_retries + 1
+    last_error = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            cfg["endpoint"], data=body, method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {cfg['api_key']}",
+                "User-Agent": f"ACC-Standalone-Agent/{VERSION}",
+            },
+        )
+        t0 = time.time()
         try:
-            detail = exc.read(2000).decode("utf-8", errors="replace")
-        except Exception:
-            detail = ""
-        msg = _redact(f"HTTP {exc.code}：{detail[:800] or exc.reason}", cfg["api_key"])
-        raise ApiCallError(msg, http_status=exc.code, category="http_error")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise ApiCallError(_redact(f"网络/超时错误：{reason}", cfg["api_key"]), http_status=None,
-                           category="network_error")
-    latency_ms = int((time.time() - t0) * 1000)
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise ApiCallError(f"API 返回的不是合法 JSON：{exc}", http_status=http_status, category="invalid_response")
-    choices = data.get("choices") if isinstance(data, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ApiCallError("API 响应缺少 choices[0]", http_status=http_status, category="invalid_response")
-    message = choices[0].get("message")
-    if not isinstance(message, dict):
-        raise ApiCallError("API 响应缺少 choices[0].message", http_status=http_status, category="invalid_response")
-    return {
-        "message": message,
-        "usage": data.get("usage") or {},
-        "http_status": http_status,
-        "latency_ms": latency_ms,
-    }
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if host in LOOPBACK_HOSTS else urllib.request.build_opener()
+            with opener.open(req, timeout=timeout_s) as resp:
+                http_status = getattr(resp, "status", None) or resp.getcode()
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read(2000).decode("utf-8", errors="replace")
+            except Exception:
+                detail = ""
+            msg = _redact(f"HTTP {exc.code}：{detail[:800] or exc.reason}", cfg["api_key"])
+            last_error = ApiCallError(msg, http_status=exc.code, category="http_error")
+            if exc.code not in RETRYABLE_STATUS_CODES or attempt == attempts - 1:
+                raise last_error
+            time.sleep(backoff_s * (2 ** attempt))
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            msg = _redact(f"网络/超时错误：{reason}", cfg["api_key"])
+            last_error = ApiCallError(msg, http_status=None, category="network_error")
+            if attempt == attempts - 1:
+                raise last_error
+            time.sleep(backoff_s * (2 ** attempt))
+            continue
+        latency_ms = int((time.time() - t0) * 1000)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ApiCallError(f"API 返回的不是合法 JSON：{exc}", http_status=http_status, category="invalid_response")
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ApiCallError("API 响应缺少 choices[0]", http_status=http_status, category="invalid_response")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ApiCallError("API 响应缺少 choices[0].message", http_status=http_status, category="invalid_response")
+        return {
+            "message": message,
+            "usage": data.get("usage") or {},
+            "http_status": http_status,
+            "latency_ms": latency_ms,
+        }
+    raise last_error or ApiCallError("API 调用失败", category="network_error")
 
 
 def _record_model_call(conn, run_id, cfg, status, http_status, tokens, latency_ms, error=""):
@@ -1229,6 +1281,7 @@ def cmd_agent_run(args):
     prompt_tokens = completion_tokens = total_tokens = 0
     call_count = 0
     tool_summaries = []
+    last_ctx_stats = None
     messages = []
     ctx = {"waiting_approvals": []}
     try:
@@ -1305,8 +1358,18 @@ def cmd_agent_run(args):
 
         while steps < max_steps:
             steps += 1
+            # 只把预算内的上下文子集发给模型；完整 transcript 仍持久化用于审计与恢复
             try:
-                resp = _chat_completion(cfg, messages, tools, timeout_s)
+                if messages and messages[0].get("role") == "system":
+                    sys_prompt, history = str(messages[0].get("content") or ""), messages[1:]
+                else:
+                    sys_prompt, history = _system_prompt_for(agent_id, work_id, workspace), list(messages)
+                model_messages, last_ctx_stats = agent_ctx.build_context(
+                    sys_prompt, history, **agent_ctx.config_from_env())
+            except Exception:
+                model_messages, last_ctx_stats = messages, None
+            try:
+                resp = _chat_completion(cfg, model_messages, tools, timeout_s)
             except ApiCallError as exc:
                 call_count += 1
                 _record_model_call(conn, run_id, cfg, exc.category, exc.http_status, (0, 0, 0), 0, exc.message)
@@ -1322,6 +1385,7 @@ def cmd_agent_run(args):
             _record_model_call(conn, run_id, cfg, "ok", resp.get("http_status"), (p, c, t),
                                resp.get("latency_ms", 0), "")
             msg = resp["message"]
+            reasoning_text = _extract_reasoning(msg)
             tool_calls = msg.get("tool_calls") or []
             content_text = _message_content_text(msg.get("content"))
             if not tool_calls:
@@ -1329,12 +1393,17 @@ def cmd_agent_run(args):
                     status = "failed"
                     error = "模型返回空内容且无工具调用"
                 else:
-                    messages.append({"role": "assistant", "content": content_text})
+                    assistant_final = {"role": "assistant", "content": content_text}
+                    if reasoning_text:
+                        assistant_final["reasoning"] = reasoning_text
+                    messages.append(assistant_final)
                     final_text = content_text
                     status = "completed"
                 break
 
             assistant_msg = {"role": "assistant", "content": content_text, "tool_calls": []}
+            if reasoning_text:
+                assistant_msg["reasoning"] = reasoning_text
             pending_calls = []
             for idx, tc in enumerate(tool_calls):
                 if not isinstance(tc, dict):
@@ -1399,6 +1468,8 @@ def cmd_agent_run(args):
             ev_payload = {"run": run_id, "status": status, "steps": steps, "model_calls": call_count,
                           "tool_calls": tool_count, "total_tokens": total_tokens,
                           "error": error[:500] if error else ""}
+        if last_ctx_stats:
+            ev_payload["context"] = last_ctx_stats
         kernel.log(conn, event_type, agent_id, work_id=work_id if work_exists else None, agent_id=agent_id,
                    payload=ev_payload)
         conn.commit()
