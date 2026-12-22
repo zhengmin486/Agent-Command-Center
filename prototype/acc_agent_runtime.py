@@ -247,6 +247,21 @@ def _build_approval_request(a, ctx):
     return argv
 
 
+def _build_continue_request(a, ctx):
+    _need(a, "handoff")
+    handoff = _str(a, "handoff")
+    if a.get("preview") is True:
+        return ["continue", "plan", "--handoff", handoff, "--format", "json"]
+    argv = ["continue", "request", "--handoff", handoff, "--format", "json",
+            "--requested-by", ctx.get("agent_id") or "acc"]
+    note = _str(a, "note")
+    if note:
+        argv += ["--note", note]
+    if a.get("ttl_minutes") is not None:
+        argv += ["--ttl-minutes", str(_int_arg(a, "ttl_minutes"))]
+    return argv
+
+
 def _build_attempt_progress(a, ctx):
     _need(a, "attempt", "fence")
     argv = ["attempt", "progress", "--attempt", _str(a, "attempt"), "--fence", str(_int_arg(a, "fence"))]
@@ -632,6 +647,16 @@ TOOL_SPECS = {
             "note": _s("备注"),
         }, ["work", "agent", "action", "scope"]),
         "build": _build_approval_request,
+    },
+    "acc_continue_request": {
+        "description": "为已有交接包创建续接派发计划（continue request）：按目标 Agent 能力选择 control/wake_command/manual；可自动派发时只创建 pending 的 takeover.continue 审批，不能批准也不能执行派发（需用户批准后由宿主运行 acc continue sweep 或 takeover apply）。preview=true 只预览模式与提示词哈希，不写库不建审批。",
+        "parameters": _obj({
+            "handoff": _s("交接包 ID，如 H-1"),
+            "preview": _b("仅预览接续模式与提示词哈希（默认 false）"),
+            "note": _s("可选备注"),
+            "ttl_minutes": _i("审批有效期分钟数（默认沿用内核设置）"),
+        }, ["handoff"]),
+        "build": _build_continue_request,
     },
     "acc_attempt_progress": {
         "description": "记录某次 Attempt 的小步进度（自述，写入后刷新心跳）；仅限归属当前独立 Agent 的 Attempt，需要对应 fence。",

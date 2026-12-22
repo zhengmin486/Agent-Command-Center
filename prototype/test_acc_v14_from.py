@@ -207,7 +207,7 @@ class HandoffFromQianwenTestCase(unittest.TestCase):
             p = subprocess.run(["cmd", "/c", str(shim), "--version"], capture_output=True,
                                text=True, encoding="utf-8", errors="replace")
             self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
-            self.assertIn("ACC 1.16", p.stdout)
+            self.assertIn("ACC 1.17", p.stdout)
 
 
 if __name__ == "__main__":

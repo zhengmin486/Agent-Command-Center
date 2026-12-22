@@ -467,6 +467,16 @@
 - 边界：上下文预算默认值偏保守（3000 tokens）；预算/摘要主要在当前单 prompt 运行内体现为 tool 结果截断，多轮 user 对话压缩要等后续多轮会话接入后才会发挥完整作用；重试只覆盖瞬态 HTTP/网络错误，不重试 JSON 解析失败。
 - 验证：新增 `prototype/test_acc_v16_agent_runtime.py` 10 例通过（context 预算/摘要/截断/reasoning 剥离、schema 校验、429 重试成功、reasoning 不回传、tool 结果截断且 transcript 全量、非法参数交回模型继续）；`test_acc.py` 36 例（skipped=2）、`test_acc_v14_from.py` 4 例、`test_acc_v15_handoff_semantics.py` 3 例通过。
 
+### DEC-050：独立 API Agent 增加 `acc_continue_request` 窄工具（v1.17）
+- 状态：Accepted（2026-12-23，用户明确“加”）
+- 背景：ACC 内核已有 `continue plan/request/sweep` 接管续接派发（control→wake_command→manual，需 `takeover.continue` 审批），但独立 API Agent 的 14 个白名单工具里没有入口，无法主动把交接包接力给其他 Agent。
+- 决定：
+  1. 新增第 15 个工具 `acc_continue_request`（`handoff` 必填，可选 `preview`/`note`/`ttl_minutes`）：`preview=true` 走 `continue plan` 只读预览模式/阻塞原因/提示词哈希；默认走 `continue request --requested-by <agent_id>`，可自动派发时只创建 pending `takeover.continue` 审批与 `planned` continuation，manual 目标只登记 manual 记录并返回 `manual_required`。
+  2. 工具边界：不能批准、不能消费审批、不能调用 `continue sweep`/`takeover apply`；批准与派发仍由用户和宿主完成。`_execute_tool` 通用审批悬挂逻辑不拦截（该工具只建 pending 审批，不直接产生副作用派发）。
+  3. `acc continue request` 新增 `--requested-by`（默认 `acc`），用于把审批 `requested_by` 与事件 actor 记为独立 Agent 身份。
+- 边界：`acc_continue_request` 依赖既有 handoff 处于 draft/delivered 且目标 Agent 配额可用；`preview` 不返回完整提示词（仅哈希），完整提示词仍通过 `continue show --id` 查看；实际派发结果需由宿主查询 `continue show/list` 或事件。
+- 验证：新增 `prototype/test_acc_v17_agent_dispatch.py` 3 例通过（wake_command 目标仅生成 pending 审批、不派发不批准；preview 不写库；manual 目标仅登记 manual）；`test_acc_v16_continue.py` 6 例、`test_acc_v16_agent_runtime.py` 10 例、`TestAgentLayers` 11 例、`test_acc_v14_from.py` 4 例通过。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

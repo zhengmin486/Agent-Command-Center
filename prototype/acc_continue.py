@@ -612,10 +612,11 @@ def cmd_continue_plan(args) -> None:
 def cmd_continue_request(args) -> None:
     conn = kernel.connect()
     try:
+        requested_by = getattr(args, "requested_by", None) or "acc"
         try:
             r = create_continuation(conn, args.handoff, risk=args.risk, ttl_minutes=args.ttl_minutes,
-                                    note=args.note, requested_by="acc", actor="acc", source="cli",
-                                    auto=False, session_id=args.session)
+                                    note=args.note, requested_by=requested_by, actor=requested_by,
+                                    source="cli", auto=False, session_id=args.session)
         except ValueError as e:
             kernel.die(str(e))
     finally:
@@ -751,6 +752,7 @@ def add_parser(sub) -> None:
     x.add_argument("--ttl-minutes", type=int, default=DEFAULT_TTL_MINUTES)
     x.add_argument("--note", default="")
     x.add_argument("--session", default=None, help="指定接手 Session（默认取交付后的 Attempt Session）")
+    x.add_argument("--requested-by", default="acc", help="审批申请方（默认 acc；独立 API Agent 传入自身 agent_id）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_continue_request)
 

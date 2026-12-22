@@ -11,7 +11,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | 文件 | 作用 |
 |---|---|
 | `acc.py` | 内核 + CLI（单文件，Python 3 标准库，无第三方依赖；自动迁移 v0 / v0.1 旧库；v0.8 新表 `agent_runs`/`model_calls` 与 `agent layers/run`） |
-| `acc_agent_runtime.py` | v0.8 两层能力运行时：`agent layers` 配置/状态、OpenAI 兼容 Chat Completions 最小 Agent loop、14 工具白名单、Attempt 归属校验、API Key 脱敏与 `agent_runs`/`model_calls` 审计；v1.16 起加瞬态错误重试与 reasoning 解析（存 transcript、不回传） |
+| `acc_agent_runtime.py` | v0.8 两层能力运行时：`agent layers` 配置/状态、OpenAI 兼容 Chat Completions 最小 Agent loop、15 工具白名单、Attempt 归属校验、API Key 脱敏与 `agent_runs`/`model_calls` 审计；v1.16 起加瞬态错误重试与 reasoning 解析（存 transcript、不回传）；v1.17 加 `acc_continue_request`（仅预览或创建 pending 续接审批，不批准不派发） |
 | `acc_agent_context.py` | v1.16 独立 API Agent 上下文预算（从 minimal-agent-runtime 移植，纯标准库）：按 user 分轮保 tool_calls 与结果同进同出、消息/token 预算、旧轮规则摘要、超长工具结果截断、发给模型前剥离 reasoning；不修改持久化 transcript |
 | `acc_agent_schema.py` | v1.16 工具参数 JSON Schema 递归校验（从 minimal-agent-runtime 移植，纯标准库）：type/enum/数值与长度范围/required/properties/additionalProperties/items |
 | `acc_core.py` | v0.6 Core 中继：HTTPS + mTLS、私有 CA/服务器证书初始化、一次性配对码、客户端证书签发/撤销、Node API（health/pair/node me/heartbeat/poll/result） |
