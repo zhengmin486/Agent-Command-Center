@@ -919,22 +919,170 @@ def render_markdown(snap: dict) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_resume(snap: dict, fmt: str = "prompt", max_chars: int = 6000) -> str:
+SECTION_ALIASES = {
+    "read-first": ("先看这些",), "reads": ("先看这些",), "read": ("先看这些",),
+    "timeline": ("最近在做什么",), "what": ("最近在做什么",),
+    "decisions": ("为什么这样做",), "why": ("为什么这样做",), "decision": ("为什么这样做",),
+    "workspace": ("工作区事实",), "git": ("工作区事实",),
+    "next": ("下一步",), "open": ("下一步",),
+    "do-not-redo": ("不要重复做",), "done": ("不要重复做",),
+    "verification": ("记忆校验",), "verify": ("记忆校验",),
+    "unknowns": ("未知与边界",), "boundary": ("未知与边界",),
+}
+FETCH_SECTIONS = ("read-first", "timeline", "decisions", "workspace", "next",
+                  "do-not-redo", "verification", "unknowns")
+
+
+def _join_fit(lines: list[str], limit: int) -> str:
+    limit = max(120, int(limit))
+    out: list[str] = []
+    for line in lines:
+        candidate = "\n".join(out + [line])
+        if len(candidate) <= limit:
+            out.append(line)
+            continue
+        remaining = limit - len("\n".join(out)) - 1
+        if remaining >= 16:
+            out.append(line[: max(0, remaining - 1)].rstrip() + "…")
+        break
+    return "\n".join(out).rstrip() + "\n"
+
+
+def render_l0(snap: dict, max_chars: int = 1100) -> str:
+    """L0 索引：几百 token 的落地入口（默认交接读取层）。"""
+    lines = [f"# ACC L0 交接索引 · {snap.get('repo_name') or 'project'}",
+             f"> 生成：{snap.get('generated_at_display')}｜零 LLM｜默认只读本层；细节 `acc handoff fetch <section> --repo .`",
+             ""]
+    timeline = snap.get("timeline") or []
+    lines.append("## 最近在做什么")
+    if timeline:
+        s = timeline[0]
+        who = "WorkBuddy AI" if s.get("agent") == "workbuddy-ai" else (s.get("agent") or "会话")
+        lines.append(f"- [{s.get('ended_at', '?')} · {who}] 请求：{_clip(s.get('request', ''), 90)}")
+        if s.get("last_request") and s.get("last_request") != s.get("request"):
+            lines.append(f"- 最后请求：{_clip(s['last_request'], 80)}")
+        if s.get("result"):
+            lines.append(f"- 最后产出：{_clip(s['result'], 130)}")
+    else:
+        lines.append("- 指定窗口内无 WorkBuddy / WorkBuddy AI 会话；先看 git 状态与 AGENTS.md。")
+    git_list = (snap.get("workspace") or {}).get("git") or []
+    if git_list:
+        for g in git_list[:3]:
+            ds = g.get("diffstat") or {}
+            state = (f"未提交 {g.get('tracked_changed', 0)} 文件（+{ds.get('insertions', 0)}/-{ds.get('deletions', 0)}），"
+                     f"未跟踪 {g.get('untracked_count', 0)}") if g.get("dirty") else "干净"
+            lines.append(f"- git `{g.get('name')}`：`{g.get('branch') or '?'}` @ `{g.get('head') or '?'}`，{state}")
+    else:
+        lines.append("- 未发现 git 仓库。")
+    if snap.get("next"):
+        lines.append("## 下一步（需核实）")
+        for item in snap["next"][:2]:
+            lines.append(f"- {_clip(item.get('text', ''), 90)}")
+    vs = ((snap.get("verification") or {}).get("summary") or {})
+    if vs.get("checked"):
+        lines.append(f"## 记忆校验：{vs.get('checked', 0)} 条中通过 {vs.get('ok', 0)} / 需复核 {vs.get('needs_review', 0)} / "
+                     f"缺文件 {vs.get('missing_file', 0)} / 未验证 {vs.get('unverified', 0)}")
+    if snap.get("read_first"):
+        lines.append("## 最小读取集：" + "、".join(f"`{f.get('path')}`" for f in snap["read_first"][:3]))
+    lines.append("## 按需拉取：`l1`/`l2` + " + "/".join(f"`{s}`" for s in FETCH_SECTIONS))
+    return _join_fit(lines, max_chars)
+
+
+def render_l1(snap: dict, max_chars: int = 3000) -> str:
+    """L1 关键产物摘要：没有完整证据与逐条校验。"""
+    lines = [f"# ACC L1 交接摘要 · {snap.get('repo_name') or 'project'}",
+             f"> 生成：{snap.get('generated_at_display')}｜零 LLM｜完整证据按需 `acc handoff fetch <section> --repo .` / `l2`",
+             ""]
+    lines.append("## 最近会话")
+    timeline = snap.get("timeline") or []
+    if timeline:
+        for s in timeline[:3]:
+            lines.append(f"- [{s.get('ended_at', '?')}] 请求：{_clip(s.get('request', ''), 130)}")
+            if s.get("result"):
+                lines.append(f"  产出：{_clip(s['result'], 220)}")
+            if s.get("files"):
+                lines.append(f"  涉及：`{'`, `'.join(s['files'][:6])}`")
+    else:
+        lines.append("- 无会话记录。")
+    if snap.get("decisions"):
+        lines.append("## 关键决策")
+        for d in snap["decisions"][:5]:
+            lines.append(f"- [{d.get('time', '?')}] {_clip(d.get('text', ''), 150)}")
+    if snap.get("next"):
+        lines.append("## 下一步")
+        for item in snap["next"][:5]:
+            lines.append(f"- {_clip(item.get('text', ''), 150)}")
+    git_list = (snap.get("workspace") or {}).get("git") or []
+    if git_list:
+        lines.append("## 工作区")
+        for g in git_list[:3]:
+            lines.append(f"- `{g.get('name')}`：`{g.get('branch') or '?'}` @ `{g.get('head') or '?'}`，"
+                         f"dirty={g.get('dirty')}；改动 `{'`, `'.join((g.get('changed_files') or [])[:8])}`")
+    vs = ((snap.get("verification") or {}).get("summary") or {})
+    if vs.get("checked"):
+        lines.append("## 记忆校验")
+        lines.append(f"- 核对 {vs.get('checked', 0)} 条：通过 {vs.get('ok', 0)}，需复核 {vs.get('needs_review', 0)}，"
+                     f"缺文件 {vs.get('missing_file', 0)}，未验证 {vs.get('unverified', 0)}")
+    return _join_fit(lines, max_chars)
+
+
+def render_resume(snap: dict, fmt: str = "prompt", max_chars: int | None = 6000,
+                  profile: str = "full") -> str:
     md = render_markdown(snap)
     if fmt == "md":
         return md
     if fmt == "json":
         return json.dumps(snap, ensure_ascii=False, indent=2)
-    header = (
-        f"你正在接手项目 `{snap.get('repo')}`。先读 `.acc/HANDOFF.md`（ACC 自动生成于 "
-        f"{snap.get('generated_at_display')}，零 LLM 本地汇总）。\n"
-        "请先核对“工作区事实”，不要重复已完成事项；缺少证据的地方明确说明。\n\n---\n\n"
-    )
-    body = md
+    prof = (profile or "full").lower()
+    if prof in ("l0", "lean", "index"):
+        body = render_l0(snap, max_chars=max_chars or 1200)
+        header = (
+            f"你正在接手项目 `{snap.get('repo')}`。这是 L0 交接索引（ACC 自动生成于 "
+            f"{snap.get('generated_at_display')}，零 LLM 本地汇总）；只读本层，细节按需 "
+            f"`acc handoff fetch <section> --repo .` 拉取，不要每轮携带全量交接包。\n\n---\n\n"
+        )
+    elif prof == "l1":
+        body = render_l1(snap, max_chars=max_chars or 3000)
+        header = (
+            f"你正在接手项目 `{snap.get('repo')}`。这是 L1 关键摘要（ACC 自动生成于 "
+            f"{snap.get('generated_at_display')}，零 LLM 本地汇总）；完整证据按需 `acc handoff fetch l2`。\n\n---\n\n"
+        )
+    else:
+        body = md
+        header = (
+            f"你正在接手项目 `{snap.get('repo')}`。先读 `.acc/HANDOFF.md`（ACC 自动生成于 "
+            f"{snap.get('generated_at_display')}，零 LLM 本地汇总）。\n"
+            "请先核对“工作区事实”，不要重复已完成事项；缺少证据的地方明确说明。\n\n---\n\n"
+        )
+    max_chars = int(max_chars or (1300 if prof in ("l0", "lean", "index") else 3300 if prof == "l1" else 6000))
     limit = max(1000, max_chars - len(header))
     if len(body) > limit:
         body = body[: max(0, limit - 30)].rstrip() + "\n…（已截断，完整内容见 .acc/HANDOFF.md）\n"
     return header + body
+
+
+def fetch_section(snap: dict, md: str, section: str, max_chars: int | None = None) -> str | None:
+    """按章节拉取交接包：l0/l1/l2 + 章节别名；未知返回 None。"""
+    s = (section or "").strip().lower()
+    if s in ("l0", "index"):
+        return render_l0(snap, max_chars=max_chars or 1200)
+    if s in ("l1", "summary"):
+        return render_l1(snap, max_chars=max_chars or 3000)
+    if s in ("l2", "all", "full"):
+        text = md
+        if max_chars and len(text) > max_chars:
+            text = text[: max(0, max_chars - 20)].rstrip() + "\n…（已截断）\n"
+        return text
+    aliases = SECTION_ALIASES.get(s) or ((s,) if s else ())
+    parts = re.split(r"(?m)^## ", md)
+    for part in parts[1:]:
+        heading = part.split("\n", 1)[0]
+        if any(a and a.casefold() in heading.casefold() for a in aliases):
+            out = "## " + part.rstrip() + "\n"
+            if max_chars and len(out) > max_chars:
+                out = out[: max(0, max_chars - 20)].rstrip() + "\n…（已截断）\n"
+            return out
+    return None
 
 
 def ensure_agents_block(repo: Path, snap: dict) -> bool:

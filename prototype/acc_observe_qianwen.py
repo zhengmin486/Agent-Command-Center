@@ -441,7 +441,16 @@ def _classify_qianwen(thread: dict, state: dict, events_path: Path | None,
 
 
 def _thread_candidates(home: Path, project_filter: Path | None, since_hours: float,
-                       known: set[str], max_sessions: int):
+                       known: set[str], max_sessions: int,
+                       repo_filter: Path | None = None):
+    if repo_filter is not None:
+        import acc_handoff_from as af
+        picked = af.list_qianwen_sessions(home, repo=repo_filter, since_hours=since_hours,
+                                          max_sessions=max_sessions)
+        if project_filter is not None:
+            picked = [x for x in picked
+                      if project_filter in x["events_path"].parents or project_filter == x["events_path"].parent]
+        return [(x["last_ms"], x["thread"], x["events_path"]) for x in picked]
     files = sorted(home.glob("*/projects/*/sessions/sessions.json")) if home.is_dir() else []
     if project_filter is not None:
         files = [f for f in files if project_filter in f.parents or f == project_filter]
@@ -475,7 +484,8 @@ def _thread_candidates(home: Path, project_filter: Path | None, since_hours: flo
 def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | None,
               observer_id: str, agent_id: str, since_hours: float, stale_seconds: int,
               active_seconds: int, max_sessions: int,
-              auto_handoff: bool = False, request_approval: bool = False) -> dict:
+              auto_handoff: bool = False, request_approval: bool = False,
+              repo_filter: Path | None = None) -> dict:
     if request_approval and not auto_handoff:
         raise ValueError("request_approval 需要同时启用 auto_handoff。")
     started = time.time()
@@ -496,7 +506,8 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
         ).fetchall()
     }
     try:
-        entries = _thread_candidates(home, project_filter, since_hours, known, max_sessions)
+        entries = _thread_candidates(home, project_filter, since_hours, known, max_sessions,
+                                     repo_filter=repo_filter)
     except OSError as exc:
         stats["errors"] += 1
         entries = []
@@ -533,12 +544,15 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
                 "updated_ms": updated_ms,
                 "activity_ms": state.get("last_event_ts") or updated_ms,
             }
-            sessions_out.append(common.record_observation(
+            obs = common.record_observation(
                 conn, observer_id=observer_id, agent_id=agent_id, adapter_id=ADAPTER_ID,
                 source_product=SOURCE_PRODUCT, data_source=data_source,
                 cand=cand, result=result, state=cursor_state, stats=stats,
                 auto_handoff=auto_handoff, request_approval=request_approval,
-            ))
+            )
+            if isinstance(obs, dict):
+                obs.setdefault("title", cand["title"])
+            sessions_out.append(obs)
             if cand.get("activity_ms"):
                 watermarks.append(cand["activity_ms"])
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -587,6 +601,15 @@ def cmd_observe_qianwen(args):
     home, project_filter = _resolve_paths(args)
     if not home.exists():
         kernel.die(f"找不到千问本地数据目录：{home}")
+    repo_filter = None
+    if getattr(args, "repo", None):
+        repo_filter = Path(args.repo).expanduser()
+        try:
+            repo_filter = repo_filter.resolve()
+        except Exception:
+            pass
+        if not repo_filter.is_dir():
+            kernel.die(f"项目目录不存在：{repo_filter}")
     observer_id = args.observer_id or f"{OBSERVER_PREFIX}:{socket.gethostname()}"
     auto_handoff = bool(getattr(args, "auto_handoff", False))
     request_approval = bool(getattr(args, "request_approval", False))
@@ -602,8 +625,13 @@ def cmd_observe_qianwen(args):
                 agent_id=args.agent, since_hours=args.since_hours, stale_seconds=args.stale_seconds,
                 active_seconds=args.active_seconds, max_sessions=args.max_sessions,
                 auto_handoff=auto_handoff, request_approval=request_approval,
+                repo_filter=repo_filter,
             )
-            ao._print_scan(result, args.format)
+            if args.format == "text" and not getattr(args, "full", False):
+                import acc_handoff_from as af
+                print(af.render_observe_brief(result, repo_filter), end="")
+            else:
+                ao._print_scan(result, args.format)
             if not args.loop:
                 return
             time.sleep(max(1, args.interval))
@@ -618,6 +646,9 @@ def add_parser(po):
     x = po.add_parser("qianwen", help="单轮/常驻扫描真实千问桌面本地会话（qianwen-local-v1；只读）")
     x.add_argument("--home", default=None, help="qwen-agent 数据根目录（默认本机 LOCALAPPDATA 下的 Qianwen 目录）")
     x.add_argument("--events-dir", default=None, help="只扫描指定 project/sessions 目录（调试用）")
+    x.add_argument("--repo", default=None, help="v1.14 只扫描/输出与该仓库匹配的会话（按 cwd/projectPath/工具路径过滤）")
+    x.add_argument("--brief", action="store_true", help="输出 ≤800 字符状态简报（text 默认行为）")
+    x.add_argument("--full", action="store_true", help="输出完整扫描明细（旧版 text 行为）")
     x.add_argument("--observer-id", default=None, help="观察者 ID（默认 qianwen-local:<hostname>）")
     x.add_argument("--agent", default=DEFAULT_AGENT, help="ACC Agent ID（默认 qianwen）")
     x.add_argument("--once", action="store_true", help="单轮扫描（默认行为）")

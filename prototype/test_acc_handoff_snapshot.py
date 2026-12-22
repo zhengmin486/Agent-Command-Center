@@ -148,13 +148,19 @@ class HandoffSnapshotTestCase(unittest.TestCase):
         agents2 = (self.repo / "AGENTS.md").read_text(encoding="utf-8")
         self.assertEqual(agents2.count("ACC:HANDOFF:START"), 1)
 
-        # resume 输出给新会话的启动摘要
+        # resume 默认 L0 索引；需要完整交接包时显式选 l2
         r = subprocess.run([sys.executable, ACC, "handoff", "resume", "--repo", str(self.repo)],
                            capture_output=True, text=True, env=self.env, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("你正在接手项目", r.stdout)
-        self.assertIn("修改登录流程", r.stdout)
-        self.assertLessEqual(len(r.stdout), 6500)
+        self.assertIn("L0 交接索引", r.stdout)
+        self.assertLessEqual(len(r.stdout), 1400)
+        r2 = subprocess.run([sys.executable, ACC, "handoff", "resume", "--repo", str(self.repo),
+                             "--profile", "l2"],
+                            capture_output=True, text=True, env=self.env, encoding="utf-8", errors="replace")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("修改登录流程", r2.stdout)
+        self.assertLessEqual(len(r2.stdout), 6500)
 
     def test_dry_run_does_not_write_and_non_git_repo_works(self):
         plain = self.root / "plain"

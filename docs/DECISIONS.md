@@ -432,6 +432,17 @@
 - 边界：当前首批 6 个 Agent 未有 `send_message=supported` 的真实证据，真实环境默认落在 manual/blocked；要启用自动接续仍需用户明确授权完成一次 `--live` 验证（含一次性登录/模型选择）。本轮验证均为单元/端到端夹具（6 例通过）与既有 68 + 9 例回归通过；真实 Agent 端到端仍未执行。
 - 验证：`prototype/test_acc_v16_continue.py` 6 例通过；`test_acc_takeover`/`test_acc_v14_takeover_e2e`/`test_acc_v14_auto_approval_edges`/`test_acc_control`/`test_acc_v15_control_verify`/`test_acc_v15_hardening`/`test_acc_observe` 68 例通过；`test_acc_v1` 9 例通过。
 
+### DEC-047：以任务导向入口和按需分层降低协调成本（v1.14）
+- 状态：Accepted（2026-12-23，用户给出 ACC 审查后要求“执行”其中入口与成本项）
+- 背景：真实“看千问对某仓库的修改”流程中，ACC 因前置获取成本高、CLI 是原语而非任务入口、observe 输出不是可直接接手的摘要、未按仓库过滤而输给 `git diff` + 千问收尾说明；同时实测交接包单次请求上下文仍偏重（时间省 35.6%，token 翻 2.07 倍）。
+- 决定：
+  1. 仓库根提供零安装入口 `acc.cmd`/`acc.ps1`/`acc`，自动选择本地 Python 并转调 `prototype/acc.py`。
+  2. 新增 `acc handoff from qianwen --repo <目录>`：只读解析千问会话并按仓库过滤，合并收尾说明（优先）→ git 状态 → 事件写文件/验证命令，默认 ≤800 字符可直接接手摘要，`llm_calls=0`。
+  3. `acc observe qianwen` 默认输出 ≤800 字符状态 brief，支持 `--repo` 过滤，`--full` 保留原明细。
+  4. `acc handoff resume` 默认只读 L0 索引（≤1300 字符），`--profile l1|l2|full` 展开；新增 `acc handoff fetch <section>` 按需拉取单节。
+- 边界：`continue --estimate`、per-work ROI 自动降级、审批/观察层其他 P1/P2 项不在本版；千问事件解析仍是本机 schemaVersion 3 适配，宿主升级需更新适配。
+- 验证：`prototype/test_acc_v14_from.py` 4 例通过；`test_acc_handoff_snapshot.py` 7 例、`test_acc_first_batch.py` 12 例、`test_acc_runtime_integrate.py` 5 例通过；真实 `E:\job-delivery` 上 L0 输出 1120 字符且 fetch next/未知章节行为正确，千问真实会话按仓库过滤输出 2 个会话、`llm_calls=0`。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

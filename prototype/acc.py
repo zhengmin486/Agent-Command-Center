@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.13"
+ACC_VERSION = "1.14"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -4526,7 +4526,8 @@ def cmd_handoff_resume_repo(args):
     if json_path.exists():
         try:
             snap = json.loads(json_path.read_text(encoding="utf-8"))
-            print(hc.render_resume(snap, fmt=args.format, max_chars=args.max_chars), end="")
+            print(hc.render_resume(snap, fmt=args.format, max_chars=args.max_chars,
+                                   profile=getattr(args, "profile", "l0") or "l0"), end="")
             return
         except Exception as e:
             die(f"读取交接包失败：{e}")
@@ -4536,7 +4537,7 @@ def cmd_handoff_resume_repo(args):
         text = md_path.read_text(encoding="utf-8", errors="ignore")
         if args.format == "prompt":
             header = f"你正在接手项目 `{repo}`。先读 `.acc/HANDOFF.md`；请先核对工作区事实，不要重复已完成事项。\n\n---\n\n"
-            limit = max(1000, args.max_chars - len(header))
+            limit = max(1000, int(args.max_chars or 6000) - len(header))
             if len(text) > limit:
                 text = text[: max(0, limit - 30)].rstrip() + "\n…（已截断）\n"
             print(header + text, end="")
@@ -4544,6 +4545,42 @@ def cmd_handoff_resume_repo(args):
             print(text, end="")
         return
     die(f"未找到 {md_path}；请先运行：acc handoff snapshot --repo {repo}")
+
+
+def cmd_handoff_fetch(args):
+    """v1.14 按章节/层级拉取交接包内容（默认 L0 索引，按需 l1/l2 或具体章节）。"""
+    hc = _import_v06("acc_handoff_collect")
+    repo = Path(args.repo).expanduser()
+    try:
+        repo = repo.resolve()
+    except Exception:
+        pass
+    if not repo.is_dir():
+        die(f"项目目录不存在：{repo}")
+    md_path = repo / ".acc" / "HANDOFF.md"
+    json_path = repo / ".acc" / "HANDOFF.json"
+    snap = {}
+    if json_path.is_file():
+        try:
+            snap = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            die(f"读取 HANDOFF.json 失败：{e}")
+    if not md_path.is_file() and not snap:
+        die(f"未找到 {md_path}；请先运行：acc handoff snapshot --repo {repo}")
+    md = md_path.read_text(encoding="utf-8", errors="ignore") if md_path.is_file() else hc.render_markdown(snap)
+    section = str(args.section or "l0").strip()
+    if section.lower() in ("l0", "index", "l1", "summary", "l2", "all", "full") and not snap:
+        die("缺少 .acc/HANDOFF.json，无法生成 l0/l1/l2；请先运行 acc handoff snapshot。")
+    text = hc.fetch_section(snap, md, section, max_chars=getattr(args, "max_chars", None))
+    if text is None:
+        aliases = "/".join(hc.FETCH_SECTIONS)
+        die(f"未知章节：{section}；可用：l0 / l1 / l2 / {aliases}")
+    print(text, end="")
+
+
+def cmd_handoff_from(args):
+    """v1.14 任务导向一条命令：千问会话 + 本仓库 git → ≤800 字符接手摘要。"""
+    return _import_v06("acc_handoff_from").cmd_handoff_from(args)
 
 
 # --------------------------------------------------------------------------- #
@@ -5140,11 +5177,30 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--no-agents-md", action="store_true", help="不更新 AGENTS.md 引用块")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_handoff_auto)
-    x = ph.add_parser("resume", help="读取项目交接包，输出给新会话的启动摘要（v1.11）")
+    x = ph.add_parser("resume", help="读取项目交接包，输出给新会话的启动摘要（v1.11；v1.14 默认 L0 索引）")
     x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
     x.add_argument("--format", default="prompt", choices=["prompt", "md", "json"])
-    x.add_argument("--max-chars", type=int, default=6000, help="prompt 输出最大字符数（默认 6000）")
+    x.add_argument("--profile", default="l0", choices=["l0", "l1", "l2", "full"],
+                   help="默认 l0（L0 索引 ≤1200 字符）；l1 关键摘要；l2/full 完整交接包")
+    x.add_argument("--max-chars", type=int, default=None, help="输出最大字符数（默认按 profile：l0=1200/l1=3000/l2=6000）")
     x.set_defaults(func=cmd_handoff_resume_repo)
+    x = ph.add_parser("fetch", help="v1.14 按章节/层级按需拉取交接包：l0/l1/l2 或 read-first/timeline/decisions/workspace/next/do-not-redo/verification/unknowns")
+    x.add_argument("section", help="章节名或层级")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--max-chars", type=int, default=None, help="输出最大字符数（可选）")
+    x.set_defaults(func=cmd_handoff_fetch)
+    x = ph.add_parser("from", help="v1.14 任务导向入口：从千问会话 + 本仓库 git 生成可直接接手的摘要（零 LLM）")
+    x.add_argument("agent", nargs="?", default="qianwen", choices=["qianwen", "all"],
+                   help="会话来源（默认 qianwen）")
+    x.add_argument("--repo", default=".", help="目标仓库目录（按 cwd/projectPath/工具路径过滤会话）")
+    x.add_argument("--home", default=None, help="千问 qwen-agent 数据根目录（默认 LOCALAPPDATA 下）")
+    x.add_argument("--session", default=None, help="指定会话 id 或标题片段（可选）")
+    x.add_argument("--since-hours", type=float, default=72, help="回看小时数（默认 72）")
+    x.add_argument("--max-sessions", type=int, default=10, help="最多匹配会话数（默认 10）")
+    x.add_argument("--max-chars", type=int, default=800, help="brief 最大字符数（默认 800）")
+    x.add_argument("--full", action="store_true", help="输出完整文本明细（默认 brief）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_handoff_from)
 
     # v1.13 运行态轻记忆（runtime note/brief/refresh）
     pr = sub.add_parser("runtime", help="运行态轻记忆（v1.13：运行规则/踩坑/修复/开放问题；零 LLM）").add_subparsers(dest="sub", required=True)
