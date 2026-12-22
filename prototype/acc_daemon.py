@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 import acc as kernel
+import acc_handoff_collect
 import acc_observe
 import acc_observe_qianwen
 import acc_observe_zcode
@@ -317,9 +318,52 @@ def _sweep_summary(result: dict | None) -> dict | None:
     }
 
 
-def _print_cycle(observer_id: str, cycle: int, scan_summary: dict, sweep: dict | None, fmt: str) -> None:
+def _refresh_handoff_repos(conn, args) -> list[dict]:
+    """v1.12：守护每轮按输入指纹刷新 --handoff-repo 指定的项目交接包（零 LLM）。"""
+    repos = list(getattr(args, "handoff_repo", None) or [])
+    results: list[dict] = []
+    since_hours = int(getattr(args, "handoff_since_hours", 72) or 72)
+    for raw in repos:
+        repo = Path(raw).expanduser()
+        try:
+            repo = repo.resolve()
+        except Exception:
+            pass
+        try:
+            res = acc_handoff_collect.refresh_snapshot(
+                repo, since_hours=since_hours, max_sessions=6, agents_md=True,
+            )
+            if res.get("changed"):
+                kernel.log(conn, "handoff.snapshot", "acc", payload={
+                    "repo": str(repo), "rel": res.get("rel"), "sha256": res.get("sha256"),
+                    "fingerprint": res.get("fingerprint"),
+                    "sessions": res.get("sessions", 0),
+                    "memory_files": res.get("memory_files", 0),
+                    "git_repos": res.get("git_repos", 0),
+                    "agents_md_updated": res.get("agents_md_updated", False),
+                    "trigger": "daemon",
+                    "verification": (res.get("verification_summary") or {}),
+                    "llm_calls": 0,
+                })
+                conn.commit()
+            results.append({
+                "repo": str(repo), "changed": bool(res.get("changed")),
+                "rel": res.get("rel"), "sha256": res.get("sha256"),
+                "fingerprint": res.get("fingerprint"),
+                "verification": res.get("verification_summary") or {},
+            })
+        except Exception as exc:
+            conn.rollback()
+            results.append({"repo": str(repo), "error": f"{type(exc).__name__}: {exc}"})
+    return results
+
+
+def _print_cycle(observer_id: str, cycle: int, scan_summary: dict, sweep: dict | None, fmt: str,
+                 handoff: list[dict] | None = None) -> None:
     record = {"observer_id": observer_id, "cycle": cycle, "at": kernel.now(),
               "scan": scan_summary, "sweep": _sweep_summary(sweep)}
+    if handoff:
+        record["handoff"] = handoff
     if fmt == "json":
         print(json.dumps(record, ensure_ascii=False), flush=True)
         return
@@ -336,6 +380,12 @@ def _print_cycle(observer_id: str, cycle: int, scan_summary: dict, sweep: dict |
                      f"(ok={c.get('succeeded', 0)},blocked={c.get('blocked', 0)},failed={c.get('failed', 0)})"
                      f" continue_skipped={c.get('skipped', 0)}")
     print(line, flush=True)
+    for h in (handoff or []):
+        if h.get("error"):
+            print(f"[daemon:{observer_id}] handoff={h.get('repo')} 错误：{h['error']}", flush=True)
+        elif h.get("changed"):
+            print(f"[daemon:{observer_id}] handoff={h.get('repo')} 已刷新（{h.get('rel')}，sha256={(h.get('sha256') or '')[:12]}）",
+                  flush=True)
     for src in s.get("sources", []):
         if src.get("error"):
             print(f"[daemon:{observer_id}] source={src['source']} 错误：{src['error']}", flush=True)
@@ -400,6 +450,7 @@ def run_daemon(conn, args) -> int:
             "auto_handoff": auto_handoff, "request_approval": request_approval,
             "auto_apply": auto_apply, "since_hours": args.since_hours,
             "stale_seconds": args.stale_seconds, "active_seconds": args.active_seconds,
+            "handoff_repos": [str(Path(r).expanduser()) for r in (getattr(args, "handoff_repo", None) or [])],
         },
     }
     try:
@@ -441,6 +492,7 @@ def run_daemon(conn, args) -> int:
                     conn, continue_timeout=float(getattr(args, "continue_timeout", 300.0) or 300.0),
                     continue_cwd=getattr(args, "continue_cwd", None),
                 ) if auto_apply else None
+                handoff = _refresh_handoff_repos(conn, args)
                 # 兜底：已授权过的桌面执行器进程若不在（PC 重启/进程被杀），补拉；未授权则不动
                 keepalive = kernel._executor_keepalive(conn, via="daemon-keepalive")
                 now_ts = kernel.now()
@@ -450,11 +502,12 @@ def run_daemon(conn, args) -> int:
                     "cycles_this_run": cycle, "cycles_total": base_cycles + cycle,
                     "consecutive_errors": 0, "last_error": last_error,
                     "last_cycle": {"at": now_ts, "scan": scan_summary,
-                                   "sweep": _sweep_summary(sweep), "executor": keepalive},
+                                   "sweep": _sweep_summary(sweep), "executor": keepalive,
+                                   "handoff": handoff},
                 })
                 _save_state(conn, observer_id, state)
                 _touch_lock(lock_file)
-                _print_cycle(observer_id, cycle, scan_summary, sweep, fmt)
+                _print_cycle(observer_id, cycle, scan_summary, sweep, fmt, handoff)
                 if keepalive.get("spawned") and fmt != "json":
                     print(f"[daemon:{observer_id}] 桌面执行器进程不在，已补拉 pid={keepalive['spawned']}（node={keepalive['node']}）",
                           flush=True)

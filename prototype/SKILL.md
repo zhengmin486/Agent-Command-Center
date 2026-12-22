@@ -60,7 +60,7 @@ ACC 是一个**默认确定性的本地协调内核**：宿主驱动层零 LLM�
 | 总览 / 单个工作项 | `acc status` / `acc status --work W-1` |
 | 工作台（静态/实时） | `acc board [--work W] [--output board.html] [--format json]`；`acc board serve [--host 127.0.0.1 --port 8767 --interval 5]` 本地只读页面，自动刷新、搜索与按工作项筛选（默认仅回环；非回环需 `--allow-remote`） |
 | 一键工作台 / 登录自启（v1.9） | `acc workbench [--port 8767 --no-open --no-restart --quiet]` 单实例守护 + 自动打开浏览器 + 服务崩溃自动拉起；`acc workbench status [--format json]`、`acc workbench stop`；`acc workbench autostart enable\|disable\|status` |
-| 项目级自动交接包（v1.11） | 用户手动切换 Agent 继续同一项目时：`acc handoff snapshot --repo <项目目录>`（本地零 LLM，生成 `.acc/HANDOFF.md`/`.json` + `AGENTS.md` 受管引用块）；新会话入口：`acc handoff resume --repo <项目目录>`（默认 prompt，≤6000 字符）。不替代 `handoff prepare/ack/verify`；豆包会话未接入，列入未知项 |
+| 项目级自动交接包（v1.11/v1.12） | 用户手动切换 Agent 继续同一项目时：`acc handoff snapshot --repo <项目目录>`（本地零 LLM，生成 `.acc/HANDOFF.md`/`.json` + `AGENTS.md` 受管引用块 + “记忆校验”）；自动刷新：`acc handoff auto --repo <项目目录> [--once]` 或 `acc daemon run --handoff-repo <项目目录>`（输入指纹未变跳过，零 LLM）；新会话入口：`acc handoff resume --repo <项目目录>`（默认 prompt，≤6000 字符）。不替代 `handoff prepare/ack/verify`；豆包会话未接入，列入未知项 |
 | 本地补丁账本 | `acc patch add\|list\|check\|remove`；`observe qianwen` 每轮自动校验并在失效时提示重打脚本 |
 | 登记 Agent（能力默认 unknown） | `acc agent add --id <id> --name <名> --plan free --formats skill --role executor\|reviewer\|both [--node sora]` |
 | 验证后声明能力 | `acc agent capabilities --id <id> --capabilities observe,resume,wake --note "经…验证"` |

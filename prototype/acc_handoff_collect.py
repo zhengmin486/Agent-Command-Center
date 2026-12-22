@@ -9,6 +9,13 @@
 
 输出 `.acc/HANDOFF.md` + `.acc/HANDOFF.json`，并在 AGENTS.md 顶部维护一个
 受管引用块。所有内容均来自本地文件的确定性解析；不发起任何网络请求。
+
+v1.12 新增：
+- 记忆校验：把 memory 自述、会话产出与工作区事实（文件是否存在、git 是否干净/
+  是否已提交、是否附测试证据）逐条对照，标出 需复核 / 文件缺失 / 未验证；
+- 自动刷新：用输入指纹（git 状态与 diff、memory 与会话文件 mtime、非 git 源码）
+  判断是否需要重写交接包，供 `acc handoff auto` 与 `acc daemon --handoff-repo`
+  零 LLM 周期刷新。
 """
 from __future__ import annotations
 
@@ -19,7 +26,8 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
+FINGERPRINT_VERSION = 1
 HANDOFF_REL = ".acc/HANDOFF.md"
 HANDOFF_JSON_REL = ".acc/HANDOFF.json"
 AGENTS_BLOCK_START = "<!-- ACC:HANDOFF:START -->"
@@ -29,7 +37,7 @@ MAX_SESSION_FILE_BYTES = 12 * 1024 * 1024
 MAX_SESSIONS_DEFAULT = 6
 MAX_DECISIONS = 8
 MAX_NEXT = 5
-MAX_DO_NOT_REDO = 4
+MAX_DO_NOT_REDO = 6
 MAX_WORK_FILES = 12
 MAX_RECENT_FILES = 8
 
@@ -49,6 +57,18 @@ WHY_RE = re.compile(r"(根因|原因|因为|所以|为了|取舍|拍板|口径|�
 NEXT_RE = re.compile(r"(下一步|待办|待确认|待定|遗留|下次注意|TODO|未完成|待决|后续跟进)")
 DONE_RE = re.compile(r"(已完成|已落地|已修复|改完|已投出|已处理|收尾完毕|全部通过|回归通过|不再|无需)")
 FILE_KEYS = ("file_path", "path", "notebook_path", "target_file", "filePath")
+CLAIM_PATH_TOKEN_RE = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.(?:py|java|kt|kts|ts|tsx|js|jsx|vue|go|rs|c|cc|cpp|h|cs|rb|php|swift|sql|md|json|ya?ml|toml))"
+)
+COMMIT_CLAIM_RE = re.compile(r"(已提交|提交了|已推送|推送了|已合并|commit|push|merge)", re.I)
+TEST_CLAIM_RE = re.compile(r"(测试|回归|验收|自检|pytest|unittest|tests?\s+(?:ok|pass)|通过)", re.I)
+CODE_DONE_RE = re.compile(r"(已修复|已实现|已落地|已改|改完|已处理|已完成|已删除|已迁移|重构|修复)")
+VERIFY_STATUS_LABEL = {
+    "ok": "通过", "needs_review": "需复核", "missing_file": "文件缺失", "unverified": "未验证",
+}
+GIT_EXCLUDE_PATHSPECS = [
+    ".", ":(exclude).acc", ":(exclude).workbuddy", ":(exclude).workbuddy-ai", ":(exclude)AGENTS.md",
+]
 
 
 def _now_local() -> datetime:
@@ -130,9 +150,9 @@ def _git_snapshot(repo: Path) -> dict:
     branch = branch.strip() if code == 0 else ""
     code, last_commit, _ = _run_git(repo, ["log", "-1", "--date=short", "--format=%h %ad %s"])
     last_commit = last_commit.strip() if code == 0 else ""
-    code, shortstat, _ = _run_git(repo, ["diff", "--shortstat"])
+    code, shortstat, _ = _run_git(repo, ["diff", "--shortstat", "--", *GIT_EXCLUDE_PATHSPECS])
     diffstat = _parse_shortstat(shortstat if code == 0 else "")
-    code, status_out, _ = _run_git(repo, ["status", "--porcelain=v1"])
+    code, status_out, _ = _run_git(repo, ["status", "--porcelain=v1", "--", *GIT_EXCLUDE_PATHSPECS])
     modified: list[str] = []
     untracked: list[str] = []
     for line in (status_out or "").splitlines():
@@ -146,7 +166,7 @@ def _git_snapshot(repo: Path) -> dict:
         else:
             modified.append(path)
     staged_or_changed = len([p for p in modified])
-    code, diff_names, _ = _run_git(repo, ["diff", "--name-only"])
+    code, diff_names, _ = _run_git(repo, ["diff", "--name-only", "--", *GIT_EXCLUDE_PATHSPECS])
     changed_names = [x.strip() for x in (diff_names or "").splitlines() if x.strip()]
     if not changed_names:
         changed_names = modified
@@ -367,7 +387,7 @@ def _parse_session_file(path: Path, agent_label: str, repo: Path) -> dict | None
             rel_files.append(norm[len(repo_str) + 1:])
         elif not re.match(r"^(?:[A-Za-z]:/|/)", norm) and not norm.startswith("../") \
                 and not LOG_LIKE_RE.search(norm) and norm.endswith((".py", ".java", ".ts", ".tsx", ".md", ".json")):
-            rel_files.append(norm.lstrip("./"))
+            rel_files.append(_norm_rel_path(norm))
     rel_files = list(dict.fromkeys(rel_files))[:6]
     start_dt = datetime.fromtimestamp((first_ts or st.st_mtime) / 1000).astimezone() if first_ts else datetime.fromtimestamp(st.st_mtime).astimezone()
     end_dt = datetime.fromtimestamp((last_ts or st.st_mtime * 1000) / 1000).astimezone() if last_ts else datetime.fromtimestamp(st.st_mtime).astimezone()
@@ -503,7 +523,7 @@ def _collect_memory(repo: Path, cutoff_ts: float, since_hours: int) -> dict:
                         per_file += 1
                     if NEXT_RE.search(body):
                         add(next_items, src, body, MAX_NEXT, date_str)
-                    if DONE_RE.search(body) and len(body) >= 12:
+                    if DONE_RE.search(body) and len(body) >= 8:
                         add(done_items, src, body, MAX_DO_NOT_REDO, date_str)
                 if per_file >= 12:
                     break
@@ -517,6 +537,150 @@ def _collect_memory(repo: Path, cutoff_ts: float, since_hours: int) -> dict:
         "done_markers": done_items,
         "files": files_used,
     }
+
+
+# ---------------------------------------------------------------------------
+# 记忆校验：Agent 自述 vs 工作区事实（v1.12，零 LLM）
+# ---------------------------------------------------------------------------
+
+def _norm_rel_path(raw: str) -> str:
+    p = str(raw or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _extract_claim_files(text: str) -> list[str]:
+    """从自述文本中提取项目内相对文件路径（忽略绝对路径/命令/URL）。"""
+    found: list[str] = []
+    candidates = [m.group(1).strip() for m in re.finditer(r"`([^`\n]{1,200})`", str(text or ""))]
+    candidates += CLAIM_PATH_TOKEN_RE.findall(str(text or ""))
+    for raw in candidates:
+        c = raw.strip().rstrip(".,;:()[]{}'\"")
+        if not c or any(ch in c for ch in (" ", "\t", "\n")):
+            continue
+        if c.startswith(("http://", "https://", "/")) or re.match(r"^[A-Za-z]:[\\/]", c):
+            continue
+        c = _norm_rel_path(c)
+        if ".." in c.split("/"):
+            continue
+        if Path(c).suffix.lower() not in SOURCE_EXTS:
+            continue
+        if c not in found:
+            found.append(c)
+    return found[:6]
+
+
+def _evaluate_claim(repo: Path, git_list: list[dict], text: str,
+                    hinted_files: list[str] | None = None) -> dict:
+    files: list[str] = []
+    for f in list(hinted_files or []) + _extract_claim_files(text):
+        f = _norm_rel_path(f)
+        if f and f not in files:
+            files.append(f)
+    files = files[:6]
+    present: list[str] = []
+    missing: list[str] = []
+    for rel in files:
+        try:
+            exists = (repo / rel).exists()
+        except OSError:
+            exists = False
+        if exists:
+            present.append(rel)
+        elif "/" in rel or rel in ("AGENTS.md", "README.md"):
+            missing.append(rel)
+        # 仅提到裸文件名时无法判断所在目录，不按缺失处理
+    dirty_repos = [g.get("name") or g.get("path") for g in git_list if g.get("dirty")]
+    if missing:
+        return {
+            "status": "missing_file",
+            "evidence": f"引用的文件不存在：{', '.join(missing[:3])}",
+            "files": files, "missing_files": missing,
+        }
+    if COMMIT_CLAIM_RE.search(text or ""):
+        if not git_list:
+            return {"status": "unverified", "evidence": "未发现 git 仓库，无法核对提交声明",
+                    "files": files, "missing_files": []}
+        if dirty_repos:
+            return {"status": "needs_review",
+                    "evidence": f"存在未提交改动（{', '.join(dirty_repos[:3])}），提交声明需核实",
+                    "files": files, "missing_files": []}
+        heads = ", ".join(f"{g.get('name')}@{g.get('head') or '?'}" for g in git_list[:3])
+        return {"status": "ok", "evidence": f"git 工作区干净（{heads}）",
+                "files": files, "missing_files": []}
+    if TEST_CLAIM_RE.search(text or ""):
+        return {"status": "unverified",
+                "evidence": "交接包未附测试结果记录；接手后请重跑验收命令核实",
+                "files": files, "missing_files": []}
+    if files:
+        if dirty_repos:
+            return {"status": "needs_review",
+                    "evidence": f"文件存在，但工作区有未提交改动（{', '.join(dirty_repos[:3])}）",
+                    "files": files, "missing_files": []}
+        return {"status": "ok", "evidence": f"引用文件存在：{', '.join(present[:3])}；工作区干净",
+                "files": files, "missing_files": []}
+    if CODE_DONE_RE.search(text or ""):
+        if not git_list:
+            return {"status": "unverified", "evidence": "非 git 项目且未指定文件，无法核对完成声明",
+                    "files": files, "missing_files": []}
+        if dirty_repos:
+            return {"status": "needs_review",
+                    "evidence": f"工作区有未提交改动（{', '.join(dirty_repos[:3])}），完成声明可能未落地/未提交",
+                    "files": files, "missing_files": []}
+        return {"status": "unverified", "evidence": "工作区干净但未指定文件，无法逐项核对完成声明",
+                "files": files, "missing_files": []}
+    return {"status": "unverified", "evidence": "无机器可核对证据（未指定文件/提交/测试）",
+            "files": files, "missing_files": []}
+
+
+SESSION_CLAIM_RE = re.compile(
+    r"(已完成|已实现|已修复|已落地|已提交|已处理|已改|收尾|落地完|处理完|完了|通过|ALL OK|已投出|已完成)"
+)
+
+
+def _verify_claims(repo: Path, git_list: list[dict], timeline: list[dict],
+                   memory: dict) -> dict:
+    claims: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(kind: str, source: str, text: str, hinted_files: list[str] | None = None):
+        text = _strip_ws(text)
+        if len(text) < 6:
+            return
+        key = (kind, text[:120])
+        if key in seen:
+            return
+        seen.add(key)
+        ev = _evaluate_claim(repo, git_list, text, hinted_files)
+        claims.append({
+            "kind": kind,
+            "source": source,
+            "text": _clip(text, 220),
+            **ev,
+        })
+
+    for item in memory.get("done_markers") or []:
+        add("done", f"memory:{item.get('source', '')}", item.get("text", ""))
+    for item in memory.get("decisions") or []:
+        text = item.get("text", "")
+        if _extract_claim_files(text) or CODE_DONE_RE.search(text) or COMMIT_CLAIM_RE.search(text):
+            add("decision", f"memory:{item.get('source', '')}", text)
+    for s in timeline or []:
+        src = f"session:{s.get('agent', '?')}:{s.get('session', '?')}"
+        text = s.get("result") or ""
+        if not (SESSION_CLAIM_RE.search(text) or COMMIT_CLAIM_RE.search(text)
+                or TEST_CLAIM_RE.search(text)):
+            continue
+        add("session", src, text, s.get("files") or [])
+    claims = claims[:16]
+    summary = {"checked": len(claims), "ok": 0, "needs_review": 0,
+               "missing_file": 0, "unverified": 0}
+    for c in claims:
+        st = c.get("status", "unverified")
+        summary[st] = summary.get(st, 0) + 1
+    flagged = summary["needs_review"] + summary["missing_file"] + summary["unverified"]
+    return {"summary": summary, "flagged": flagged, "claims": claims}
 
 
 # ---------------------------------------------------------------------------
@@ -562,7 +726,8 @@ def _read_first(repo: Path) -> list[dict]:
 def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SESSIONS_DEFAULT,
                    now: datetime | None = None,
                    workbuddy_home: Path | None = None,
-                   workbuddy_ai_home: Path | None = None) -> dict:
+                   workbuddy_ai_home: Path | None = None,
+                   fingerprint: str | None = None) -> dict:
     repo = Path(repo).expanduser().resolve()
     if not repo.is_dir():
         raise FileNotFoundError(f"项目目录不存在：{repo}")
@@ -576,6 +741,7 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
     sessions = _collect_sessions(repo, cutoff_ts, max_sessions, workbuddy_home, workbuddy_ai_home)
     memory = _collect_memory(repo, cutoff_ts, since_hours)
     read_first = _read_first(repo)
+    verification = _verify_claims(repo, git_list, sessions, memory)
 
     sources = ["git", "recent-files", "memory", "workbuddy-sessions"]
     if not git_list:
@@ -593,9 +759,20 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
         unknowns.append(f"最近 {since_hours} 小时未找到项目 memory 日志。")
     if not git_list:
         unknowns.append("项目根不是 git 仓库，也没有发现直接子目录 git 仓库；改动原因缺少 commit/diff 证据。")
+    if verification["flagged"]:
+        unknowns.append(
+            f"记忆校验：{verification['flagged']}/{verification['summary']['checked']} 条自述需复核、"
+            "文件缺失或缺少证据（见“记忆校验”章节），动手前先核实。"
+        )
 
+    fp = fingerprint or compute_fingerprint(
+        repo, since_hours=since_hours, max_sessions=max_sessions,
+        workbuddy_home=workbuddy_home, workbuddy_ai_home=workbuddy_ai_home,
+    )
     return {
         "version": SNAPSHOT_VERSION,
+        "fingerprint_version": FINGERPRINT_VERSION,
+        "fingerprint": fp,
         "generated_at": _iso_local(now),
         "generated_at_display": now.strftime("%Y-%m-%d %H:%M"),
         "repo": str(repo),
@@ -609,6 +786,7 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
         "decisions": memory["decisions"],
         "next": memory["next"],
         "done_markers": memory["done_markers"],
+        "verification": verification,
         "workspace": {
             "git": git_list,
             "recent_files": recent,
@@ -712,7 +890,29 @@ def render_markdown(snap: dict) -> str:
         lines.append("- 无明确“已完成”标记；完成情况以代码/产物核对为准。")
     lines.append("")
 
-    lines.append("## 7. 未知与边界")
+    lines.append("## 7. 记忆校验（自述 vs 工作区事实）")
+    ver = snap.get("verification") or {}
+    vs = ver.get("summary") or {}
+    if vs.get("checked"):
+        lines.append(
+            f"- 核对 {vs.get('checked', 0)} 条自述：通过 {vs.get('ok', 0)}，需复核 {vs.get('needs_review', 0)}，"
+            f"文件缺失 {vs.get('missing_file', 0)}，未验证 {vs.get('unverified', 0)}"
+        )
+        shown = [c for c in (ver.get("claims") or []) if c.get("status") != "ok"]
+        shown.sort(key=lambda c: {"missing_file": 0, "needs_review": 1, "unverified": 2}.get(c.get("status"), 3))
+        for c in shown[:8]:
+            label = VERIFY_STATUS_LABEL.get(c.get("status"), c.get("status") or "?")
+            lines.append(
+                f"- [{label}] `{c.get('source')}`：{_clip(c.get('text', ''), 150)}"
+                f" → {_clip(c.get('evidence', ''), 130)}"
+            )
+        if not shown:
+            lines.append("- 未发现明显冲突；仍需结合当前代码与验证命令做最终确认。")
+    else:
+        lines.append("- 没有可核对的完成/决策自述；以工作区事实为准。")
+    lines.append("")
+
+    lines.append("## 8. 未知与边界")
     for u in snap.get("unknowns") or []:
         lines.append(f"- {u}")
     lines.append("")
@@ -784,6 +984,186 @@ def write_snapshot(repo: Path, snap: dict, agents_md: bool = True) -> dict:
         "agents_md_updated": agents_updated,
         "generated_at": snap.get("generated_at"),
     }
+
+
+def compute_fingerprint(repo: Path, since_hours: int = 72,
+                        max_sessions: int = MAX_SESSIONS_DEFAULT,
+                        workbuddy_home: Path | None = None,
+                        workbuddy_ai_home: Path | None = None) -> str:
+    """计算交接包输入指纹（零 LLM；只读本地文件与 git）。"""
+    import hashlib
+
+    repo = Path(repo).expanduser().resolve()
+    h = hashlib.sha256()
+    h.update(f"v{FINGERPRINT_VERSION}|{repo}|{since_hours}|{max_sessions}".encode("utf-8", "ignore"))
+
+    git_repos = _find_git_repos(repo)
+    for g in git_repos:
+        parts = [str(g)]
+        for args in (["rev-parse", "HEAD"],
+                     ["status", "--porcelain=v1", "--", *GIT_EXCLUDE_PATHSPECS],
+                     ["diff", "HEAD", "--no-ext-diff", "--unified=0", "--", *GIT_EXCLUDE_PATHSPECS]):
+            code, out, _ = _run_git(g, args)
+            parts.append(out if code == 0 else f"<err:{code}>")
+        code, others, _ = _run_git(g, ["ls-files", "--others", "--exclude-standard", "--", *GIT_EXCLUDE_PATHSPECS])
+        extra = []
+        if code == 0:
+            for rel in (others or "").splitlines()[:200]:
+                p = g / rel
+                try:
+                    st = p.stat()
+                    extra.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    continue
+        parts.append("\n".join(extra))
+        h.update(("|git|" + "|".join(parts)).encode("utf-8", "ignore"))
+
+    # AGENTS.md 的 ACC 受管引用块会随生成时间变化：剥离受管块后再入指纹，避免自触发
+    agent_candidates = [repo / "AGENTS.md"] + [g / "AGENTS.md" for g in git_repos]
+    seen_agents = set()
+    for ap in agent_candidates:
+        try:
+            key = str(ap.resolve())
+        except Exception:
+            key = str(ap)
+        if key in seen_agents or not ap.is_file():
+            continue
+        seen_agents.add(key)
+        try:
+            text = ap.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        text = re.sub(
+            re.escape(AGENTS_BLOCK_START) + r"[\s\S]*?" + re.escape(AGENTS_BLOCK_END) + r"\n?",
+            "", text, flags=re.M,
+        ).strip()
+        if text:
+            h.update(("|agents|" + hashlib_sha256(text)).encode("utf-8", "ignore"))
+
+    git_roots = set()
+    for g in git_repos:
+        try:
+            git_roots.add(g.resolve())
+        except Exception:
+            pass
+    root_resolved = repo.resolve()
+    if root_resolved not in git_roots:
+        count = 0
+        max_mtime = 0
+        for root, dirs, files in os.walk(repo):
+            rootp = Path(root)
+            kept = []
+            for d in dirs:
+                if d.lower() in SKIP_DIRS or d.startswith("."):
+                    continue
+                try:
+                    if (rootp / d).resolve() in git_roots:
+                        continue
+                except Exception:
+                    pass
+                kept.append(d)
+            dirs[:] = kept
+            if len(rootp.parts) - len(repo.parts) >= 3:
+                dirs[:] = []
+            for fn in files:
+                if fn == "AGENTS.md":
+                    continue  # 受管引用块单独做归一化哈希，避免自触发
+                if Path(fn).suffix.lower() not in SOURCE_EXTS:
+                    continue
+                try:
+                    st = (rootp / fn).stat()
+                except OSError:
+                    continue
+                count += 1
+                max_mtime = max(max_mtime, st.st_mtime_ns)
+        h.update(f"|tree|{count}|{max_mtime}".encode())
+
+    for label, mdir in _memory_dirs(repo):
+        entries = []
+        if mdir.is_dir():
+            try:
+                for f in sorted(mdir.glob("*.md")):
+                    try:
+                        st = f.stat()
+                        entries.append(f"{f.name}:{st.st_mtime_ns}:{st.st_size}")
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        h.update(f"|mem|{label}|{','.join(entries)}".encode("utf-8", "ignore"))
+
+    homes = [
+        ("wb", workbuddy_home or Path(os.environ.get("ACC_WORKBUDDY_HOME") or (Path.home() / ".workbuddy"))),
+        ("wbai", workbuddy_ai_home or Path(os.environ.get("ACC_WORKBUDDY_AI_HOME") or (Path.home() / ".workbuddy-ai"))),
+    ]
+    for label, home in homes:
+        entries = []
+        for pdir in _workbuddy_project_dirs(home, repo):
+            try:
+                for f in sorted(pdir.glob("*.jsonl")):
+                    try:
+                        st = f.stat()
+                        entries.append(f"{f.name}:{st.st_mtime_ns}:{st.st_size}")
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+        h.update(f"|sess|{label}|{','.join(entries)}".encode("utf-8", "ignore"))
+    return h.hexdigest()
+
+
+def refresh_snapshot(repo: Path, since_hours: int = 72,
+                     max_sessions: int = MAX_SESSIONS_DEFAULT,
+                     agents_md: bool = True, force: bool = False,
+                     workbuddy_home: Path | None = None,
+                     workbuddy_ai_home: Path | None = None) -> dict:
+    """输入指纹未变则跳过；否则重建并写入交接包（零 LLM，供 auto / daemon 周期调用）。"""
+    repo = Path(repo).expanduser().resolve()
+    if not repo.is_dir():
+        raise FileNotFoundError(f"项目目录不存在：{repo}")
+    fp = compute_fingerprint(
+        repo, since_hours=since_hours, max_sessions=max_sessions,
+        workbuddy_home=workbuddy_home, workbuddy_ai_home=workbuddy_ai_home,
+    )
+    md_path = repo / ".acc" / "HANDOFF.md"
+    json_path = repo / ".acc" / "HANDOFF.json"
+    if not force and md_path.is_file() and json_path.is_file():
+        try:
+            prev = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+        if prev.get("fingerprint") == fp and prev.get("fingerprint_version") == FINGERPRINT_VERSION:
+            md_text = md_path.read_text(encoding="utf-8", errors="ignore")
+            ver = prev.get("verification") or {}
+            return {
+                "changed": False, "reason": "unchanged",
+                "md_path": str(md_path), "json_path": str(json_path),
+                "rel": HANDOFF_REL, "chars": len(md_text),
+                "sha256": hashlib_sha256(md_text),
+                "agents_md_updated": False,
+                "generated_at": prev.get("generated_at"),
+                "fingerprint": fp,
+                "verification": ver,
+                "verification_summary": ver.get("summary") or {},
+                "sessions": len(prev.get("timeline") or []),
+                "memory_files": len(prev.get("memory_files") or []),
+                "git_repos": len((prev.get("workspace") or {}).get("git") or []),
+            }
+    snap = build_snapshot(
+        repo, since_hours=since_hours, max_sessions=max_sessions,
+        workbuddy_home=workbuddy_home, workbuddy_ai_home=workbuddy_ai_home,
+        fingerprint=fp,
+    )
+    res = write_snapshot(repo, snap, agents_md=agents_md)
+    ver = snap.get("verification") or {}
+    res.update({
+        "changed": True, "reason": "written", "fingerprint": fp,
+        "verification": ver, "verification_summary": ver.get("summary") or {},
+        "sessions": len(snap.get("timeline") or []),
+        "memory_files": len(snap.get("memory_files") or []),
+        "git_repos": len((snap.get("workspace") or {}).get("git") or []),
+    })
+    return res
 
 
 def hashlib_sha256(text: str) -> str:

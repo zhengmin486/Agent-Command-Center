@@ -28,10 +28,10 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_control.py` | v1.2 控制通道测试（17 例：发现/argv/JSON 解析/门禁分类/超时/取消/矩阵落库） |
 | `test_acc_executor_autoprovision.py` | v1.3/v1.4 桌面执行器自动就绪 + 登录自启 + 守护兜底测试（10 例：移动端确认即自动登记 Node/授权/事件、拒绝与 Agent 决定不触发、`executor up` 幂等、就绪提示、`autostart` 隔离注册表 enable/status/disable、`up --quiet` 失败也静默、`_executor_keepalive` 各 reason） |
 | `acc_takeover.py` | v0.13/v0.14/v0.15/v1.6 受控接管执行：`takeover request`（pending 审批绑定 draft 交接包内容哈希；可复用 `request_takeover` 供观察层自动请求；`--with-continue` 同时发起 `takeover.continue` 续接审批）、`takeover apply`（校验审批/指纹/有效期/一次性消费，创建接手 Attempt 并交付交接包；`--continue-approval` 交付后立即派发续接）、`takeover sweep`（只批量执行用户已批准的 `takeover.execute` 审批，并清扫已批准的续接审批，幂等） |
-| `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权） |
+| `acc_daemon.py` | v1.0/v1.6 跨天值守守护：`daemon run/status`，单实例锁、心跳状态写回、单轮异常回滚并退避重试，集成 `observe scan_once` 与 `takeover sweep_approved`；默认自动提案/请求 pending 审批/执行已批准接管与已批准续接（`--continue-timeout/--continue-cwd`），不替用户批准、不触发未批准的唤醒；v1.4 起每轮 `_executor_keepalive` 兜底补拉已授权的 `executor serve`（不自动 enroll、不改授权）；v1.12 起 `--handoff-repo`（可重复）每轮按输入指纹自动刷新项目交接包（零 LLM） |
 | `acc_board.py` | v1.0/v1.8 工作台：`board` 生成单文件 HTML/JSON 快照（待处理事项、工作项/Attempt/Handoff/Approval/Artifact、Agents/控制通道、会话与观察层、补丁账本、守护状态、接管续接、最近事件）；`board serve` 启动本地只读 HTTP 服务（默认 `127.0.0.1:8767`，页面自动刷新、可搜索/按工作项筛选、服务每次请求重新读库）；零外部依赖、无 CDN、HTML 转义、只读生成 |
 | `acc_workbench.py` | v1.9 一键工作台：`workbench` 启动单实例守护（`~/.acc/workbench/` 状态/锁 + `~/.acc/logs/workbench.log` 子进程日志），自动打开浏览器，子进程异常退出指数退避自动拉起；`workbench status/stop`；`workbench autostart enable\|disable\|status`（Windows `HKCU\...\Run\ACCWorkbench`、Linux `~/.config/autostart`） |
-| `acc_handoff_collect.py` | v1.11 项目级自动交接包：本地确定性采集 git 状态/未提交改动、近期改动文件、`.workbuddy/memory` / `.workbuddy-ai/memory` 日志、WorkBuddy 双版项目会话日志；生成 `.acc/HANDOFF.md` + `.acc/HANDOFF.json` 并维护 `AGENTS.md` 受管引用块；`handoff snapshot/resume`（零 LLM、零网络、单份 markdown 有上限） |
+| `acc_handoff_collect.py` | v1.11/v1.12 项目级自动交接包：本地确定性采集 git 状态/未提交改动、近期改动文件、`.workbuddy/memory` / `.workbuddy-ai/memory` 日志、WorkBuddy 双版项目会话日志；生成 `.acc/HANDOFF.md` + `.acc/HANDOFF.json` 并维护 `AGENTS.md` 受管引用块；v1.12 增加记忆校验（自述 vs 文件/git/测试证据）与输入指纹刷新（`handoff snapshot/resume/auto`，零 LLM、零网络、单份 markdown 有上限） |
 | `acc_worker.py` | v0.7 受控测试执行器（role a/b，纯本地脚本、零 LLM；用于端到端演示，不是原生商业 Agent） |
 | `demo_v07.py` | v0.7 真实端到端演示与报告生成（worker-a 被终止 → monitor → route → handoff → worker-b 续接 → 独立验证 → accept → continuity report） |
 | `acc_executor.py` | v0.5 PC 本地桌面执行器（可选依赖 pywinauto/Pillow/pywin32；仅白名单 `desktop.*`） |
@@ -55,7 +55,7 @@ v0.2 增加 **Node / Approval / Wake** 三个薄对象；v0.3 增加 **MCP 壳 +
 | `test_acc_v1.py` | v1.0 个人可用闭环端到端测试（5 个用例：`takeover sweep` 只执行已批准审批且幂等、拒绝/过期跳过不消费；`daemon --once` 观察→draft 交接→pending 审批→用户文字批准→自动接管全链路、零 LLM、单实例锁；`board` HTML 转义/范围/JSON） |
 | `test_acc_board.py` | v1.8 工作台测试（3 个用例：待处理聚合/补丁失效可见与 HTML 转义、`board serve` 首页/`/api/board`/`/partial` 与新增数据即时反映、非回环绑定需显式 `--allow-remote`） |
 | `test_acc_workbench.py` | v1.9 一键工作台测试（3 个用例：启动/幂等重复启动/杀子进程后自动重启/停止、登录自启 enable/status/disable 与事件、非回环需显式 `--allow-remote`） |
-| `test_acc_handoff_snapshot.py` | v1.11 项目级自动交接包测试（3 个用例：git+memory+WorkBuddy 双版会话采集、AGENTS.md 受管块幂等与 resume 摘要、dry-run 不落盘与非 git 项目；断言 `llm_calls=0`、外部路径不入包） |
+| `test_acc_handoff_snapshot.py` | v1.11/v1.12 项目级自动交接包测试（7 个用例：git+memory+WorkBuddy 双版会话采集、AGENTS.md 受管块幂等与 resume 摘要、dry-run 不落盘与非 git 项目、记忆校验缺失/未提交/未验证与提交后通过、输入指纹跳过未变与检测改动、`handoff auto --once` 事件只在变化时记录、daemon `--handoff-repo` 集成；断言 `llm_calls=0`、外部路径不入包） |
 | `test_acc.py` | v0.2–v1.10 端到端回归测试（标准库 unittest，`TestAgentLayers` 11 个：两层状态/密钥不打印、tool-call 循环与 token/审计/脱敏、高权限工具拒绝、仅 pending 审批与进度/产物、Attempt 归属拒绝、缺配置零调用、HTTP 401 脱敏、max_steps、v1.10 受限工作区只读通用工具与越界拒绝、`fs_write` 审批→批准→resume→一次性消费→新审批、`shell_run` 白名单/审批/敏感环境变量剔除；v0.6 用例需要 `openssl`，否则跳过；真实桌面截图用例仅 Windows 执行） |
 | `test_acc_mcp.py` | v0.3 MCP stdio 回归测试（官方 MCP Client，验证 10 工具与审批/唤醒闭环） |
 | `examples/tool-schema-v0.5.json` | 演示里的“半成品产物”（WorkBuddy-1 留下的 6/8 个工具草稿） |
@@ -112,9 +112,11 @@ python3 prototype/acc.py workbench status --format json           # 工作台状
 python3 prototype/acc.py workbench stop                           # 停止工作台（含子进程）
 python3 prototype/acc.py workbench autostart enable               # 登录自启（disable / status）
 python3 prototype/acc.py handoff snapshot --repo <项目目录>       # v1.11 生成项目级自动交接包（零 LLM）并更新 AGENTS.md 引用块
+python3 prototype/acc.py handoff auto --repo <项目目录> --once     # v1.12 按输入指纹自动刷新（未变跳过；变化才重写）
 python3 prototype/acc.py handoff resume --repo <项目目录>         # 新会话读取交接摘要（默认 ≤6000 字符）
-python3 prototype/test_acc_handoff_snapshot.py                    # v1.11 交接包 3 个测试
-python3 prototype/acc.py --version                                # ACC 1.11
+python3 prototype/test_acc_handoff_snapshot.py                    # v1.11/v1.12 交接包 7 个测试
+python3 prototype/acc.py daemon run --handoff-repo <项目目录>      # 值守守护每轮顺带刷新项目交接包（可重复 --handoff-repo）
+python3 prototype/acc.py --version                                # ACC 1.12
 python3 prototype/acc.py takeover request --handoff H-1           # 为 draft 交接包发起 pending 接管审批
 python3 prototype/acc.py approval ask --id AP-1                   # 生成会话审批请求；用户回复批准后 reply
 python3 prototype/acc.py takeover apply --handoff H-1 --approval AP-1  # 审批通过后创建接手 Attempt 并交付交接包
@@ -132,6 +134,20 @@ python3 prototype/acc.py observe workbuddy --once --auto-handoff --request-appro
 python3 prototype/acc.py observe list --agent workbuddy --format json
 python3 prototype/acc.py observe status --observer-id workbuddy-local:local-pc --format json
 ```
+
+## v1.12 新增：记忆校验 + 自动刷新（让交接包持续可信且保持最新）
+
+- **记忆校验（自述 vs 工作区事实）**：`handoff snapshot/auto` 的交接包新增第 7 节与 JSON `verification`，把 memory 的“已完成/已修复/已提交”条目、相关决策、最近会话产出逐条核对：
+  - `missing_file`：引用的项目内路径不存在（如 `src/ghost.py`）；仅提到裸文件名（如 `deploy.md`）不误判缺失；
+  - `needs_review`：提交声明遇到未提交改动，或引用的文件存在但工作区有未提交改动；
+  - `unverified`：测试/验收通过声明无本地结果记录，或没有可机器核对的证据；
+  - `ok`：引用文件存在且工作区干净，或提交声明对应干净 git 工作区（附 HEAD）。
+  - 汇总写入 `verification.summary` 与“未知与边界”，resume 摘要自然带上；不调用任何模型。
+- **输入指纹自动刷新**：
+  - `acc handoff auto --repo <目录> [--interval 30] [--once] [--no-agents-md] [--format text|json]`：周期计算输入指纹（git HEAD/status/diff、未跟踪源码 stat、memory 与会话文件 mtime/size、非 git 源码树、剥离受管块后的 AGENTS.md），未变直接跳过，变化才重建并写 `handoff.snapshot` 事件（`trigger=auto`）。
+  - `acc daemon run --handoff-repo <目录>`（可重复）+ `--handoff-since-hours`：值守守护每轮顺带刷新，事件 `trigger=daemon`，状态 `last_cycle.handoff` 可见；无 `--handoff-repo` 时行为不变。
+  - `.acc`、`.workbuddy`、`.workbuddy-ai` 与 `AGENTS.md` 受管块从 git 指纹中排除，写入本身不会自触发；手工 `handoff snapshot` 事件 `trigger=manual`。
+- **诚实边界**：记忆校验只做本地可验证的事实对照（文件存在性、git 干净/提交、是否有测试记录），不能证明业务逻辑正确；`unverified` 需接手方重跑验收命令；真实项目实测（getjob）中 10 条自述 0 通过 / 7 需复核 / 1 文件缺失 / 2 未验证，原因是 `get_jobs` 大量未提交改动，正符合“先核对再动手”的预期。
 
 ## v1.11 新增：项目级自动交接包（切换 Agent 不必人工复述）
 

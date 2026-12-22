@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.11"
+ACC_VERSION = "1.12"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -4328,8 +4328,29 @@ def cmd_handoff_question(args):
     _import_v06("acc_continuity").cmd_handoff_question(args)
 
 
+def _log_handoff_snapshot(res: dict, repo: Path, trigger: str, verification: dict | None = None) -> None:
+    try:
+        conn = connect()
+        ver = verification if verification is not None else (res.get("verification") or {})
+        log(conn, "handoff.snapshot", "acc", payload={
+            "repo": str(repo), "rel": res.get("rel"), "sha256": res.get("sha256"),
+            "fingerprint": res.get("fingerprint"),
+            "sessions": res.get("sessions", 0),
+            "memory_files": res.get("memory_files", 0),
+            "git_repos": res.get("git_repos", 0),
+            "agents_md_updated": res.get("agents_md_updated", False),
+            "trigger": trigger,
+            "verification": (ver.get("summary") or {}),
+            "llm_calls": 0,
+        })
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"提示：交接包已写入，但记录 ACC 事件失败：{e}", file=sys.stderr)
+
+
 def cmd_handoff_snapshot_auto(args):
-    """v1.11 项目级自动交接包：本地确定性采集（零 LLM），写入 .acc/HANDOFF.md。"""
+    """v1.11/v1.12 项目级自动交接包：本地确定性采集（零 LLM），写入 .acc/HANDOFF.md。"""
     hc = _import_v06("acc_handoff_collect")
     repo = Path(args.repo).expanduser()
     try:
@@ -4338,45 +4359,82 @@ def cmd_handoff_snapshot_auto(args):
         pass
     if not repo.is_dir():
         die(f"项目目录不存在：{repo}")
-    try:
-        snap = hc.build_snapshot(repo, since_hours=args.since_hours, max_sessions=args.max_sessions)
-    except Exception as e:
-        die(f"生成交接包失败：{e}")
     if args.dry_run:
+        try:
+            snap = hc.build_snapshot(repo, since_hours=args.since_hours, max_sessions=args.max_sessions)
+        except Exception as e:
+            die(f"生成交接包失败：{e}")
         if args.format == "json":
             print(json.dumps(snap, ensure_ascii=False, indent=2))
         else:
             print(hc.render_markdown(snap), end="")
         return
     try:
-        res = hc.write_snapshot(repo, snap, agents_md=not args.no_agents_md)
+        res = hc.refresh_snapshot(repo, since_hours=args.since_hours, max_sessions=args.max_sessions,
+                                  agents_md=not args.no_agents_md, force=True)
     except Exception as e:
         die(f"写入交接包失败：{e}")
-    try:
-        conn = connect()
-        log(conn, "handoff.snapshot", "acc", payload={
-            "repo": str(repo), "rel": res["rel"], "sha256": res["sha256"],
-            "sessions": len(snap.get("timeline") or []),
-            "memory_files": len(snap.get("memory_files") or []),
-            "git_repos": len((snap.get("workspace") or {}).get("git") or []),
-            "agents_md_updated": res["agents_md_updated"],
-            "llm_calls": 0,
-        })
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"提示：交接包已写入，但记录 ACC 事件失败：{e}", file=sys.stderr)
+    _log_handoff_snapshot(res, repo, "manual")
     if args.format == "json":
-        print(json.dumps({"ok": True, **res, "sessions": len(snap.get("timeline") or []),
-                          "llm_calls": 0}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, **res, "llm_calls": 0}, ensure_ascii=False, indent=2))
         return
     print(f"已生成自动交接包：{res['md_path']}（{res['chars']} 字符，sha256={res['sha256'][:12]}）")
     print(f"机器可读：{res['json_path']}")
-    print(f"采集：会话 {len(snap.get('timeline') or [])} 个；memory 文件 {len(snap.get('memory_files') or [])} 个；"
-          f"git 仓库 {len((snap.get('workspace') or {}).get('git') or [])} 个；零 LLM 调用")
+    print(f"采集：会话 {res.get('sessions', 0)} 个；memory 文件 {res.get('memory_files', 0)} 个；"
+          f"git 仓库 {res.get('git_repos', 0)} 个；零 LLM 调用")
+    vs = res.get("verification_summary") or {}
+    if vs.get("checked"):
+        print(f"记忆校验：{vs.get('checked', 0)} 条自述中 需复核 {vs.get('needs_review', 0)}、"
+              f"文件缺失 {vs.get('missing_file', 0)}、未验证 {vs.get('unverified', 0)}、通过 {vs.get('ok', 0)}")
     if not args.no_agents_md:
         print("AGENTS.md 引用块：" + ("已更新" if res["agents_md_updated"] else "已是最新"))
     print(f"接手方启动摘要：acc handoff resume --repo {repo}")
+
+
+def cmd_handoff_auto(args):
+    """v1.12 周期检查项目输入指纹，变化时自动刷新交接包（本地零 LLM）。"""
+    hc = _import_v06("acc_handoff_collect")
+    repo = Path(args.repo).expanduser()
+    try:
+        repo = repo.resolve()
+    except Exception:
+        pass
+    if not repo.is_dir():
+        die(f"项目目录不存在：{repo}")
+    interval = max(1.0, float(args.interval))
+    first = True
+    while True:
+        res = None
+        try:
+            res = hc.refresh_snapshot(repo, since_hours=args.since_hours, max_sessions=args.max_sessions,
+                                      agents_md=not args.no_agents_md)
+        except Exception as e:
+            if args.once:
+                die(f"刷新交接包失败：{e}")
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] 刷新失败：{e}", file=sys.stderr, flush=True)
+        if res is not None:
+            if res.get("changed"):
+                _log_handoff_snapshot(res, repo, "auto")
+            if args.format == "json":
+                print(json.dumps({"ok": True, "trigger": "auto", "repo": str(repo),
+                                  "llm_calls": 0, **res},
+                                 ensure_ascii=False), flush=True)
+            elif res.get("changed") or args.once or first:
+                status = "已刷新" if res.get("changed") else "无变化（跳过）"
+                vs = res.get("verification_summary") or {}
+                extra = ""
+                if vs.get("checked"):
+                    extra = (f"；记忆校验 {vs.get('checked', 0)} 条（需复核 {vs.get('needs_review', 0)}、"
+                             f"文件缺失 {vs.get('missing_file', 0)}、未验证 {vs.get('unverified', 0)}）")
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] {status}：{res['md_path']}"
+                      f"（{res['chars']} 字符，sha256={res['sha256'][:12]}{extra}）", flush=True)
+            first = False
+        if args.once:
+            break
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            break
 
 
 def cmd_handoff_resume_repo(args):
@@ -4999,6 +5057,15 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--no-agents-md", action="store_true", help="不更新 AGENTS.md 引用块")
     x.add_argument("--format", default="md", choices=["md", "json"], help="标准输出格式")
     x.set_defaults(func=cmd_handoff_snapshot_auto)
+    x = ph.add_parser("auto", help="周期检查输入指纹，有变化时自动刷新项目交接包（v1.12，零 LLM）")
+    x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
+    x.add_argument("--interval", type=float, default=30.0, help="检查间隔秒（默认 30）")
+    x.add_argument("--once", action="store_true", help="只检查一次（适合 cron/守护调用）")
+    x.add_argument("--since-hours", type=int, default=72, help="回看小时数（1–720，默认 72）")
+    x.add_argument("--max-sessions", type=int, default=6, help="最多采集会话数（1–30，默认 6）")
+    x.add_argument("--no-agents-md", action="store_true", help="不更新 AGENTS.md 引用块")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_handoff_auto)
     x = ph.add_parser("resume", help="读取项目交接包，输出给新会话的启动摘要（v1.11）")
     x.add_argument("--repo", default=".", help="项目目录（默认当前目录）")
     x.add_argument("--format", default="prompt", choices=["prompt", "md", "json"])
@@ -5177,6 +5244,10 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--continue-timeout", type=float, default=300.0,
                    help="每轮接续派发的外部调用超时秒数（默认 300）")
     x.add_argument("--continue-cwd", default=None, help="接续派发的工作目录（可选）")
+    x.add_argument("--handoff-repo", action="append", default=None,
+                   help="项目目录（可重复）：每轮按输入指纹自动刷新项目级交接包（v1.12，零 LLM）")
+    x.add_argument("--handoff-since-hours", type=int, default=72,
+                   help="自动交接包回看小时数（默认 72）")
     x.add_argument("--max-cycles", type=int, default=0, help="最多执行轮数（0=无限；用于测试/一次性巡检）")
     x.add_argument("--once", action="store_true", help="只跑一轮（等价 --max-cycles 1）")
     x.add_argument("--lock-file", default=None, help="单实例锁文件（默认 <ACC_DB>.daemon-<observer>.lock）")
