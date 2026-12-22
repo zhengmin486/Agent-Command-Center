@@ -124,7 +124,7 @@ class HandoffSnapshotTestCase(unittest.TestCase):
         self.assertNotIn("uvicorn", md)  # 无模型/网络依赖
 
         snap = json.loads(json_path.read_text(encoding="utf-8"))
-        self.assertEqual(snap["version"], 2)
+        self.assertEqual(snap["version"], 3)
         self.assertEqual(snap["llm_calls"], 0)
         self.assertIn("verification", snap)
         self.assertGreaterEqual(snap["verification"]["summary"]["checked"], 1)

@@ -9,14 +9,16 @@
 ```powershell
 .\acc.cmd observe qianwen --repo . --brief   # 按仓库过滤千问会话，输出 ≤800 字符状态简报
 .\acc.cmd handoff from qianwen --repo .      # 一条命令合成接手摘要（改动/验证/未提交/下一步）
-.\acc.cmd handoff resume --repo .            # 默认只读 L0 交接索引；细节用 handoff fetch <section>
+.\acc.cmd handoff build --repo . --source qianwen  # 一条命令生成摘要并落盘到 .acc/HANDOFF.md + decisions.jsonl（也可 python -m acc handoff build ...）
+.\acc.cmd handoff resume --repo . --ack      # 接手前必读三行；--ack 确认后写操作才放行
+.\acc.cmd handoff verify --repo .            # 交接包完整性自检 + 回滚冲突率（必须恢复的内容重新出现则返回 1）
 ```
 
 ## 项目定位
 
 Agent Command Center（ACC）协调多个独立 Agent、模型与执行会话，重点处理单个 Agent 难以独立解决的跨执行者问题，例如执行恢复、模型资源切换、会话接续和上下文交接。
 
-ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层；v0.9 完成豆包与 WorkBuddy AI 真实对象验证；v1.11/v1.12 增加项目级自动交接包、记忆校验与输入指纹自动刷新；v1.13 增加运行态轻记忆与项目入口自动注入；v1.14 增加零安装根入口、千问→接手摘要一条命令、`observe qianwen --brief` 与交接包 L0/L1/L2 按需拉取）。
+ACC 不重复实现外部 Agent 已经能够独立完成的专业执行能力。项目处于产品定义、架构设计与最小原型阶段，尚未确定最终技术栈；可运行原型见 [prototype/](prototype/README.md)（Python 标准库单文件 + SKILL.md，默认宿主驱动层零 LLM 调用；v0.8 起可选显式启用独立 API Agent 层；v0.9 完成豆包与 WorkBuddy AI 真实对象验证；v1.11/v1.12 增加项目级自动交接包、记忆校验与输入指纹自动刷新；v1.13 增加运行态轻记忆与项目入口自动注入；v1.14 增加零安装根入口、千问→接手摘要一条命令、`observe qianwen --brief` 与交接包 L0/L1/L2 按需拉取；v1.15 让交接包补齐「已决策 / 进行中 / 禁止回滚」三节与接手前 `--ack` 门禁，支持 `.acc/HANDOFF.md`/`decisions.jsonl` 落盘和回滚冲突自检）。
 
 ACC 具有**双重身份**（DEC-010）：
 
@@ -82,6 +84,7 @@ ACC 具有**双重身份**（DEC-010）：
 - **v1.12 记忆校验 + 自动刷新（让交接包持续可信且保持最新）**：`handoff snapshot` 新增第 7 节“记忆校验”，把 memory/会话自述逐条对照工作区事实——引用文件缺失标 `missing_file`，提交/完成声明遇到未提交改动标 `needs_review`，测试/验收声明无结果记录标 `unverified`，工作区干净且提交可核对标 `ok`，并写入 `verification.summary` 与未知项；新增 `acc handoff auto --repo <目录> [--interval 30 --once]`，用输入指纹（git HEAD/status/diff、memory 与会话文件 mtime、非 git 源码、剥离受管块后的 AGENTS.md）判断是否变化，未变跳过、变化才重写（零 LLM）；`acc daemon run --handoff-repo <目录>`（可重复）在每轮值守自动刷新并只在变化时记 `handoff.snapshot` 事件（`trigger=auto|daemon|manual`）；ACC 生成的 `.acc`、`.workbuddy*`、AGENTS.md 受管块不会自触发。真实 getjob 项目实测刷新幂等，7 个交接包测试通过。
 - **v1.13 运行态轻记忆 + 项目入口自动注入（让 Agent 自动接入 ACC）**：新增 `acc runtime note --repo <目录> --kind pitfall|rule|fixed|open --text "..."`、`acc runtime brief --repo <目录> [--topic ...]`、`acc runtime refresh`，生成小而精的 `.acc/RUNTIME.md` + `.acc/RUNTIME.json`（手工条目写 `.acc/runtime-notes.jsonl`，并旁路从 memory/会话自动抽取运行规则、踩坑与修复，零 LLM、无网络；brief 默认 ≤800 字符，用于异常/限流/规则不确定时按需查询，日常运行默认不用读）；新增 `acc integrate install|status|uninstall --repo <目录>`，幂等写入极短受管块 `ACC:ENTRY` 到 `AGENTS.md`（总是）及已存在的 `CLAUDE.md`/`.workbuddy*/memory/MEMORY.md`，只放触发指令、不放交接内容，`status` 自检入口块/交接包/运行记忆/最近使用迹象与宿主 skill；`handoff auto` 与 `daemon --handoff-repo` 同步刷新 RUNTIME 并记 `runtime.refresh` 事件。边界：写可全自动，读只能入口触发+按需调用；不改宿主二进制/全局 skill，桌面 UI 类宿主无法被可靠注入。真实 getjob 项目实测接入就绪（HANDOFF 9868 字符、RUNTIME 2021 字符/10 条经验），5 个新测试与既有交接/守护测试通过。
 - **v1.14 任务导向入口 + 交接包分层（DEC-047）**：仓库根新增零安装入口 `acc.cmd`/`acc.ps1`/`acc`；新增 `acc handoff from qianwen --repo <目录>`，只读解析千问 `sessions.json`/`thread-events.jsonl` 并按仓库过滤无关私人会话，合并千问收尾说明（优先）、git 未提交状态、事件内写文件与验证命令，一条命令输出 ≤800 字符接手摘要（`--full` 给明细，JSON 含 `sessions/changed_files/verification/next/unknowns`，`llm_calls=0`）；`acc observe qianwen` 支持 `--repo` 过滤与默认 ≤800 字符状态 brief（`--full` 保留原明细）；`acc handoff resume` 默认只读 L0 索引（≤1300 字符，`--profile l1|l2|full` 逐层展开），新增 `acc handoff fetch <section> --repo <目录>` 按需拉取单节（`read-first/timeline/decisions/workspace/next/do-not-redo/verification/unknowns`）。目标是把“从用户意图到可直接接手的摘要”压成一条命令并直接降低每轮上下文体积；`continue --estimate`/ROI 自动降级等 P0-2 项与 P1/P2 仍暂缓。详见 `prototype/README.md`。
+- **v1.15 交接语义补全（DEC-048）**：交接包补三节——`已决策`（零 LLM 从会话全部 user-input 规则抽取，含时间与原文引用）、`进行中 / 未完成`（会话中断、工具调用未闭合、未提交改动不在会话写文件清单、文档章节缺号、禁止词残留）、`禁止回滚`（用户要求删除/移出/改掉的内容，恢复前必须先对照）；observer 纯规则提取且不再依赖执行者临终交接。`handoff build --repo <目录> --source qianwen`（或仓库根 `python -m acc ...`）一条命令落盘 `.acc/HANDOFF.md/.json`、`.acc/decisions.jsonl`（决策跟着工作项走）与 `.acc/ROLLBACK.json`；`observe qianwen --repo` 自动增量同步 decisions；`acc resume` 顶部输出必读三行，`--ack` 确认前 `attempt artifact/complete` 等写操作被挂起；`handoff verify --repo <目录>` 做完整性自检（缺项标 `needs_review`）并计算回滚冲突率（恢复禁止内容则返回码 1）；`handoff prepare` 支持 `--in-progress/--do-not-revert`。测试：`prototype/test_acc_v15_handoff_semantics.py` 3 例新增，`test_acc.py` 36 例、`test_acc_takeover.py` 9 例、`test_acc_v14_from.py` 4 例、`test_acc_handoff_snapshot.py` 7 例、`test_acc_v1.py` 5 例回归通过。
 - 工作目标不应绑定某一个 Agent 或某一个 Session。
 - 未经讨论和验证，不把候选实现方案或外部产品能力写成既定事实。
 

@@ -443,6 +443,19 @@
 - 边界：`continue --estimate`、per-work ROI 自动降级、审批/观察层其他 P1/P2 项不在本版；千问事件解析仍是本机 schemaVersion 3 适配，宿主升级需更新适配。
 - 验证：`prototype/test_acc_v14_from.py` 4 例通过；`test_acc_handoff_snapshot.py` 7 例、`test_acc_first_batch.py` 12 例、`test_acc_runtime_integrate.py` 5 例通过；真实 `E:\job-delivery` 上 L0 输出 1120 字符且 fetch next/未知章节行为正确，千问真实会话按仓库过滤输出 2 个会话、`llm_calls=0`。
 
+### DEC-048：交接包补「已决策 / 进行中 / 禁止回滚」，接手前先确认再放行写操作（v1.15）
+- 状态：Accepted（2026-12-23，基于“§8 内参被误恢复”的失败证据，用户要求按六处修改落地）
+- 背景：交接包只拼产物、不记录用户明确说过什么、做到哪、什么不能动，接手方在第一个写操作就把用户要求移出的内容恢复回仓库；且旧流程依赖执行者临终交接与人工翻会话日志。
+- 决定：
+  1. 交接包新增三节：`已决策`（按时间抽取 user-input 明确指令，带时间戳与原文引用）、`进行中 / 未完成`（会话中断、工具未闭合、未提交改动不在会话写文件清单、章节缺号、禁止词残留）、`禁止回滚`（否定型指令涉及的内容，恢复/补回前必须先对照）。
+  2. observer 纯规则提取（零 LLM）：所有 `user-input` 作为决策唯一来源，最后 3–5 条 assistant message 取 `next_step`，自动判定中断信号并生成进行中清单，不要求执行者配合。
+  3. `acc resume` 顶部输出“接手前必读”三行；新增 `--ack` 写 `resume_acks`（绑定 handoff payload SHA256），未确认前 `attempt artifact/complete` 等写操作一律挂起。
+  4. 结果落盘到工作仓库 `.acc/HANDOFF.md/.json`、`.acc/decisions.jsonl` 与 `.acc/ROLLBACK.json`；提供 `handoff build --repo <目录> --source qianwen` 一条命令生成 ≤800 字符摘要，并支持仓库根 `python -m acc ...` 零安装入口；`observe qianwen --repo` 自动增量同步决策。
+  5. `handoff verify --repo <目录>` 做交接包完整性自检（决策/进行中/禁止回滚缺项标 `needs_review`）与回滚冲突率（禁止词基线后重新出现即冲突，返回码 1）；工作项模式同样计算 completeness，`--require-complete` 时缺项失败。
+  6. 决策跟着工作项走：`.acc/decisions.jsonl` 记录时间、原文、涉及文件/关键词、状态与首次基线，会话清理或切换后仍留在工作区。
+- 边界：决策与中断提取仍是规则式（否定词和 `§N`/引号/反引号等关键词），不理解隐含语义；`rollback_conflict_count` 按命中词计，`rollback_conflict_rate` 按发生冲突的决策占比；仅对文本文件扫描，不含二进制产物。
+- 验证：`prototype/test_acc_v15_handoff_semantics.py` 3 例通过（qianwen 提取 + build 落盘 + verify 无冲突/恢复 §8 冲突率 1.0 且返回 1；observe 自动同步 decisions；work resume 门禁与 `--ack` 放行）；`test_acc_v14_from.py` 4 例、`test_acc_handoff_snapshot.py` 7 例、`test_acc_v1.py` 5 例、`test_acc.py` 36 例（skipped=2）、`test_acc_takeover.py` 9 例回归通过。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

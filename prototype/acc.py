@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.14"
+ACC_VERSION = "1.15"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -154,6 +154,13 @@ CREATE TABLE IF NOT EXISTS handoffs (
   payload TEXT,
   created_at TEXT,
   updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS resume_acks (
+  work_id TEXT PRIMARY KEY,
+  handoff_id TEXT,
+  payload_sha256 TEXT,
+  acked_by TEXT,
+  acked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS intents (
   id TEXT PRIMARY KEY,
@@ -3369,6 +3376,7 @@ def cmd_attempt_progress(args):
 def cmd_attempt_artifact(args):
     conn = connect()
     a = check_fence(conn, args.attempt, args.fence)
+    _require_resume_ack(conn, a["work_id"], "登记产物")
     art = next_id(conn, "artifacts", "ART")
     conn.execute(
         "INSERT INTO artifacts(id, work_id, attempt_id, kind, locator, description, created_at) VALUES (?,?,?,?,?,?,?)",
@@ -3469,6 +3477,7 @@ def cmd_attempt_fail(args):
 def cmd_attempt_complete(args):
     conn = connect()
     a = check_fence(conn, args.attempt, args.fence)
+    _require_resume_ack(conn, a["work_id"], "完成 Attempt")
     conn.execute("UPDATE attempts SET status='delivered', ended_at=?, note=?, summary=? WHERE id=?",
                  (now(), args.summary, args.summary, a["id"]))
     conn.execute("UPDATE work_items SET status='in_review', updated_at=? WHERE id=?", (now(), a["work_id"]))
@@ -3596,6 +3605,8 @@ def cmd_handoff_prepare(args):
                                + (["完成后运行验收命令（若已提供），再回报结果。"] if args.verify_cmd else []))
     do_not_redo = args.do_not_redo or []
     constraints = args.constraint or []
+    in_progress = args.in_progress or []
+    do_not_revert = args.do_not_revert or []
     decisions = args.decision or []
     acceptance_checks = []
     for c in _json_str_list(w["acceptance_checks"]) + (getattr(args, "acceptance_check", None) or []):
@@ -3635,6 +3646,9 @@ def cmd_handoff_prepare(args):
         "do_not_redo": do_not_redo,
         "constraints": constraints,
         "decisions": decisions,
+        "in_progress": in_progress,
+        "do_not_revert": do_not_revert,
+        "schema": 2,
         "acceptance_checks": acceptance_checks,
         "files_to_read": files_to_read,
     }
@@ -3686,6 +3700,52 @@ def cmd_handoff_deliver(args):
     print(f"交接包 {h['id']} 已投递给 {a['agent_id']} / {a['id']}（delivered）。等待接手者确认。")
 
 
+def _handoff_payload_sha(h) -> str:
+    import hashlib
+    return hashlib.sha256((h["payload"] or "").encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _record_resume_ack(conn, work_id: str, h, by: str = "agent"):
+    """记录接手方已读交接包（acc resume --ack 或 handoff ack 均可）。"""
+    t = now()
+    conn.execute(
+        "INSERT OR REPLACE INTO resume_acks(work_id, handoff_id, payload_sha256, acked_by, acked_at) "
+        "VALUES (?,?,?,?,?)",
+        (work_id, h["id"], _handoff_payload_sha(h), by, t),
+    )
+    log(conn, "resume.acknowledged", by, work_id=work_id, payload={"handoff": h["id"], "by": by})
+    return t
+
+
+def _resume_ack_status(conn, w) -> dict:
+    h = conn.execute(
+        "SELECT * FROM handoffs WHERE work_id=? ORDER BY id DESC LIMIT 1", (w["id"],)
+    ).fetchone()
+    if not h:
+        return {"required": False, "acked": True, "handoff_id": None, "acked_at": None}
+    ack = conn.execute("SELECT * FROM resume_acks WHERE work_id=?", (w["id"],)).fetchone()
+    sha = _handoff_payload_sha(h)
+    acked = bool(ack and ack["handoff_id"] == h["id"] and ack["payload_sha256"] == sha)
+    required = h["status"] == "delivered"
+    return {"required": required, "acked": acked or not required, "handoff_id": h["id"],
+            "handoff_status": h["status"], "acked_at": ack["acked_at"] if ack else None,
+            "acked_by": ack["acked_by"] if ack else None}
+
+
+def _require_resume_ack(conn, work_id: str, action: str = "写操作"):
+    """接手方在确认交接包前，工作项写操作一律挂起。"""
+    h = conn.execute(
+        "SELECT * FROM handoffs WHERE work_id=? ORDER BY id DESC LIMIT 1", (work_id,)
+    ).fetchone()
+    if not h or h["status"] != "delivered":
+        return
+    ack = conn.execute("SELECT * FROM resume_acks WHERE work_id=?", (work_id,)).fetchone()
+    if ack and ack["handoff_id"] == h["id"] and ack["payload_sha256"] == _handoff_payload_sha(h):
+        return
+    die(f"接手门禁：交接包 {h['id']} 已投递但尚未确认，{action}已挂起。"
+        f"请先运行 acc resume --work {work_id} --ack（先读“已决策/进行中/禁止回滚”三行）再继续。")
+
+
 def cmd_handoff_ack(args):
     conn = connect()
     h = get_row(conn, "handoffs", args.id, "Handoff")
@@ -3695,13 +3755,54 @@ def cmd_handoff_ack(args):
     if a["id"] != h["to_attempt"]:
         die(f"ack 的 Attempt {a['id']} 不是交接包的接手 Attempt {h['to_attempt']}。")
     conn.execute("UPDATE handoffs SET status='acknowledged', updated_at=? WHERE id=?", (now(), h["id"]))
+    _record_resume_ack(conn, h["work_id"], h, by=a["agent_id"])
     log(conn, "handoff.acknowledged", a["agent_id"], work_id=h["work_id"], attempt_id=a["id"], agent_id=a["agent_id"],
         payload={"handoff": h["id"], "note": args.note, "source": "agent_self_report"})
     conn.commit()
     print(f"{a['agent_id']} 已确认接手 {h['id']}：“{args.note}”")
 
 
+def _verify_repo_package(repo_path: str, fmt: str = "text") -> int:
+    ad = _import_v06("acc_decisions")
+    repo = Path(repo_path).expanduser().resolve()
+    if not repo.is_dir():
+        die(f"项目目录不存在：{repo}")
+    hp = repo / ".acc" / "HANDOFF.json"
+    if hp.is_file():
+        try:
+            snap = json.loads(hp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            snap = {"repo": str(repo)}
+    else:
+        hc = _import_v06("acc_handoff_collect")
+        snap = hc.build_snapshot(repo)
+    comp = ad.completeness_check(snap, repo=repo)
+    metric = ad.write_rollback_metric(repo)
+    comp["rollback_conflicts"] = metric.get("rollback_conflicts") or []
+    comp["rollback_conflict_count"] = metric.get("rollback_conflict_count", 0)
+    comp["rollback_conflict_rate"] = metric.get("rollback_conflict_rate", 0.0)
+    if fmt == "json":
+        print(json.dumps(comp, ensure_ascii=False, indent=2))
+    else:
+        print(f"ACC 交接包完整性自检 · {snap.get('repo_name') or repo.name}")
+        print(f"状态：{comp['status']}")
+        for c in comp.get("checks") or []:
+            print(f"- [{'通过' if c.get('ok') else '缺项'}] {c.get('label')}：{c.get('detail')}")
+        print(f"回滚冲突：{comp['rollback_conflict_count']} 处（回滚冲突率 {comp['rollback_conflict_rate']}）")
+        for cf in comp.get("rollback_conflicts") or []:
+            print(f"  - 禁止内容 '{cf.get('term')}' 重新出现在 `{cf.get('path')}`（决策：{cf.get('text')}）")
+        if comp["status"] != "ok":
+            print("结论：needs_review —— 缺项已标注，不要当作完整交接包直接交给接手方。")
+    return 0 if comp["status"] == "ok" else 1
+
+
 def cmd_handoff_verify(args):
+    if getattr(args, "repo", None):
+        return _verify_repo_package(args.repo, getattr(args, "format", "text"))
+    if not getattr(args, "id", None):
+        die("handoff verify 需要 --id <H-id>（工作项交接包）或 --repo <目录>（项目交接包完整性自检）。")
+    if not getattr(args, "agent", None):
+        die("工作项交接包验收需要 --agent <验收人>。")
     conn = connect()
     h = get_row(conn, "handoffs", args.id, "Handoff")
     if h["status"] != "acknowledged":
@@ -3722,14 +3823,38 @@ def cmd_handoff_verify(args):
     if not verified_art:
         die(f"交接包 {h['id']} 验收前必须至少有一个已核验产物（verification=verified）；"
             "请先运行 acc artifact verify --id <ART-id> --by <验收人> --note \"核验证据\"。")
+    hp = json.loads(h["payload"] or "{}")
+    checks = [
+        {"id": "decisions", "label": "已决策（用户明确指令）",
+         "ok": bool(hp.get("decisions") or hp.get("constraints")),
+         "detail": f"{len(hp.get('decisions') or [])} 条决策 / {len(hp.get('constraints') or [])} 条约束"},
+        {"id": "in_progress", "label": "进行中 / 未完成",
+         "ok": bool(hp.get("in_progress")), "detail": f"{len(hp.get('in_progress') or [])} 条"},
+        {"id": "do_not_revert", "label": "禁止回滚",
+         "ok": bool(hp.get("do_not_revert")), "detail": f"{len(hp.get('do_not_revert') or [])} 条"},
+    ]
+    failed = [c["id"] for c in checks if not c["ok"]]
+    completeness = {
+        "status": "ok" if not failed else "needs_review",
+        "checks": checks,
+        "failed": failed,
+        "rollback_conflict_count": int(hp.get("rollback_conflict_count") or 0),
+        "rollback_conflict_rate": float(hp.get("rollback_conflict_rate") or 0.0),
+    }
+    if failed and getattr(args, "require_complete", False):
+        die(f"交接包 {h['id']} 完整性自检 needs_review（缺少：{', '.join(failed)}），"
+            "请补齐 --decision/--in-progress/--do-not-revert 后重新生成。")
     conn.execute("UPDATE handoffs SET status='verified', updated_at=? WHERE id=?", (now(), h["id"]))
     conn.execute("UPDATE work_items SET status='done', updated_at=? WHERE id=?", (now(), w["id"]))
     log(conn, "handoff.verified", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
-        payload={"handoff": h["id"], "note": args.note})
+        payload={"handoff": h["id"], "note": args.note, "completeness": completeness})
     log(conn, "work.accepted", args.agent, work_id=w["id"], attempt_id=to_attempt["id"], agent_id=args.agent,
         payload={"note": args.note, "handoffs": [h["id"]], "attempt": to_attempt["id"], "via": "handoff.verify"})
     conn.commit()
-    print(f"{args.agent} 已验收交接包 {h['id']}（依据接手 Attempt {to_attempt['id']}）；工作项 {w['id']} → done。")
+    if completeness["status"] != "ok":
+        print(f"完整性自检：needs_review（缺少：{', '.join(failed)}）；已记录，不要把本包当完整交接。")
+    print(f"{args.agent} 已验收交接包 {h['id']}（依据接手 Attempt {to_attempt['id']}）；工作项 {w['id']} → done；"
+          f"回滚冲突率 {completeness['rollback_conflict_rate']}。")
 
 
 def cmd_inbox(args):
@@ -3871,6 +3996,8 @@ def build_resume(conn, w, profile: str = "lean") -> dict:
             "do_not_redo": [_short(x, 160) for x in hp.get("do_not_redo", [])[:5]],
             "constraints": [_short(x, 160) for x in hp.get("constraints", [])[:4]],
             "decisions": [_short(x, 160) for x in hp.get("decisions", [])[:4]],
+            "in_progress": [_short(x, 160) for x in hp.get("in_progress", [])[:5]],
+            "do_not_revert": [_short(x, 160) for x in hp.get("do_not_revert", [])[:5]],
             "unknowns": [_short(x, 160) for x in hp.get("unknowns", [])[:4]],
             "files_to_read": [_short(x, 120) for x in hp.get("files_to_read", [])[:8]],
             "self_reports": [_short(x, 140) for x in hp.get("self_reports", [])[-3:]],
@@ -3890,6 +4017,13 @@ def build_resume(conn, w, profile: str = "lean") -> dict:
         d["pending"] = _lean_pending(w, latest, h, pending_approvals_total)
         if d["handoff"]:
             d["handoff"].pop("self_reports", None)
+    d["resume_ack"] = _resume_ack_status(conn, w)
+    d["preflight"] = {
+        "decisions": [_short(x, 180) for x in (hp.get("decisions") or [])[:5]] + [_short(x, 160) for x in (hp.get("constraints") or [])[:3]],
+        "in_progress": [_short(x, 180) for x in (hp.get("in_progress") or [])[:5]] or
+                       ([_short(progress.get("next"), 180)] if progress.get("next") else []),
+        "do_not_revert": [_short(x, 180) for x in (hp.get("do_not_revert") or [])[:5]],
+    }
     return d
 
 
@@ -3900,6 +4034,12 @@ def _render_resume_md_lean(d: dict) -> str:
     h = d["handoff"]
     lines = [
         f"# 接手入口 · {w['id']} {w['title']}",
+        "",
+        "## 接手前必读（先读三行再动手）",
+        f"- 已决策约束：{'；'.join(d.get('preflight', {}).get('decisions') or []) or '（交接包未记录）'}",
+        f"- 进行中：{'；'.join(d.get('preflight', {}).get('in_progress') or []) or '（交接包未记录）'}",
+        f"- 禁止回滚：{'；'.join(d.get('preflight', {}).get('do_not_revert') or []) or '（无；任何“恢复/补回”前先核对）'}",
+        f"- 接手确认：{('已确认 @ ' + str(d['resume_ack']['acked_at'])) if (d.get('resume_ack') or {}).get('acked') else '尚未确认；先运行 acc resume --work ' + w['id'] + ' --ack，确认前写操作挂起'}",
         "",
         "## 接手执行约束",
         "- 直接修改工作目录内文件；不要创建或更新任务清单（TaskCreate / TaskUpdate）。",
@@ -3959,6 +4099,10 @@ def _render_resume_md_lean(d: dict) -> str:
             lines += ["", "## 约束"] + [f"- {x}" for x in h["constraints"]]
         if h.get("decisions"):
             lines += ["", "## 已做决策"] + [f"- {x}" for x in h["decisions"]]
+        if h.get("in_progress"):
+            lines += ["", "## 进行中 / 未完成"] + [f"- {x}" for x in h["in_progress"]]
+        if h.get("do_not_revert"):
+            lines += ["", "## 禁止回滚（恢复前先对照）"] + [f"- {x}" for x in h["do_not_revert"]]
         if h.get("unknowns"):
             lines += ["", "## 未知 / 待核实"] + [f"- {x}" for x in h["unknowns"]]
         if h.get("next_steps"):
@@ -3977,6 +4121,12 @@ def render_resume_md(d: dict, profile: str = None) -> str:
     h = d["handoff"]
     lines = [
         f"# 接手入口 · {w['id']} {w['title']}",
+        "",
+        "## 接手前必读（先读三行再动手）",
+        f"- 已决策约束：{'；'.join(d.get('preflight', {}).get('decisions') or []) or '（交接包未记录）'}",
+        f"- 进行中：{'；'.join(d.get('preflight', {}).get('in_progress') or []) or '（交接包未记录）'}",
+        f"- 禁止回滚：{'；'.join(d.get('preflight', {}).get('do_not_revert') or []) or '（无；任何“恢复/补回”前先核对）'}",
+        f"- 接手确认：{('已确认 @ ' + str(d['resume_ack']['acked_at'])) if (d.get('resume_ack') or {}).get('acked') else '尚未确认；先运行 acc resume --work ' + w['id'] + ' --ack，确认前写操作挂起'}",
         "",
         f"- 状态：{w['status']}；验收人：{w['reviewer'] or '（未指定）'}",
         f"- 目标：{_short(w['goal'], 180) or '（未填写）'}",
@@ -4024,6 +4174,10 @@ def render_resume_md(d: dict, profile: str = None) -> str:
             lines += ["", "## 约束"] + [f"- {x}" for x in h["constraints"]]
         if h.get("decisions"):
             lines += ["", "## 已做决策"] + [f"- {x}" for x in h["decisions"]]
+        if h.get("in_progress"):
+            lines += ["", "## 进行中 / 未完成"] + [f"- {x}" for x in h["in_progress"]]
+        if h.get("do_not_revert"):
+            lines += ["", "## 禁止回滚（恢复前先对照）"] + [f"- {x}" for x in h["do_not_revert"]]
         if h["unknowns"]:
             lines += ["", "## 未知 / 待核实"] + [f"- {x}" for x in h["unknowns"]]
         if h["next_steps"]:
@@ -4040,6 +4194,16 @@ def cmd_resume(args):
     conn = connect()
     w = get_row(conn, "work_items", args.work, "工作项")
     profile = getattr(args, "profile", "lean")
+    if getattr(args, "ack", False):
+        h = conn.execute("SELECT * FROM handoffs WHERE work_id=? ORDER BY id DESC LIMIT 1", (w["id"],)).fetchone()
+        if not h:
+            die(f"工作项 {w['id']} 还没有交接包，无法确认接手。")
+        _record_resume_ack(conn, w["id"], h, by=getattr(args, "by", None) or "agent")
+        if h["status"] == "delivered":
+            conn.execute("UPDATE handoffs SET status='acknowledged', updated_at=? WHERE id=?", (now(), h["id"]))
+            log(conn, "handoff.acknowledged", getattr(args, "by", None) or "agent", work_id=w["id"],
+                payload={"handoff": h["id"], "via": "resume --ack"})
+        conn.commit()
     d = build_resume(conn, w, profile=profile)
     conn.commit()
     text = json.dumps(d, ensure_ascii=False, indent=2) if args.format == "json" else render_resume_md(d, profile)
@@ -4049,6 +4213,8 @@ def cmd_resume(args):
         out.write_text(text + "\n", encoding="utf-8")
         print(f"已写入接手入口：{out}（{len(text)} 字符）")
     print(text)
+    if getattr(args, "ack", False):
+        print(f"\n已确认接手工作项 {w['id']}（交接包 {d['resume_ack'].get('handoff_id') or '—'}）；写操作已解除挂起。")
 
 
 def _workspace_snapshot(path: str) -> dict:
@@ -4581,6 +4747,11 @@ def cmd_handoff_fetch(args):
 def cmd_handoff_from(args):
     """v1.14 任务导向一条命令：千问会话 + 本仓库 git → ≤800 字符接手摘要。"""
     return _import_v06("acc_handoff_from").cmd_handoff_from(args)
+
+
+def cmd_handoff_build(args):
+    """v1.15 一条命令落盘：.acc/HANDOFF.md + HANDOFF.json + decisions.jsonl（千问来源）。"""
+    return _import_v06("acc_handoff_from").cmd_handoff_build(args)
 
 
 # --------------------------------------------------------------------------- #
@@ -5142,6 +5313,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--do-not-redo", action="append", default=None, help="不要重复做（可多次）")
     x.add_argument("--constraint", action="append", default=None, help="约束（可多次，v0.7）")
     x.add_argument("--decision", action="append", default=None, help="已做决策（可多次，v0.7）")
+    x.add_argument("--in-progress", action="append", default=None, help="进行中/未完成项（可多次，v1.15）")
+    x.add_argument("--do-not-revert", action="append", default=None, help="禁止回滚/禁止恢复的内容（可多次，v1.15）")
     x.add_argument("--acceptance-check", action="append", default=None,
                    help="验收必须逐条满足的精确条件（可多次；缺省继承工作项的 --acceptance-check）")
     x.add_argument("--file-to-read", action="append", default=None,
@@ -5155,7 +5328,12 @@ def build_parser() -> argparse.ArgumentParser:
     x = ph.add_parser("ack"); x.add_argument("--id", required=True); x.add_argument("--attempt", required=True)
     x.add_argument("--fence", type=int, required=True); x.add_argument("--note", required=True)
     x.set_defaults(func=cmd_handoff_ack)
-    x = ph.add_parser("verify"); x.add_argument("--id", required=True); x.add_argument("--agent", required=True)
+    x = ph.add_parser("verify", help="交接包完整性自检；--id 校验工作项交接包，--repo 校验仓库 .acc 交接包（v1.15）")
+    x.add_argument("--id", default=None, help="工作项交接包 Handoff id（H-id）")
+    x.add_argument("--agent", default=None, help="验收人 Agent id（工作项模式必填）")
+    x.add_argument("--repo", default=None, help="项目目录：只做交接包完整性自检与回滚冲突指标")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.add_argument("--require-complete", action="store_true", help="工作项模式：完整性缺项时拒绝验收")
     x.add_argument("--note", default=""); x.set_defaults(func=cmd_handoff_verify)
     x = ph.add_parser("question", help="记录接手方对交接包的追问次数（v0.7 连续性指标）")
     x.add_argument("--id", required=True); x.add_argument("--note", required=True); x.add_argument("--by", default="agent")
@@ -5201,6 +5379,17 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--full", action="store_true", help="输出完整文本明细（默认 brief）")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_handoff_from)
+    x = ph.add_parser("build", help="v1.15 一条命令落盘 .acc/HANDOFF.md/.json + decisions.jsonl 并输出 ≤800 字摘要（零安装：python -m acc handoff build --repo <path> --source qianwen）")
+    x.add_argument("--repo", default=".", help="目标仓库目录")
+    x.add_argument("--source", default="qianwen", choices=["qianwen", "all"], help="会话来源（默认 qianwen）")
+    x.add_argument("--home", default=None, help="千问 qwen-agent 数据根目录（默认 LOCALAPPDATA 下）")
+    x.add_argument("--session", default=None, help="指定会话 id 或标题片段（可选）")
+    x.add_argument("--since-hours", type=float, default=72, help="回看小时数（默认 72）")
+    x.add_argument("--max-sessions", type=int, default=10, help="最多匹配会话数（默认 10）")
+    x.add_argument("--max-chars", type=int, default=800, help="brief 最大字符数（默认 800）")
+    x.add_argument("--full", action="store_true", help="输出完整文本明细（默认 brief）")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_handoff_build)
 
     # v1.13 运行态轻记忆（runtime note/brief/refresh）
     pr = sub.add_parser("runtime", help="运行态轻记忆（v1.13：运行规则/踩坑/修复/开放问题；零 LLM）").add_subparsers(dest="sub", required=True)
@@ -5246,10 +5435,12 @@ def build_parser() -> argparse.ArgumentParser:
     x = sub.add_parser("inbox", help="查看某 Agent 待处理的交接包"); x.add_argument("--agent", required=True)
     x.set_defaults(func=cmd_inbox)
 
-    x = sub.add_parser("resume", help="接手方精简入口（默认 lean；--profile full 保留完整证据；--write DIR 写入 DIR/.acc/resume.md）")
+    x = sub.add_parser("resume", help="接手方精简入口（默认 lean；先读“已决策/进行中/禁止回滚”三行；--ack 确认后写操作才放行）")
     x.add_argument("--work", required=True); x.add_argument("--format", default="md", choices=["md", "json"])
     x.add_argument("--profile", default="lean", choices=["lean", "full"],
                    help="lean=只给接手 Agent 的最小信息（无操作命令/仓库外绝对路径，默认）；full=兼容旧版完整证据")
+    x.add_argument("--ack", action="store_true", help="确认已阅读交接包（已决策/进行中/禁止回滚）；确认前写操作挂起")
+    x.add_argument("--by", default=None, help="确认者标识（默认 agent；也可写接手 Agent id）")
     x.add_argument("--write", default=None, help="项目目录；写入 <dir>/.acc/resume.md")
     x.set_defaults(func=cmd_resume)
 
@@ -5482,7 +5673,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    rc = args.func(args)
+    if isinstance(rc, int) and rc:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

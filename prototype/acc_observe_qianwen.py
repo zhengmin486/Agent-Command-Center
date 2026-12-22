@@ -577,6 +577,15 @@ def scan_once(conn: sqlite3.Connection, *, home: Path, project_filter: Path | No
         stats["errors"] += 1
         stats["note"] = (stats.get("note", "") + f" 补丁校验失败：{exc}").strip()
 
+    # v1.15：观察层顺带从 user-input 抽取否定型/明确指令，增量写入仓库 .acc/decisions.jsonl。
+    if repo_filter is not None:
+        try:
+            import acc_handoff_from as hfrom
+            added = hfrom.sync_decisions(repo_filter, home=home, since_hours=since_hours)
+            stats["decisions_recorded"] = added
+        except Exception as exc:
+            stats["note"] = (stats.get("note", "") + f" 决策落盘跳过：{exc}").strip()
+
     finished = time.time()
     conn.execute(
         "INSERT INTO observer_scans(observer_id,adapter,started_at,finished_at,duration_ms,sessions_scanned,"

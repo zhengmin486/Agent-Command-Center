@@ -26,7 +26,9 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-SNAPSHOT_VERSION = 2
+import acc_decisions as ad
+
+SNAPSHOT_VERSION = 3
 FINGERPRINT_VERSION = 1
 HANDOFF_REL = ".acc/HANDOFF.md"
 HANDOFF_JSON_REL = ".acc/HANDOFF.json"
@@ -325,6 +327,9 @@ def _parse_session_file(path: Path, agent_label: str, repo: Path) -> dict | None
         return None
     users: list[str] = []
     assistant_texts: list[str] = []
+    user_turns: list[dict] = []
+    assistant_recent: list[str] = []
+    last_role = ""
     files: set[str] = set()
     first_ts = None
     last_ts = None
@@ -361,10 +366,19 @@ def _parse_session_file(path: Path, agent_label: str, repo: Path) -> dict | None
                     q = _clean_user_query(text)
                     if q and q not in users:
                         users.append(q)
+                    if q:
+                        last_role = "user"
+                        ts_ms = int(ts) if isinstance(ts, (int, float)) else 0
+                        if ts_ms and ts_ms < 10_000_000_000:
+                            ts_ms = int(ts_ms * 1000)
+                        tlabel = datetime.fromtimestamp(ts_ms / 1000).astimezone().strftime("%m-%d %H:%M") if ts_ms else ""
+                        user_turns.append({"ts_ms": ts_ms, "time": tlabel, "text": _clip(q, 320)})
                 elif role == "assistant":
                     clean = _strip_ws(text)
                     if clean:
                         assistant_texts.append(clean)
+                        assistant_recent.append(_clip(clean, 700))
+                        last_role = "assistant"
     except Exception:
         return None
 
@@ -405,6 +419,9 @@ def _parse_session_file(path: Path, agent_label: str, repo: Path) -> dict | None
         "files": rel_files[:5],
         "user_turns": len(users),
         "assistant_turns": len(assistant_texts),
+        "user_inputs": user_turns[:80],
+        "assistant_recent": assistant_recent[-5:],
+        "interrupted": last_role == "user",
         "source_path": str(path),
     }
 
@@ -743,6 +760,33 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
     read_first = _read_first(repo)
     verification = _verify_claims(repo, git_list, sessions, memory)
 
+    # v1.15：用户决策 / 进行中 / 禁止回滚（只来自会话 user-input 原文 + 工作区事实）
+    all_turns: list[dict] = []
+    sessions_info: list[dict] = []
+    for s in sessions:
+        src = f"{s.get('agent', 'session')}:{s.get('session', '?')}"
+        for u in s.get("user_inputs") or []:
+            all_turns.append({**u, "source": src})
+        recent_msgs = s.get("assistant_recent") or []
+        next_step = ""
+        for line in reversed("\n".join(recent_msgs[-3:]).splitlines()):
+            line = _strip_ws(line)
+            if line and ad.NEXT_RE.search(line):
+                next_step = _clip(line, 180)
+                break
+        if not next_step and recent_msgs:
+            next_step = _clip(recent_msgs[-1], 180)
+        sessions_info.append({
+            "id": s.get("session"), "interrupted": bool(s.get("interrupted")),
+            "pending_tools": [], "next_step": next_step, "wrote_files": s.get("files") or [],
+        })
+    user_decisions, do_not_revert = ad.extract_from_turns(all_turns)
+    dirty_all = []
+    for g in git_list:
+        dirty_all.extend(g.get("changed_files") or [])
+        dirty_all.extend(g.get("untracked_source") or [])
+    in_progress = ad.detect_in_progress(repo, git_list, sessions_info, do_not_revert, dirty_all)
+
     sources = ["git", "recent-files", "memory", "workbuddy-sessions"]
     if not git_list:
         sources.remove("git")
@@ -769,7 +813,11 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
         repo, since_hours=since_hours, max_sessions=max_sessions,
         workbuddy_home=workbuddy_home, workbuddy_ai_home=workbuddy_ai_home,
     )
-    return {
+    mem_decisions = memory["decisions"]
+    if user_decisions:
+        # 给后续 render/verify 看：字段名与旧 memory decisions 分开
+        pass
+    snap = {
         "version": SNAPSHOT_VERSION,
         "fingerprint_version": FINGERPRINT_VERSION,
         "fingerprint": fp,
@@ -783,7 +831,10 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
         "read_first": read_first,
         "timeline": sessions,
         "memory_files": memory["files"],
-        "decisions": memory["decisions"],
+        "decisions": mem_decisions,
+        "user_decisions": user_decisions,
+        "do_not_revert": do_not_revert,
+        "in_progress": in_progress,
         "next": memory["next"],
         "done_markers": memory["done_markers"],
         "verification": verification,
@@ -793,6 +844,10 @@ def build_snapshot(repo: Path, since_hours: int = 72, max_sessions: int = MAX_SE
         },
         "unknowns": unknowns,
     }
+    snap["completeness"] = ad.completeness_check(snap, repo=repo) if not (repo / ".acc" / "decisions.jsonl").exists() else {
+        **ad.completeness_check(snap, repo=repo),
+    }
+    return snap
 
 
 def render_markdown(snap: dict) -> str:
@@ -912,9 +967,42 @@ def render_markdown(snap: dict) -> str:
         lines.append("- 没有可核对的完成/决策自述；以工作区事实为准。")
     lines.append("")
 
-    lines.append("## 8. 未知与边界")
+    lines.append("## 8. 已决策（用户明确指令，原文引用）")
+    user_decisions = snap.get("user_decisions") or []
+    if user_decisions:
+        for d in user_decisions[:20]:
+            files = f"（涉及：`{'`, `'.join(d['files'][:4])}`）" if d.get("files") else ""
+            lines.append(f"- [{d.get('time') or '时间未知'}] 用户要求：{_clip(d.get('quote') or d.get('text'), 220)}{files}")
+    else:
+        lines.append("- 会话 user-input 中未抽取到明确指令（删/移出/不要/禁止/改为/保留）；请以工作区事实为准。")
+    lines.append("")
+
+    lines.append("## 9. 进行中 / 未完成（规则判定，需核实）")
+    in_progress = snap.get("in_progress") or []
+    if in_progress:
+        for item in in_progress[:12]:
+            lines.append(f"- {_clip(item.get('text', ''), 200)}（依据：{_clip(item.get('evidence', ''), 160)}）")
+    else:
+        lines.append("- 未发现明确进行中/未完成信号（无中断、无未提交不一致、无章节缺号）。")
+    lines.append("")
+
+    lines.append("## 10. 禁止回滚（用户要求删除/移出/不要恢复，动手恢复前先对照）")
+    do_not_revert = snap.get("do_not_revert") or []
+    if do_not_revert:
+        for d in do_not_revert[:20]:
+            terms = f"｜关键词：{'、'.join(d.get('terms') or [])}" if d.get("terms") else ""
+            lines.append(f"- [{d.get('time') or '时间未知'}] 禁止恢复：{_clip(d.get('quote') or d.get('text'), 220)}{terms}")
+    else:
+        lines.append("- 用户未明确提出“删除/移出/不要恢复”类要求。")
+    lines.append("")
+
+    lines.append("## 11. 未知与边界")
     for u in snap.get("unknowns") or []:
         lines.append(f"- {u}")
+    comp = snap.get("completeness") or {}
+    if comp:
+        lines.append(f"- 完整性自检：{comp.get('status', '?')}；回滚冲突 {comp.get('rollback_conflict_count', 0)} 处"
+                     f"（回滚冲突率 {comp.get('rollback_conflict_rate', 0.0)}）")
     lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -922,15 +1010,18 @@ def render_markdown(snap: dict) -> str:
 SECTION_ALIASES = {
     "read-first": ("先看这些",), "reads": ("先看这些",), "read": ("先看这些",),
     "timeline": ("最近在做什么",), "what": ("最近在做什么",),
-    "decisions": ("为什么这样做",), "why": ("为什么这样做",), "decision": ("为什么这样做",),
+    "decisions": ("已决策",), "user-decisions": ("已决策",), "decision": ("已决策",),
+    "why": ("为什么这样做",),
+    "in-progress": ("进行中",), "progress": ("进行中",),
+    "do-not-revert": ("禁止回滚",), "revert": ("禁止回滚",), "dnr": ("禁止回滚",),
     "workspace": ("工作区事实",), "git": ("工作区事实",),
     "next": ("下一步",), "open": ("下一步",),
     "do-not-redo": ("不要重复做",), "done": ("不要重复做",),
     "verification": ("记忆校验",), "verify": ("记忆校验",),
     "unknowns": ("未知与边界",), "boundary": ("未知与边界",),
 }
-FETCH_SECTIONS = ("read-first", "timeline", "decisions", "workspace", "next",
-                  "do-not-redo", "verification", "unknowns")
+FETCH_SECTIONS = ("read-first", "timeline", "decisions", "in-progress", "do-not-revert",
+                  "workspace", "next", "do-not-redo", "verification", "unknowns")
 
 
 def _join_fit(lines: list[str], limit: int) -> str:
@@ -951,10 +1042,11 @@ def _join_fit(lines: list[str], limit: int) -> str:
 def render_l0(snap: dict, max_chars: int = 1100) -> str:
     """L0 索引：几百 token 的落地入口（默认交接读取层）。"""
     lines = [f"# ACC L0 交接索引 · {snap.get('repo_name') or 'project'}",
-             f"> 生成：{snap.get('generated_at_display')}｜零 LLM｜默认只读本层；细节 `acc handoff fetch <section> --repo .`",
+             f"> 生成：{snap.get('generated_at_display')}｜零 LLM｜细节 `acc handoff fetch <section> --repo .`",
              ""]
-    timeline = snap.get("timeline") or []
+    lines += [f"- {x}" for x in ad.preflight_lines(snap, max_items=1)]
     lines.append("## 最近在做什么")
+    timeline = snap.get("timeline") or []
     if timeline:
         s = timeline[0]
         who = "WorkBuddy AI" if s.get("agent") == "workbuddy-ai" else (s.get("agent") or "会话")
@@ -993,6 +1085,7 @@ def render_l1(snap: dict, max_chars: int = 3000) -> str:
     lines = [f"# ACC L1 交接摘要 · {snap.get('repo_name') or 'project'}",
              f"> 生成：{snap.get('generated_at_display')}｜零 LLM｜完整证据按需 `acc handoff fetch <section> --repo .` / `l2`",
              ""]
+    lines += [f"- {x}" for x in ad.preflight_lines(snap, max_items=2)]
     lines.append("## 最近会话")
     timeline = snap.get("timeline") or []
     if timeline:
@@ -1035,14 +1128,14 @@ def render_resume(snap: dict, fmt: str = "prompt", max_chars: int | None = 6000,
         return json.dumps(snap, ensure_ascii=False, indent=2)
     prof = (profile or "full").lower()
     if prof in ("l0", "lean", "index"):
-        body = render_l0(snap, max_chars=max_chars or 1200)
+        body = render_l0(snap, max_chars=max_chars or 1400)
         header = (
             f"你正在接手项目 `{snap.get('repo')}`。这是 L0 交接索引（ACC 自动生成于 "
             f"{snap.get('generated_at_display')}，零 LLM 本地汇总）；只读本层，细节按需 "
-            f"`acc handoff fetch <section> --repo .` 拉取，不要每轮携带全量交接包。\n\n---\n\n"
+            f"`acc handoff fetch <section> --repo .` 拉取；动手前先对照“已决策/进行中/禁止回滚”，不要每轮携带全量交接包。\n\n---\n\n"
         )
     elif prof == "l1":
-        body = render_l1(snap, max_chars=max_chars or 3000)
+        body = render_l1(snap, max_chars=max_chars or 3300)
         header = (
             f"你正在接手项目 `{snap.get('repo')}`。这是 L1 关键摘要（ACC 自动生成于 "
             f"{snap.get('generated_at_display')}，零 LLM 本地汇总）；完整证据按需 `acc handoff fetch l2`。\n\n---\n\n"
@@ -1052,9 +1145,9 @@ def render_resume(snap: dict, fmt: str = "prompt", max_chars: int | None = 6000,
         header = (
             f"你正在接手项目 `{snap.get('repo')}`。先读 `.acc/HANDOFF.md`（ACC 自动生成于 "
             f"{snap.get('generated_at_display')}，零 LLM 本地汇总）。\n"
-            "请先核对“工作区事实”，不要重复已完成事项；缺少证据的地方明确说明。\n\n---\n\n"
+            "请先核对“已决策/进行中/禁止回滚”与“工作区事实”，不要重复已完成事项；缺少证据的地方明确说明。\n\n---\n\n"
         )
-    max_chars = int(max_chars or (1300 if prof in ("l0", "lean", "index") else 3300 if prof == "l1" else 6000))
+    max_chars = int(max_chars or (1400 if prof in ("l0", "lean", "index") else 3300 if prof == "l1" else 6000))
     limit = max(1000, max_chars - len(header))
     if len(body) > limit:
         body = body[: max(0, limit - 30)].rstrip() + "\n…（已截断，完整内容见 .acc/HANDOFF.md）\n"
@@ -1121,6 +1214,11 @@ def write_snapshot(repo: Path, snap: dict, agents_md: bool = True) -> dict:
     json_path = acc_dir / "HANDOFF.json"
     md_path.write_text(md, encoding="utf-8")
     json_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        ad.merge_decisions_jsonl(repo, snap.get("user_decisions") or [], snap.get("do_not_revert") or [])
+        ad.write_rollback_metric(repo)
+    except Exception:
+        pass
     agents_updated = ensure_agents_block(repo, snap) if agents_md else False
     digest = hashlib_sha256(md)
     return {
