@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.18"
+ACC_VERSION = "1.19"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -634,6 +634,51 @@ CREATE TABLE IF NOT EXISTS remote_audit (
   ok INTEGER,
   detail TEXT
 );
+-- v1.19 作用域授权：按 agent + action + workspace/path + 次数/花费/过期约束，可被审批与 control 复用
+CREATE TABLE IF NOT EXISTS consent_grants (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,                  -- 具体 Agent 或 '*'
+  action TEXT NOT NULL,                    -- 支持 fnmatch：control.* / approval.* / '*'
+  workspace TEXT DEFAULT '*',              -- 授权工作区根；'*' 表示不限
+  allowed_paths TEXT,                      -- JSON 数组；空表示不限制
+  denied_paths TEXT,                       -- JSON 数组；优先于 allowed_paths
+  max_runs INTEGER,                        -- NULL = 不限
+  used_runs INTEGER DEFAULT 0,
+  max_spend_usd REAL,                      -- NULL = 不限
+  spent_usd REAL DEFAULT 0,
+  status TEXT DEFAULT 'active',            -- active / revoked / expired
+  expires_at TEXT,
+  reason TEXT,
+  created_by TEXT DEFAULT 'user',
+  created_at TEXT,
+  last_used_at TEXT,
+  revoked_at TEXT,
+  revoked_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_consent_grants_agent ON consent_grants(agent_id, action, status);
+
+-- v1.19 持久控制任务队列：幂等 key + lease + queued/claimed/processed/failed/cancelled 回执
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  idempotency_key TEXT,
+  agent_id TEXT,
+  kind TEXT NOT NULL DEFAULT 'control.send',
+  payload TEXT NOT NULL,
+  state TEXT DEFAULT 'queued',             -- queued / claimed / processed / failed / cancelled
+  attempts INTEGER DEFAULT 0,
+  max_attempts INTEGER DEFAULT 3,
+  lease_owner TEXT,
+  lease_expires_at TEXT,
+  result TEXT,
+  error TEXT,
+  work_id TEXT,
+  created_at TEXT,
+  claimed_at TEXT,
+  finished_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idem ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, created_at);
+
 CREATE TABLE IF NOT EXISTS id_counters (
   table_name TEXT PRIMARY KEY,
   value INTEGER NOT NULL DEFAULT 0
@@ -1929,7 +1974,47 @@ def cmd_approval_request(args):
     fp = args.fingerprint or approval_fingerprint(
         w["id"], attempt_id, ag["id"], args.action, args.scope, args.risk, expires_at, payload
     )
+    auto_grant = None
+    if getattr(args, "auto_grant", False):
+        try:
+            gmod = _import_v06("acc_grants")
+            gws = gmod.guess_workspace(raw_payload, args.scope)
+            cres = gmod.check_grant(conn, ag["id"], args.action, workspace=gws,
+                                    path=gws, consume=True)
+        except Exception as e:
+            cres = {"allowed": False, "reason": f"grant_check_error:{e}"}
+        if cres.get("allowed"):
+            auto_grant = cres
     apid = next_id(conn, "approvals", "AP")
+    if auto_grant:
+        g = auto_grant["grant"]
+        by = f"grant:{g['id']}"
+        conn.execute(
+            "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, payload, risk, fingerprint,"
+            " status, expires_at, note, requested_by, created_at, decided_by, decided_at, decision_note,"
+            " proof_type, proof_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (apid, w["id"], attempt_id, ag["id"], args.action, args.scope, payload, args.risk, fp,
+             "approved", expires_at, args.note, requested_by, now(), by, now(),
+             f"auto-granted by {g['id']}", "scoped_grant", g["id"]),
+        )
+        log(conn, "approval.requested", requested_by, work_id=w["id"], attempt_id=attempt_id, agent_id=ag["id"],
+            payload={"approval": apid, "action": args.action, "scope": args.scope, "risk": args.risk,
+                     "fingerprint": fp, "expires_at": expires_at, "note": args.note,
+                     "payload": payload, "auto_grant": g["id"]})
+        log(conn, "approval.approved", by, work_id=w["id"], attempt_id=attempt_id, agent_id=ag["id"],
+            payload={"approval": apid, "decision": "approve", "fingerprint": fp, "via": "grant",
+                     "proof_type": "scoped_grant", "proof_ref": g["id"], "grant_id": g["id"],
+                     "remaining_runs": g.get("remaining_runs"),
+                     "remaining_spend_usd": g.get("remaining_spend_usd")})
+        conn.commit()
+        print(f"已提交审批 {apid}：{ag['id']} 请求 [{args.risk}] {args.action}（scope={args.scope}）")
+        print(f"  已由作用域授权 {g['id']} 自动批准（命中 {g['action']} @ {g['workspace']}）；已扣减 1 次")
+        if g.get("remaining_runs") is not None:
+            print(f"  剩余次数：{g['remaining_runs']}")
+        if g.get("remaining_spend_usd") is not None:
+            print(f"  剩余额度：{g['remaining_spend_usd']}")
+        print(f"  fingerprint={fp}；approval 状态=approved")
+        return
     conn.execute(
         "INSERT INTO approvals(id, work_id, attempt_id, agent_id, action, scope, payload, risk, fingerprint,"
         " status, expires_at, note, requested_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -5084,6 +5169,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--risk", default="medium", choices=list(APPROVAL_RISK))
     x.add_argument("--expires-at", default=None); x.add_argument("--fingerprint", default=None)
     x.add_argument("--note", default="")
+    x.add_argument("--auto-grant", action="store_true",
+                   help="v1.19：若存在匹配的 active grant（agent/action/workspace/次数/花费/过期），直接批准并扣减一次")
     x.set_defaults(func=cmd_approval_request)
     x = pap.add_parser("list"); x.add_argument("--work", default=None)
     x.add_argument("--status", default=None, choices=list(APPROVAL_STATUS) + ["all"])
@@ -5665,6 +5752,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # v1.7 本地环境补丁账本：Agent 宿主补丁登记 + 升级/覆盖后失效校验
     _import_v06("acc_patch").add_parser(sub)
+    # v1.19 控制面可靠性：作用域授权 / 持久任务队列 / 脱敏 checkpoint
+    _import_v06("acc_grants").add_parser(sub)
+    _import_v06("acc_jobs").add_parser(sub)
+    _import_v06("acc_checkpoint").add_parser(sub)
 
     x = sub.add_parser("status", help="总览或单个工作项详情"); x.add_argument("--work", default=None); x.set_defaults(func=cmd_status)
     return p

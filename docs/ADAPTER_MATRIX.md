@@ -174,3 +174,17 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 - `_find_session_id` 现在同时扫描 stdout 中的 JSONL 事件和最终结果，覆盖 TRAE `exec --json`、Qwen 会话字段等；`acc continue` 的 control 模式兼容独立可执行文件入口。
 - 测试：`prototype/test_acc_v18_external_cli.py` 14 例通过（发现/回退、四类 argv、JSONL 会话 ID、登录/权益门禁、live verify、`--cli` 矩阵）；相关回归 48 例通过。
 - 真实本机（Sora）当前未安装 `qwen` / `doubao` / `traecli`，矩阵仍显示 workbuddy/workbuddy-ai/zcode 内置脚本可发现，qianwen/doubao/trae 为 none/unsupported；实机 live 证据需安装并登录对应 CLI 后再补。
+
+## v1.19 控制面可靠性层（2026-12-23，合成 fixture 验证）
+
+在 v1.18 的“官方独立 CLI 优先”之上，补三类可核验控制面对象；它们不改变已有 adapter 能力声明，只改变调用前后的授权/排队/交接方式：
+
+| 能力 | 入口 | 存储 | 关键语义 |
+| --- | --- | --- | --- |
+| 作用域授权 | `acc grant add/list/show/check/revoke`；`approval request --auto-grant`；`control send --auto-grant` | `consent_grants`（`GR-n`） | agent(+`*`) × action(fnmatch) × workspace × allow/deny paths × max_runs × max_spend_usd × expires_at；`check --consume` 单 UPDATE 原子扣减；命中审批写 `proof_type=scoped_grant`，未命中回退 pending |
+| 持久任务队列 | `acc job submit/list/show/claim/ack/heartbeat/retry/cancel/run`；`control send --enqueue --idempotency-key` | `jobs`（`JOB-n`） | 唯一幂等 key；`claim` 以 `BEGIN IMMEDIATE` 领取 queued 或 lease 过期项；attempts 达上限标 failed(`lease_expired`)；ack 校验 lease_owner；`job run` 执行 `control.send` |
+| 脱敏 checkpoint | `acc checkpoint build/show` | `.acc/CHECKPOINT.md` / `.acc/checkpoint.json` | 零 LLM；硬字符上限（默认 800）；下一步/已决策/进行中/禁止回滚/压力/阻塞；Bearer、`sk-*`、GitHub token、`token=/api_key=` 脱敏；近 24h 用量未知保持 null |
+
+- 设计来源：coding-fleet（回执/幂等/decision gate）、AgenticHub（consent gate + audit）、hcp（会话尾 checkpoint + 压力/脱敏）、Concord（工作项决策随行）、acpx/harnessmux（lease/owner 与事件模型）。均为机制借鉴、独立实现，不复制源码。
+- 边界：`grant` 是个人工具的约束层，不替代高风险审批的 user 身份校验；`job run` 目前只内置 `control.send`，其他 kind 显式 failed 交由外部 worker；checkpoint 只读取本地可见证据，不读取外部云端会话。
+- 验证：`prototype/test_acc_v19_control_plane.py` 8 例通过；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 66 例通过。

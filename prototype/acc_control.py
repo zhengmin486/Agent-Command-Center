@@ -792,6 +792,30 @@ def cmd_control_plan(args) -> None:
 
 def cmd_control_send(args) -> None:
     conn = kernel.connect()
+    if getattr(args, "enqueue", False):
+        job_mod = __import__("acc_jobs")
+        payload = {
+            "agent": args.agent, "prompt": args.prompt, "cwd": args.cwd, "timeout": args.timeout,
+            "resume": args.resume, "session_id": args.session_id,
+            "continue_latest": bool(args.continue_latest), "permission_mode": args.permission_mode,
+            "surface": args.surface, "install_dir": args.install_dir, "cli": args.cli,
+            "dry_run": bool(args.dry_run), "session": args.session,
+        }
+        job = job_mod.submit_job(conn, args.agent, "control.send", payload,
+                                 key=getattr(args, "idempotency_key", None))
+        if args.format == "json":
+            print(json.dumps(job, ensure_ascii=False, indent=2))
+        else:
+            suffix = "（幂等命中，未重复创建）" if job.get("deduplicated") else ""
+            print(f"已入队 {job['id']} [{job['state']}] control.send → {args.agent}{suffix}")
+        raise SystemExit(0)
+    if getattr(args, "auto_grant", False):
+        grants = __import__("acc_grants")
+        ws = args.cwd or os.getcwd()
+        cres = grants.check_grant(conn, args.agent, "control.send", workspace=ws, path=ws, consume=True)
+        if not cres.get("allowed"):
+            kernel.die("control send 未通过作用域授权校验：" + str(cres.get("reason"))
+                       + "（先运行 acc grant add 或去掉 --auto-grant）")
     channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn,
                               cli_path=getattr(args, "cli", None))
     result = run_headless(channel, prompt=args.prompt, timeout=args.timeout, cwd=args.cwd,
@@ -1383,6 +1407,11 @@ def add_parser(sub) -> None:
     x.add_argument("--cli", default=None, help="显式指定官方独立 CLI 路径")
     x.add_argument("--timeout", type=float, default=300.0)
     x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--enqueue", action="store_true",
+                   help="v1.19：不执行，写入持久 job 队列（配 --idempotency-key 幂等；用 acc job run 执行）")
+    x.add_argument("--idempotency-key", default=None, help="v1.19：入队幂等 key")
+    x.add_argument("--auto-grant", action="store_true",
+                   help="v1.19：执行前按作用域授权校验并扣减一次")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_control_send)
 

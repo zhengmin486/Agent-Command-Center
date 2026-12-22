@@ -489,6 +489,16 @@
 - 边界：ACC 不代用户安装/登录 CLI；CLI 凭据可能与桌面端不共享；豆包 `-p` 无官方 JSON 事件流，ACC 只按退出码与 stdout 解析，不伪造结构化状态；本次仅做合成 fixture 验证（本机未装 `qwen`/`doubao`/`traecli`，未做真实 live 调用）。
 - 验证：新增 `prototype/test_acc_v18_external_cli.py` 14 例通过；`test_acc_control.py`、`test_acc_v15_control_verify.py`、`test_acc_v16_continue.py`、`test_acc_v17_agent_dispatch.py` 合计 48 例通过；Sora 临时库真实 `control matrix --format json` 返回 workbuddy/workbuddy-ai/zcode 内置脚本可发现，qianwen/doubao/trae 为 none/unsupported。
 
+### DEC-052：控制面可靠性三件套——作用域授权、持久任务回执、脱敏 checkpoint（v1.19）
+- 状态：Accepted（2026-12-23，用户“开搬开抄来批大的进化，个人工具先不用管什么授权”）
+- 背景：调研到的同层开源项目（coding-fleet、AgenticHub、hcp、Concord、acpx/harnessmux、OpenRig）都把可靠性放在三处：可复用且受限的 consent grant、带幂等与 lease 的任务回执、从会话尾部自动生成且脱敏的 handoff checkpoint。ACC 已有一次性审批与 durable event，但缺少这三层；本次按机制借鉴、独立实现，不整仓照搬。
+- 决定：
+  1. **作用域授权**：新增 `consent_grants` 表与 `acc grant add/list/show/check/revoke`。授权维度为 `agent_id`（含 `*`）、`action`（fnmatch，如 `control.*`）、`workspace`、`allowed_paths`/`denied_paths`、`max_runs`、`max_spend_usd`、`expires_at`；过期惰性置为 expired，`check --consume` 在单条 UPDATE 的 WHERE 中同时校验 status/次数/花费，避免并发超扣。`approval request --auto-grant` 命中时直接写入 approved（`decided_by=grant:<id>`、`proof_type=scoped_grant`、`proof_ref=<grant id>`）并扣减一次；未命中保持 pending。`control send --auto-grant` 执行前强制校验。
+  2. **持久任务队列**：新增 `jobs` 表与 `acc job submit/list/show/claim/ack/heartbeat/retry/cancel/run`。`idempotency_key` 唯一索引保证重复提交返回同一 job（`deduplicated=true`）；`claim` 用 `BEGIN IMMEDIATE` 原子领取 queued 或 lease 过期的 claimed，attempts 达到 max_attempts 时标记 failed(`lease_expired`)；`ack` 只能结束 claimed 且校验 lease_owner。`control send --enqueue --idempotency-key` 把一次 headless 调用写成 `control.send` job；`job run [ID]` 直接领取并执行，成功 processed、失败 failed（结果/错误落库）。
+  3. **脱敏 checkpoint**：新增 `acc checkpoint build/show`，从 handoff snapshot + `.acc/decisions.jsonl` + 最近 24h `host_usage` 生成硬字符上限（默认 800）的 `.acc/CHECKPOINT.md` / `.acc/checkpoint.json`，固定包含下一步/已决策/进行中/禁止回滚/压力/阻塞；输出前对 Bearer、`sk-*`、GitHub token、`token=/api_key=` 等脱敏；压力指标含未提交文件、中断会话、文档缺号/禁止内容残留、近 24h tokens/花费；未知用量保持 null，不用 0 冒充。
+- 边界：本次不引入外部依赖、不搬 AGPL/私有代码；grant 是本地个人工具的约束层，不替代 ACC 原有高风险审批的 user 身份规则；`control.send` job 的 `permission_mode` 等参数只透传，不代用户登录/改宿主配置；`job run` 目前只内置执行 `control.send`，其他 kind 明确标 failed 交由外部 worker 处理。
+- 验证：新增 `prototype/test_acc_v19_control_plane.py` 8 例通过（grant 路径/花费/过期/撤销、approval auto-grant、job 幂等/lease 重领/attempts/ack、control enqueue + job run、checkpoint 脱敏/上限/压力、脱敏正则）；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 66 例通过。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
