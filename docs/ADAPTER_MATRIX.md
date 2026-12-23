@@ -201,3 +201,20 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 - 设计来源：Concord 的 claim / overlap / expected_version 思路，按 ACC 现有 SQLite + CLI 结构独立实现；未复制源码，也未搬入 transfer_work 等跨 harness 协议。
 - 边界：claim 目前是协调占位而非权限门禁；`attempt start` 不强制要求先 claim，保持旧调用兼容；未新增独立 ownership history 表，历史由 `work_claims` 的 released/expired 行承载。
 - 验证：`prototype/test_acc_v20_claims.py` 9 例通过；`test_acc_v19_control_plane`、`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 75 例通过。
+
+## v1.21 ACP 客户端通道（2026-12-24，真实调用验证）
+
+v1.2/v1.18 的 control 层只会跑一次性 `-p`，拿不到工具循环，实战里改不了文件、跑不了命令。v1.21 补的是“协议层”，把外部 Agent 的执行能力接进 ACC，同时保留 ACC 不产出代码的边界。
+
+| 能力 | 入口 | 存储 | 关键语义 |
+| --- | --- | --- | --- |
+| ACP 握手 | `acc control acp --agent X --prompt P [--cwd D]` | `events`（`control.acp_turn_*`） | initialize → session/new → session/prompt；拿 sessionId、stopReason、事件流 |
+| 权限应答 | `--allow read,search,edit,execute` | 同上（payload.permissions） | `session/request_permission` 由 ACC 按工具类别白名单应答；默认只读；`terminal/create` 二次校验 execute |
+| 终端托管 | ACP `terminal/*` | 同上（payload.tools） | create/wait_for_exit/output/kill/release；输出截断 30k；Windows 下由 Agent 侧决定 PowerShell 还是 bash |
+| 文件读写 | ACP `fs/read_text_file` / `fs/write_text_file` | 工作目录内 | 相对路径按会话 cwd 解析，自动建父目录 |
+| 会话恢复 | `--resume-session <acp sessionId>` | — | 走 `session/load`，能力仍标 unknown 待端到端验证 |
+
+- Agent 侧规格变更：`workbuddy-ai` 从“内置 codebuddy 脚本”改为优先外部 `workbuddy` CLI（`--site workbuddy-ai`），撤掉外部路径上的 `CODEBUDDY_*` 环境变量；`plan_command` 优先用 `channel["flags"]`，两种入口可各自有 argv 形状。
+- 为什么不用桌面端：WorkBuddy AI 国际版 WBIPC 的 `http.fetch` 只允许 `content-type`/`accept`，官方对话头（`X-Product: SaaS`、`X-IDE-Type`、`X-Private-Data`、`X-Agent-Intent` 等）由 `VlmProxy` 注入，第三方通道一律 `400 / code 11128`。因此改走浏览器 OAuth + 直连 `www.workbuddy.ai` 的社区 `workbuddy-cli`（无需安装国际版桌面 App）。
+- 边界：只支持文本 prompt；权限是类别白名单，未接 `consent_grants` 作用域；`jobs` 未内置 `control.acp` kind；ACP 客户端方法只实现 fs + terminal，未实现 `session/list` 等扩展。
+- 验证：`prototype/test_acc_v21_acp.py` 8 例；与 `test_acc_v18_external_cli`、`test_acc_v15_control_verify` 合计 30 例通过。真实调用两轮：只读轮 2.1s（`read_file` 一次，回 `workbuddy-ai-direct-ok`）；写入+执行轮 2.8s（`write_file` 写 `fizzbuzz.py` + `bash python fizzbuzz.py`，回贴 1–15 FizzBuzz 输出）。

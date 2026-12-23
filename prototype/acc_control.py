@@ -78,6 +78,30 @@ CHANNEL_SPECS: dict[str, dict] = {
             "permission_mode": ["--permission-mode"], "acp_probe": ["--acp"],
             "session_cli": ["ps", "logs", "attach", "kill", "respawn", "daemon"],
         },
+        "external_cli": {
+            # 国际版桌面端走 WBIPC 会被渠道校验挡（400/11128），内置 codebuddy 又要求企业权益；
+            # 社区 workbuddy-cli 用浏览器 OAuth 直连 www.workbuddy.ai，不需要装国际版桌面 App。
+            "commands": ["workbuddy"],
+            "transport": "cli-headless",
+            "version_args": ["--version"],
+            "gate": ("登录：workbuddy login --site workbuddy-ai（浏览器授权一次，"
+                     "凭据存 ~/.workbuddy-cli/auth.workbuddy-ai.json）"),
+            "acp": ["acp"],
+            "acp_prefix": ["--site", "workbuddy-ai"],
+            "flags": {
+                "prefix_args": ["--site", "workbuddy-ai"],
+                "prompt_flag": "-p", "prompt_mode": "positional",
+                "prompt_extra": ["--json"],
+                "resume": ["--resume"], "session_id": ["--session-id"],
+            },
+            "caps": {
+                "start": ("unknown", "等 acc control acp 实测首轮后再声明 supported"),
+                "resume": ("unknown", "--session-id/--resume 在包内有实现，未端到端验证"),
+                "cancel": ("supported", "ACC 自己 spawn 的子进程拥有 PID，可 taskkill /T /F"),
+                "read_status": ("supported", "子进程退出码 + --json 结构化结果；ACP 侧另有事件流"),
+                "send_message": ("unknown", "ACP session/prompt 需实测"),
+            },
+        },
         "gate": "登录：需一次性 codebuddy login（浏览器授权）",
         "caps": {
             "start": ("unknown", "CLI 可启动，-p 被 Authentication required 挡住"),
@@ -415,6 +439,15 @@ def resolve_channel(agent_id: str, *, install_dir: str | None = None,
         channel["entry_kind"] = "external-cli"
         channel["executable"] = exe
         channel["install_root"] = str(Path(exe).parent)
+        # 独立 CLI 自带凭据体系，桌面内置 codebuddy 的两个环境变量必须撤掉
+        for key in ("CODEBUDDY_AUTH_FILE_PATH", "CODEBUDDY_DISABLE_SENSITIVE_PROTECTION",
+                    "CODEBUDDY_FORCE_LITE_WB_BUNDLE"):
+            channel["env"].pop(key, None)
+        if ext.get("flags"):
+            channel["flags"] = dict(ext["flags"])
+        if ext.get("acp"):
+            channel["acp_argv"] = [exe, *[str(a) for a in ext["acp"]],
+                                   *[str(a) for a in (ext.get("acp_prefix") or [])]]
         channel["env"].update({k: str(v) for k, v in (ext.get("env") or {}).items()})
         channel["gate"] = ext.get("gate") or sp.get("gate", "")
         if probe:
@@ -562,7 +595,7 @@ def plan_command(channel: dict, *, prompt: str, resume: str | None = None,
     prefix_args 用于子命令型 CLI（如 `traecli exec --json ...`）。
     """
     sp = spec(channel["agent_id"])
-    flags = sp.get("flags") or {}
+    flags = channel.get("flags") or sp.get("flags") or {}
     if channel.get("transport") == "none":
         raise ValueError(f"{channel['agent_id']} 没有可用的无头控制入口：{sp.get('reason')}")
     try:
@@ -852,6 +885,142 @@ def _record_turn(conn: sqlite3.Connection, channel: dict, result: dict, *, sessi
          json.dumps(payload, ensure_ascii=False), key),
     )
     conn.commit()
+
+
+# ---------------------------------------------------------------- ACP 通道
+def acp_argv(channel: dict) -> list[str]:
+    """ACP 入口 argv：独立 CLI 用规格里的 acp 子命令，内置脚本用 --acp。"""
+    if channel.get("acp_argv"):
+        return list(channel["acp_argv"])
+    sp = spec(channel["agent_id"])
+    flags = channel.get("flags") or sp.get("flags") or {}
+    acp_flag = flags.get("acp") or (["--acp"] if sp.get("script_rel") else None)
+    if not acp_flag:
+        raise ValueError(f"{channel['agent_id']} 没有 ACP 入口（规格里既无 acp_argv 也无 acp 标志）")
+    return _entry_argv(channel, acp_flag)
+
+
+def parse_allow(text: str | None) -> tuple[str, ...]:
+    acp_mod = __import__("acc_acp")
+    if not text:
+        return tuple(acp_mod.DEFAULT_ALLOW)
+    items = tuple(x.strip().lower() for x in str(text).split(",") if x.strip())
+    unknown = [x for x in items if x not in acp_mod.ALLOWABLE]
+    if unknown:
+        raise ValueError(f"未知工具类别：{unknown}（可选 {list(acp_mod.ALLOWABLE)}）")
+    return items
+
+
+def run_acp(channel: dict, *, prompt: str, cwd: str | None = None, model: str | None = None,
+            timeout: float = 600.0, allow: tuple[str, ...] | None = None,
+            resume_session: str | None = None, dry_run: bool = False,
+            event_log: str | None = None, **kwargs) -> dict:
+    """让外部 Agent 通过 ACP 跑一轮带工具的任务（改文件/跑命令受 allow 约束）。"""
+    acp_mod = __import__("acc_acp")
+    argv = acp_argv(channel)
+    result = {"agent_id": channel["agent_id"], "transport": "acp", "argv": argv,
+              "cwd": cwd, "allow": list(allow or acp_mod.DEFAULT_ALLOW), "dry_run": dry_run,
+              "ok": False, "failure_reason": None, "detail": None, "text": "",
+              "thought": "", "tools": [], "permissions": [], "stop_reason": None,
+              "session_id": resume_session, "events": [], "duration_ms": 0}
+    if dry_run:
+        return result
+    def _log(event: dict) -> None:
+        if not event_log:
+            return
+        try:
+            with open(event_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+    out = acp_mod.run_turn(
+        argv, prompt, cwd=cwd, model=model, timeout=timeout,
+        allow=tuple(allow or acp_mod.DEFAULT_ALLOW), env=channel.get("env") or {},
+        session_id=resume_session, resume=bool(resume_session), on_event=_log,
+    )
+    for key in ("ok", "failure_reason", "detail", "text", "thought", "tools",
+                "permissions", "stop_reason", "session_id", "events", "duration_ms"):
+        result[key] = out.get(key)
+    result["agent_info"] = out.get("agent_info") or {}
+    return result
+
+
+def cmd_control_acp(args) -> None:
+    conn = kernel.connect()
+    try:
+        allow = parse_allow(args.allow)
+    except ValueError as exc:
+        kernel.die(str(exc))
+    channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn,
+                              cli_path=getattr(args, "cli", None))
+    if not args.dry_run and not channel.get("executable") and not channel.get("script"):
+        kernel.die(f"{args.agent} 没有可用的 ACP 入口：{channel.get('probe_error') or channel.get('reason')}")
+    result = run_acp(channel, prompt=args.prompt, cwd=args.cwd, model=args.model,
+                     timeout=args.timeout, allow=allow, resume_session=args.resume_session,
+                     dry_run=args.dry_run, event_log=args.event_log)
+    if not args.dry_run:
+        _record_acp_turn(conn, channel, result, session=args.session)
+        if result["ok"]:
+            _record_acp_caps(conn, channel, result)
+    if args.format == "json":
+        payload = dict(result)
+        if not args.events:
+            payload.pop("events", None)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        status = "OK" if result["ok"] else f"失败({result['failure_reason']})"
+        print(f"{args.agent} -> ACP {status}  {result['duration_ms']}ms  session={result['session_id']}")
+        print(f"  argv: {' '.join(result['argv'])}")
+        print(f"  allow: {','.join(result['allow'])}")
+        if result["detail"]:
+            print(f"  detail: {result['detail']}")
+        if result["tools"]:
+            print("  工具调用:")
+            for tool in result["tools"]:
+                print(f"    - {tool.get('title') or tool.get('id')} [{tool.get('status')}]")
+        if result["permissions"]:
+            denied = [p for p in result["permissions"] if not p.get("allowed")]
+            print(f"  授权决定 {len(result['permissions'])} 次，拒绝 {len(denied)} 次")
+        if result["text"]:
+            print("  回复:")
+            print("    " + result["text"].replace("\n", "\n    ")[:2000])
+    raise SystemExit(0 if result["ok"] or args.dry_run else 1)
+
+
+def _record_acp_turn(conn: sqlite3.Connection, channel: dict, result: dict,
+                     *, session: str | None = None) -> None:
+    payload = {
+        "agent_id": channel["agent_id"], "transport": "acp", "ok": result["ok"],
+        "failure_reason": result["failure_reason"], "detail": result["detail"],
+        "duration_ms": result["duration_ms"], "argv": result["argv"],
+        "allow": result["allow"], "session_id": result["session_id"],
+        "stop_reason": result["stop_reason"], "tools": result["tools"],
+        "permissions": result["permissions"], "cwd": result.get("cwd"),
+        "reply_excerpt": (result["text"] or "")[:1000],
+    }
+    key = f"acp:{channel['agent_id']}:{result['session_id'] or '-'}:{int(time.time() * 1000)}"
+    conn.execute(
+        "INSERT OR IGNORE INTO events(ts,type,work_id,attempt_id,agent_id,actor,payload,dedupe_key)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (kernel.now(), "control.acp_turn_completed" if result["ok"] else "control.acp_turn_failed",
+         None, None, channel["agent_id"], "acp_client",
+         json.dumps(payload, ensure_ascii=False), key),
+    )
+    conn.commit()
+
+
+def _record_acp_caps(conn: sqlite3.Connection, channel: dict, result: dict) -> None:
+    """ACP 实测通过后，把有证据的能力写成 supported（不猜）。"""
+    sid = result["session_id"]
+    text_events = sum(1 for e in result["events"] if e.get("kind") == "agent_message_chunk")
+    channel["caps"] = dict(channel.get("caps") or {})
+    channel["caps"]["start"] = ("supported", f"ACP session/new 返回 sessionId={sid}")
+    channel["caps"]["send_message"] = (
+        "supported", f"ACP session/prompt → stopReason={result['stop_reason']}，"
+                     f"文本事件 {text_events} 条，工具调用 {len(result['tools'])} 次")
+    channel["caps"]["read_status"] = (
+        "supported", "ACP 事件流（session/update）+ 退出码；每次运行落 events 表供审计")
+    record_capabilities(conn, channel, verified_by="acc control acp")
 
 
 def cmd_control_cancel(args) -> None:
@@ -1414,6 +1583,27 @@ def add_parser(sub) -> None:
                    help="v1.19：执行前按作用域授权校验并扣减一次")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_control_send)
+
+    x = pc.add_parser(
+        "acp",
+        help="用 ACP（stdio JSON-RPC）驱动外部 Agent 跑一轮带工具的任务：权限由 ACC 应答，终端由 ACC 托管",
+    )
+    x.add_argument("--agent", required=True, choices=list(CHANNEL_SPECS))
+    x.add_argument("--prompt", required=True)
+    x.add_argument("--cwd", default=None, help="Agent 的工作目录（默认当前目录）")
+    x.add_argument("--model", default=None, help="ACP session/new 的模型 id")
+    x.add_argument("--allow", default="read,search",
+                   help="放行的工具类别，逗号分隔：read,search,think,fetch,edit,execute,other（默认只读）")
+    x.add_argument("--resume-session", default=None, help="ACP 原生 sessionId，走 session/load 恢复")
+    x.add_argument("--session", default=None, help="记录事件用的 ACC Session ID")
+    x.add_argument("--install-dir", default=None)
+    x.add_argument("--cli", default=None, help="显式指定 CLI 路径")
+    x.add_argument("--timeout", type=float, default=600.0)
+    x.add_argument("--event-log", default=None, help="把 ACP 事件流按 JSONL 追加写入该文件")
+    x.add_argument("--events", action="store_true", help="--format json 时包含完整事件流")
+    x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--format", default="text", choices=["text", "json"])
+    x.set_defaults(func=cmd_control_acp)
 
     x = pc.add_parser("cancel", help="终止 ACC 自己 spawn 的受控进程树")
     x.add_argument("--pid", type=int, required=True)

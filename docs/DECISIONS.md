@@ -509,6 +509,17 @@
 - 边界：本版 claim 是协调占位而非权限门禁；`attempt start` 暂不强制要求先 claim，避免破坏既有调用；未搬入 Concord 的 transfer_work/ownership history 表，仅通过 `work_claims` 历史行保留释放/过期记录。
 - 验证：新增 `prototype/test_acc_v20_claims.py` 9 例通过；`test_acc_v19_control_plane`、`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v16_continue`、`test_acc_v17_agent_dispatch`、`test_acc_v18_external_cli`、`test_acc_v15_handoff_semantics`、`test_acc_handoff_snapshot` 合计 75 例通过。
 
+### DEC-054：ACP 客户端通道——ACC 用协议驱动外部 Agent，而不是自己产出（v1.21）
+- 状态：Accepted（2026-12-24，用户“接下来接入前端，尝试用其他办法，这些本质上是为了提升 ACC 做的实战”）
+- 背景：v1.2/v1.18 的 control 层只能执行一次 `-p` 调用。WorkBuddy 两版内置 `codebuddy` CLI 需要企业权益，WorkBuddy AI 桌面端走 WBIPC 又被渠道校验挡住（`HTTP 400 / code 11128 request illegal`，官方对话头由 `VlmProxy` 注入，broker 不接受额外头）。结果是 ACC 手里没有一条“能改文件、能跑命令”的外部 Agent 通道，实战里只能退回豆包桌面操作，违反“ACC 只协调、不产出”的定位。
+- 决定：
+  1. **自己实现 ACP 客户端而不是自造协议**：新增 `prototype/acc_acp.py`，按 ACP（stdio JSON-RPC，换行分隔）实现 initialize / session/new / session/prompt / session/cancel / session/load，并实现客户端侧责任：`session/request_permission` 应答、`terminal/*`（create/wait_for_exit/output/kill/release）托管执行、`fs/read_text_file`、`fs/write_text_file`。DEC-007/DEC-013 里的“ACP SDK”由此落地在本仓，不引入 Node 侧依赖。
+  2. **`acc control acp` 成为一等入口**：`--allow` 按工具类别（read/search/think/fetch/edit/execute/other）开关，默认只读；未授权类别在权限应答里拒绝，`terminal/create` 再做一次双保险。每次运行把事件流、工具调用、授权决定写入 `events` 表（`control.acp_turn_completed|failed`），`--event-log` 可另存 JSONL。
+  3. **WorkBuddy AI 国际版改走外部 CLI 规格**：`CHANNEL_SPECS["workbuddy-ai"]` 增加 `external_cli`（`commands: workbuddy`、`--site workbuddy-ai` 前缀、`acp` 子命令、独立 flags），并撤掉外部路径上无意义的 `CODEBUDDY_AUTH_FILE_PATH` / `CODEBUDDY_DISABLE_SENSITIVE_PROTECTION` / `CODEBUDDY_FORCE_LITE_WB_BUNDLE`；`plan_command` 改为优先读 `channel["flags"]`，使同一 Agent 的内置脚本与外部 CLI 可以有不同的 argv 形状。
+  4. **能力声明以实测为准**：ACP 首轮成功后由 `_record_acp_caps` 写 start/send_message/read_status = supported，证据含 sessionId、stopReason、事件条数与工具调用次数；resume 仍留 unknown，等 `session/load` 端到端验证后再改。
+- 边界：ACP 客户端目前只支持文本 prompt（图片/音频按协议声明 `false`）；终端输出截断到 30k 字符；权限策略是类别白名单，未接 `consent_grants` 的作用域校验，也未做“同一 toolCall 多次询问”的缓存；`jobs` 队列尚未内置 `control.acp` kind。
+- 验证：`prototype/test_acc_v21_acp.py` 8 例通过（合成 ACP Agent，覆盖握手、拒绝、放行+终端执行、resume、缺二进制、规格 argv、allow 解析）；与 `test_acc_v18_external_cli`、`test_acc_v15_control_verify` 合计 30 例通过。真实调用：`acc control acp --agent workbuddy-ai --prompt 读取 hello.txt --allow read,search` 返回 `workbuddy-ai-direct-ok`（2.1s，1 次 read_file）；`--allow read,search,edit,execute` 在 `E:\tmp\acc-acp-demo` 写出 `fizzbuzz.py` 并执行 `python fizzbuzz.py`，回贴 1–15 输出（2.8s，write_file + bash 各一次，拒绝 0 次）。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈
