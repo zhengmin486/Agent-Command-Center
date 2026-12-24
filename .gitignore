@@ -183,3 +183,5 @@ connector.json
 # Local-only handoff drafts and trial scratch files
 docs/V11_WORKBUDDY_OBSERVER_HANDOFF.md
 trials/**/*.txt
+# Local-only trial reports and artifacts (not distributed with the public repo)
+trials/

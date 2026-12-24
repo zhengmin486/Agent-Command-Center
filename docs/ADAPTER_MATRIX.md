@@ -80,7 +80,7 @@ acc observe qianwen --format json         # qianwen-local-v1（sessions.json + t
 
 - 本机盘点（`discover.json`）：Windows 上发现 14 个 Agent 应用（豆包、WorkBuddy、WorkBuddy AI、TRAE CN、Cursor、Qoder、Qoder CN、ZCode、千问、DeepSeek Harness、HireMe AI、Claude Code、Codex、Microsoft Copilot）；`discovered=14, runtime=14, config_only=0`。**盘点只是元数据登记。**
 - Claude Code（`native-probe.json`，真实 CLI v2.1.349）：
-  - `agent_integration.discover = supported`（证据：`E:\Program Files\ClaudeCode\claude.EXE`，version 2.1.349）。
+  - `agent_integration.discover = supported`（证据：`<本机安装路径>\ClaudeCode\claude.EXE`，version 2.1.349）。
   - `--live` 最小 print 探测返回 `is_error=true, api_error=no_credential, result="Not logged in"`，`usage` 所有 token=0、耗时 0.921s、session_id 已生成但无有效会话产出；因此 `session_control.start = unknown`（不是 unsupported，也不是 supported）。
   - `session.list/read/send/resume/cancel` 与 `result.read` 均未实测 → unknown。
 - 其余 13 个本机应用（v0.7 当时）：未做真实接口登录/调用探测（`codex` CLI 不在 PATH；Cursor 等为桌面应用），全部能力保持 unknown；其中豆包与 WorkBuddy AI 已在 v0.9 另做真实验证（见上方快照）。
@@ -230,7 +230,7 @@ v1.21 让 ACC 能通过 ACP 驱动外部 Agent，但“谁能跑、在哪个目�
 | 任务队列 | `acc control acp --enqueue [--idempotency-key]` → `acc job run [ID]` | `jobs`（kind `control.acp`） | 与 `control.send` 同一套 lease/attempts/retry 状态机；执行前按 `timeout+120s` 续租；失败可 `acc job retry` |
 | 审计 | `events`：`control.acp_turn_completed` / `failed` | payload | 新增 `grant_id`、`grant_bypassed`、`scope`、`scope_denials` |
 
-- 授权示例：`acc grant add --agent workbuddy-ai --action control.acp --workspace "E:\tmp\acc-acp-demo" --allow-path "E:\tmp\acc-acp-demo\allowed" --deny-path "E:\tmp\acc-acp-demo\secret" --max-runs 4 --expires-in 60`。
+- 授权示例：`acc grant add --agent workbuddy-ai --action control.acp --workspace "<demo-workspace>" --allow-path "<demo-workspace>\allowed" --deny-path "<demo-workspace>\secret" --max-runs 4 --expires-in 60`。
 - 两层约束同时生效：授权管“谁/在哪/几次/到何时”，`--allow` 管“这轮能做哪些类别（read/search/edit/execute…）”。
 - 边界：`execute` 的 rawInput 只有 command，只能校验 `terminal/create` 的 cwd，命令内部越界读写拦不住——需要更强隔离时不要给 `execute`；`max_spend_usd` 不适用（ACP 轮次无已知成本）；路径受限时拿不到路径的 `edit` 按 `path_required` 拒绝。
 - 验证：`prototype/test_acc_v22_acp_grant_jobs.py` 18 例；`control/v15/v18/v19/v20/v21/v22` 合计 82 例通过。真实调用（workbuddy-ai，GR-1）：无授权 `grant_denied` 0ms；授权内写 `allowed/hello.txt` 成功；写 `blocked/bad.txt` 被拒且未落盘；`--enqueue` → `JOB-1` → `job run` → processed。

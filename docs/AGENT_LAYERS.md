@@ -61,7 +61,7 @@ export ACC_API_BASE_URL="https://api.openai.com/v1"
 acc agent run --prompt "查看 W-1 当前状态，必要时发起审批请求" --work W-1
 acc agent run --prompt - --format json < prompt.txt
 acc agent run --prompt "..." --agent my-standalone --max-steps 8 --timeout 60
-acc agent run --prompt "读取 README 并总结" --workspace D:\work\demo
+acc agent run --prompt "读取 README 并总结" --workspace <工作区目录>
 acc agent run --resume RUN-1                    # 用户批准 pending 审批后继续等待审批的运行
 ```
 

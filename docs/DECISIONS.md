@@ -441,7 +441,7 @@
   3. `acc observe qianwen` 默认输出 ≤800 字符状态 brief，支持 `--repo` 过滤，`--full` 保留原明细。
   4. `acc handoff resume` 默认只读 L0 索引（≤1300 字符），`--profile l1|l2|full` 展开；新增 `acc handoff fetch <section>` 按需拉取单节。
 - 边界：`continue --estimate`、per-work ROI 自动降级、审批/观察层其他 P1/P2 项不在本版；千问事件解析仍是本机 schemaVersion 3 适配，宿主升级需更新适配。
-- 验证：`prototype/test_acc_v14_from.py` 4 例通过；`test_acc_handoff_snapshot.py` 7 例、`test_acc_first_batch.py` 12 例、`test_acc_runtime_integrate.py` 5 例通过；真实 `E:\job-delivery` 上 L0 输出 1120 字符且 fetch next/未知章节行为正确，千问真实会话按仓库过滤输出 2 个会话、`llm_calls=0`。
+- 验证：`prototype/test_acc_v14_from.py` 4 例通过；`test_acc_handoff_snapshot.py` 7 例、`test_acc_first_batch.py` 12 例、`test_acc_runtime_integrate.py` 5 例通过；真实 `<本地项目仓库>` 上 L0 输出 1120 字符且 fetch next/未知章节行为正确，千问真实会话按仓库过滤输出 2 个会话、`llm_calls=0`。
 
 ### DEC-048：交接包补「已决策 / 进行中 / 禁止回滚」，接手前先确认再放行写操作（v1.15）
 - 状态：Accepted（2026-12-23，基于“§8 内参被误恢复”的失败证据，用户要求按六处修改落地）
@@ -458,7 +458,7 @@
 
 ### DEC-049：独立 API Agent 运行时从 minimal-agent-runtime 选择性移植三块代码（v1.16）
 - 状态：Accepted（2026-12-23，用户明确“如果能搬代码就最好”）
-- 背景：`E:\-minimal-agent-runtime` 是作者独立单 Agent 项目，其审批指纹/工作区边界/URL 脱敏本就从 ACC 借鉴；整仓搬回会重复实现并引入 FastAPI/httpx，但它有三块 ACC 独立层缺失的成熟实现：上下文预算与压缩、LLM 瞬态错误重试与 reasoning 解析、工具参数 JSON Schema 递归校验。
+- 背景：`<本地仓库>/minimal-agent-runtime` 是作者独立单 Agent 项目，其审批指纹/工作区边界/URL 脱敏本就从 ACC 借鉴；整仓搬回会重复实现并引入 FastAPI/httpx，但它有三块 ACC 独立层缺失的成熟实现：上下文预算与压缩、LLM 瞬态错误重试与 reasoning 解析、工具参数 JSON Schema 递归校验。
 - 决定：
   1. 移植 `app/agent/context.py` 为 `prototype/acc_agent_context.py`（纯标准库）：按 user 分轮、消息/token 预算（`ACC_AGENT_MAX_CONTEXT_MESSAGES` 默认 20、`ACC_AGENT_MAX_CONTEXT_TOKENS` 默认 3000）、旧轮规则摘要（零 LLM）、超长 tool 结果截断（默认 1200 字符）、发给模型前剥离 `reasoning/reasoning_content`；只构造模型上下文副本，完整 transcript 继续持久化在 `agent_runs` 中用于审计/恢复。
   2. 在 `acc_agent_runtime.py::_chat_completion` 加入 408/409/429/5xx 与传输错误指数退避重试（`ACC_LLM_MAX_RETRIES` 默认 2、`ACC_LLM_RETRY_BACKOFF` 默认 0.5s，401 等非瞬态不重试）；解析 `reasoning_content`/`reasoning` 写入 transcript 但不回传模型。
@@ -518,7 +518,7 @@
   3. **WorkBuddy AI 国际版改走外部 CLI 规格**：`CHANNEL_SPECS["workbuddy-ai"]` 增加 `external_cli`（`commands: workbuddy`、`--site workbuddy-ai` 前缀、`acp` 子命令、独立 flags），并撤掉外部路径上无意义的 `CODEBUDDY_AUTH_FILE_PATH` / `CODEBUDDY_DISABLE_SENSITIVE_PROTECTION` / `CODEBUDDY_FORCE_LITE_WB_BUNDLE`；`plan_command` 改为优先读 `channel["flags"]`，使同一 Agent 的内置脚本与外部 CLI 可以有不同的 argv 形状。
   4. **能力声明以实测为准**：ACP 首轮成功后由 `_record_acp_caps` 写 start/send_message/read_status = supported，证据含 sessionId、stopReason、事件条数与工具调用次数；resume 仍留 unknown，等 `session/load` 端到端验证后再改。
 - 边界：ACP 客户端目前只支持文本 prompt（图片/音频按协议声明 `false`）；终端输出截断到 30k 字符；权限策略是类别白名单，未接 `consent_grants` 的作用域校验，也未做“同一 toolCall 多次询问”的缓存；`jobs` 队列尚未内置 `control.acp` kind。
-- 验证：`prototype/test_acc_v21_acp.py` 8 例通过（合成 ACP Agent，覆盖握手、拒绝、放行+终端执行、resume、缺二进制、规格 argv、allow 解析）；与 `test_acc_v18_external_cli`、`test_acc_v15_control_verify` 合计 30 例通过。真实调用：`acc control acp --agent workbuddy-ai --prompt 读取 hello.txt --allow read,search` 返回 `workbuddy-ai-direct-ok`（2.1s，1 次 read_file）；`--allow read,search,edit,execute` 在 `E:\tmp\acc-acp-demo` 写出 `fizzbuzz.py` 并执行 `python fizzbuzz.py`，回贴 1–15 输出（2.8s，write_file + bash 各一次，拒绝 0 次）。
+- 验证：`prototype/test_acc_v21_acp.py` 8 例通过（合成 ACP Agent，覆盖握手、拒绝、放行+终端执行、resume、缺二进制、规格 argv、allow 解析）；与 `test_acc_v18_external_cli`、`test_acc_v15_control_verify` 合计 30 例通过。真实调用：`acc control acp --agent workbuddy-ai --prompt 读取 hello.txt --allow read,search` 返回 `workbuddy-ai-direct-ok`（2.1s，1 次 read_file）；`--allow read,search,edit,execute` 在 `<demo-workspace>` 写出 `fizzbuzz.py` 并执行 `python fizzbuzz.py`，回贴 1–15 输出（2.8s，write_file + bash 各一次，拒绝 0 次）。
 
 ### DEC-055：ACP 执行接入 consent_grants 授权，control.acp 进入持久任务队列（v1.22）
 - 状态：Accepted（2026-12-25，用户“可以”批准 v1.21 收尾时提出的两项后续）
@@ -529,7 +529,7 @@
   3. **`control.acp` 成为 jobs 内置 kind**：`acc control acp --enqueue [--idempotency-key]` 把一轮 ACP 调用落成 job；`acc job run [ID]` 执行 `control.acp`（`_run_control_acp_job`），执行前按 `timeout+120s` 续租避免长任务被误判过期，结束后 `processed/failed` + `result` 写回，失败可 `acc job retry` 重试。授权门禁与事件记录（`control.acp_turn_*`）与 CLI 路径共用 `run_acp` / `_record_acp_turn`。
   4. **事件与输出可审计**：events payload 增加 `grant_id`、`grant_bypassed`、`scope`、`scope_denials`；文本输出显示命中的授权、剩余次数、路径边界与“路径边界拒绝 N 次”。
 - 边界：`max_spend_usd` 不适用（ACP 轮次无已知成本，cost 记 0）；`execute` 命令内部对 deny/allow 路径的读写无法静态拦截，需要更强隔离时应不给 `execute` 或走沙箱；两次授权检查（consume=False 预检 → consume=True 扣减）在同一进程内完成，极端并发下第二次失败会返回 grant_denied 而不是部分执行。
-- 验证：新增 `prototype/test_acc_v22_acp_grant_jobs.py` 18 例（无授权拒绝且不 spawn、工作区不匹配、扣减与耗尽、allowed/denied 路径读写拒绝与放行、无路径 edit 拒绝、execute 的 cwd 越界拒绝/界内放行、绕过标记、dry-run 不扣减、control.* 通配、enforce_paths 默认语义不变、job 提交→processed、缺授权失败→retry→成功、CLI `--enqueue` + `job run`、未知 kind）；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v18_external_cli`、`test_acc_v19_control_plane`、`test_acc_v20_claims`、`test_acc_v21_acp` 合计 82 例通过。真实调用（workbuddy-ai，GR-1：workspace `E:\tmp\acc-acp-demo`，allow `allowed`，deny `secret`，max_runs 4）：无授权时 `grant_denied` 0ms；授权内写 `allowed/hello.txt` 成功并读回（3.1s，剩余 3 次）；写 `blocked/bad.txt` 被拒（授权决定 1 次拒绝 1 次，路径边界拒绝 1 次，文件未生成）；`control acp --enqueue` → `JOB-1` → `job run` → processed，写出 `allowed/job.txt`，剩余 1 次。
+- 验证：新增 `prototype/test_acc_v22_acp_grant_jobs.py` 18 例（无授权拒绝且不 spawn、工作区不匹配、扣减与耗尽、allowed/denied 路径读写拒绝与放行、无路径 edit 拒绝、execute 的 cwd 越界拒绝/界内放行、绕过标记、dry-run 不扣减、control.* 通配、enforce_paths 默认语义不变、job 提交→processed、缺授权失败→retry→成功、CLI `--enqueue` + `job run`、未知 kind）；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v18_external_cli`、`test_acc_v19_control_plane`、`test_acc_v20_claims`、`test_acc_v21_acp` 合计 82 例通过。真实调用（workbuddy-ai，GR-1：workspace `<demo-workspace>`，allow `allowed`，deny `secret`，max_runs 4）：无授权时 `grant_denied` 0ms；授权内写 `allowed/hello.txt` 成功并读回（3.1s，剩余 3 次）；写 `blocked/bad.txt` 被拒（授权决定 1 次拒绝 1 次，路径边界拒绝 1 次，文件未生成）；`control acp --enqueue` → `JOB-1` → `job run` → processed，写出 `allowed/job.txt`，剩余 1 次。
 
 ## Proposed / Open
 

@@ -1,3 +1,0 @@
-A: implemented slugify in text_tools.py
-B: checked existing slugify (not rewritten)
-B: appended word_count in text_tools.py

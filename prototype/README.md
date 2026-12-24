@@ -544,11 +544,11 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 ### 本机回环试运行记录
 
-2026-12-21 用本机 `127.0.0.1:8765` + Supergateway + `acc_host.py` 走通了“节点心跳 → 创建工作项 → 发起审批 → 用户批准 → 远程读取状态/接手包”的闭环，并以 WorkBuddy 每日签到作为真实桌面任务；**用户实际检查确认两个 WorkBuddy 均未签到成功**，界面上的「今日已领取/已签到」文案不能当作到账凭证。详见 [`trials/workbuddy-checkin-2026-12-21/README.md`](../trials/workbuddy-checkin-2026-12-21/README.md)。
+2026-12-21 用本机 `127.0.0.1:8765` + Supergateway + `acc_host.py` 走通了“节点心跳 → 创建工作项 → 发起审批 → 用户批准 → 远程读取状态/接手包”的闭环，并以 WorkBuddy 每日签到作为真实桌面任务；**用户实际检查确认两个 WorkBuddy 均未签到成功**，界面上的「今日已领取/已签到」文案不能当作到账凭证。详见 `trials/workbuddy-checkin-2026-12-21/README.md`。
 
 ## v0.9 新增：真实对象验证与真实交接试验
 
-对应 `docs/DECISIONS.md` DEC-030；完整报告见 [`trials/v09-real-objects-2026-12-21/REPORT.md`](../trials/v09-real-objects-2026-12-21/REPORT.md)，矩阵快照见 [`docs/ADAPTER_MATRIX.md`](../docs/ADAPTER_MATRIX.md)。
+对应 `docs/DECISIONS.md` DEC-030；完整报告见 `trials/v09-real-objects-2026-12-21/REPORT.md`，矩阵快照见 [`docs/ADAPTER_MATRIX.md`](../docs/ADAPTER_MATRIX.md)。
 
 - **真实对象能力（豆包 + WorkBuddy AI 5.12.5）**：逐项实测 `session.list / session.read / session.send / session.resume / session.cancel / result.read`，均在 `adapter matrix` 中按证据声明 supported。WorkBuddy AI 的发现/读取走本地 SQLite `sessions` + JSONL（包含 `providerData.rawUsage` Token），发送/取消/恢复走桌面 UI 自动化；豆包全部走桌面 UI/AX。`codebuddy` CLI 独立运行认证失败，未绕过；两者均**没有拿到稳定原生会话 API**。
 - **真实交接 `logslice`**：Agent A（WorkBuddy AI）运行 100.2s 后由 Stop 按钮中断，留下 `core.py`/`cli.py`/`tests/test_core.py` 与 1 个失败用例；ACC 保存产物、快照并生成 `H-1`/`.acc/resume.md`。Agent B（新会话 profile `workbuddy-ai-b`）读取 resume 后仅修测试、补 CLI 测试、更新 README，未重写 core/cli；**35 tests OK**，独立验收 **23/23**。人工对照分支 B2 用 428 字符人工整理 prompt，**30 tests OK**，独立验收 **23/23**。
@@ -557,7 +557,7 @@ Windows 上如果 `--stdio` 的 Python 路径含空格，Supergateway 容易拆�
 
 ### v0.9 lean resume 复测（Token 成本优化，DEC-031）
 
-针对 v0.9 暴露的交接 Token 约 2.07 倍问题，按方案 2 将 `acc resume` 改为默认 `lean`、保留 `--profile full` 兼容完整证据；完整报告见 [`trials/v09-resume-lean-2026-12-21/REPORT.md`](../trials/v09-resume-lean-2026-12-21/REPORT.md)。
+针对 v0.9 暴露的交接 Token 约 2.07 倍问题，按方案 2 将 `acc resume` 改为默认 `lean`、保留 `--profile full` 兼容完整证据；完整报告见 `trials/v09-resume-lean-2026-12-21/REPORT.md`。
 
 ```bash
 acc resume --work W-1                 # 默认 lean（操作方命令/仓库外路径/任务清单诱导已移除）
@@ -572,7 +572,7 @@ acc resume --work W-1 --write <仓库目录>  # 写入 <仓库目录>/.acc/resum
 
 ### v0.9 验收前置与最小读取集复测（DEC-032）
 
-针对 lean 初跑仍存在的 `Glob`、读取包入口/smoke 测试、额外演示命令以及验收精确措辞导致 follow-up 的问题，把机器可判定的验收条件与最小读取集前置到工作项/交接包；完整报告见 [`trials/v09-lean-minread-2026-12-21/REPORT.md`](../trials/v09-lean-minread-2026-12-21/REPORT.md)。
+针对 lean 初跑仍存在的 `Glob`、读取包入口/smoke 测试、额外演示命令以及验收精确措辞导致 follow-up 的问题，把机器可判定的验收条件与最小读取集前置到工作项/交接包；完整报告见 `trials/v09-lean-minread-2026-12-21/REPORT.md`。
 
 ```bash
 acc work create --title "..." --goal "..." --acceptance "..." --reviewer acc-verifier \
@@ -593,7 +593,7 @@ acc resume --work W-1 --write <仓库目录>
 
 ## v0.8 新增：Agent 两层能力（宿主驱动层默认 + 可选独立 API Agent 层）
 
-对应 `docs/DECISIONS.md` DEC-029；设计与安全边界详见 [`docs/AGENT_LAYERS.md`](../docs/AGENT_LAYERS.md)，实测见 [`trials/v08-agent-layers-2026-12-21/REPORT.md`](../trials/v08-agent-layers-2026-12-21/REPORT.md)。
+对应 `docs/DECISIONS.md` DEC-029；设计与安全边界详见 [`docs/AGENT_LAYERS.md`](../docs/AGENT_LAYERS.md)，实测见 `trials/v08-agent-layers-2026-12-21/REPORT.md`。
 
 ### 1. 两层状态
 
@@ -629,7 +629,7 @@ acc agent run --prompt - --max-steps 6 --timeout 60 --agent acc-standalone
 
 ## v0.7 新增：能力边界矩阵 + Agent 失效接续闭环 + 成本度量（议题 #2）
 
-对应 `docs/DECISIONS.md` DEC-028 与 `docs/ADAPTER_MATRIX.md`；实测报告见 [`trials/v07-continuity-2026-12-21/REPORT.md`](../trials/v07-continuity-2026-12-21/REPORT.md)。
+对应 `docs/DECISIONS.md` DEC-028 与 `docs/ADAPTER_MATRIX.md`；实测报告见 `trials/v07-continuity-2026-12-21/REPORT.md`。
 
 ### 1. 四层能力边界矩阵（默认 unknown，supported 必须附证据）
 

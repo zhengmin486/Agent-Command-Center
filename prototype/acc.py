@@ -53,7 +53,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_DB = os.environ.get("ACC_DB") or os.path.expanduser("~/.acc/acc.db")
-ACC_VERSION = "1.21"
+ACC_VERSION = "1.22"
 
 QUOTA_STATES = ("unknown", "available", "exhausted", "wait_for_reset", "disabled")
 UNAVAILABLE_QUOTA = ("exhausted", "wait_for_reset", "disabled")
@@ -712,11 +712,16 @@ def now() -> str:
 
 
 def parse_iso_dt(value: str):
-    """解析 ISO 8601 时间；无时区按 UTC 处理，统一返回 aware UTC datetime。"""
+    """解析 ISO 8601 时间；无时区按 UTC 处理，统一返回 aware UTC datetime。
+
+    库函数语义：格式非法抛 ValueError（不退出进程），由 CLI 入口统一转为 die。
+    """
     try:
         d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
-        die(f"时间格式无效：{value}（请用 ISO 8601，例如 2026-12-21T23:00:00+08:00）")
+        raise ValueError(
+            f"时间格式无效：{value}（请用 ISO 8601，例如 2026-12-21T23:00:00+08:00）"
+        ) from None
     if d.tzinfo is None:
         d = d.replace(tzinfo=timezone.utc)
     return d.astimezone(timezone.utc)
@@ -1169,21 +1174,23 @@ def decide_approval(conn, ap_id: str, decision: str, by: str = "user", note: str
 
 
 def get_row(conn, table: str, key: str, what: str) -> sqlite3.Row:
+    """按主键取一行；不存在抛 ValueError（库函数语义，不退出进程）。"""
     row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (key,)).fetchone()
     if row is None:
-        die(f"{what} 不存在：{key}")
+        raise ValueError(f"{what} 不存在：{key}")
     return row
 
 
 def check_fence(conn, attempt_id: str, fence: int, need_running: bool = True) -> sqlite3.Row:
+    """校验 Attempt 的 fence 与运行状态；失败抛 ValueError（不退出进程）。"""
     a = get_row(conn, "attempts", attempt_id, "Attempt")
     if int(fence) != int(a["fence"]):
-        die(
+        raise ValueError(
             f"fence 不匹配：{attempt_id} 当前 fence={a['fence']}，收到 {fence}。"
             "拒绝迟到/过期写入（旧执行者不能覆盖新接手者）。"
         )
     if need_running and a["status"] != "running":
-        die(f"{attempt_id} 状态为 {a['status']}，不是在运行中的 Attempt，不能再写入。")
+        raise ValueError(f"{attempt_id} 状态为 {a['status']}，不是在运行中的 Attempt，不能再写入。")
     return a
 
 
@@ -5792,7 +5799,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    rc = args.func(args)
+    try:
+        rc = args.func(args)
+    except ValueError as exc:
+        die(str(exc))
     if isinstance(rc, int) and rc:
         sys.exit(rc)
 

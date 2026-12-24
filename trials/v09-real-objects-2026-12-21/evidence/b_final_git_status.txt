@@ -1,6 +1,0 @@
- M README.md
- M logslice/cli.py
- M logslice/core.py
-?? .acc/
-?? tests/test_cli.py
-?? tests/test_core.py
