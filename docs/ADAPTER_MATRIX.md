@@ -218,3 +218,19 @@ v1.2/v1.18 的 control 层只会跑一次性 `-p`，拿不到工具循环，实�
 - 为什么不用桌面端：WorkBuddy AI 国际版 WBIPC 的 `http.fetch` 只允许 `content-type`/`accept`，官方对话头（`X-Product: SaaS`、`X-IDE-Type`、`X-Private-Data`、`X-Agent-Intent` 等）由 `VlmProxy` 注入，第三方通道一律 `400 / code 11128`。因此改走浏览器 OAuth + 直连 `www.workbuddy.ai` 的社区 `workbuddy-cli`（无需安装国际版桌面 App）。
 - 边界：只支持文本 prompt；权限是类别白名单，未接 `consent_grants` 作用域；`jobs` 未内置 `control.acp` kind；ACP 客户端方法只实现 fs + terminal，未实现 `session/list` 等扩展。
 - 验证：`prototype/test_acc_v21_acp.py` 8 例；与 `test_acc_v18_external_cli`、`test_acc_v15_control_verify` 合计 30 例通过。真实调用两轮：只读轮 2.1s（`read_file` 一次，回 `workbuddy-ai-direct-ok`）；写入+执行轮 2.8s（`write_file` 写 `fizzbuzz.py` + `bash python fizzbuzz.py`，回贴 1–15 FizzBuzz 输出）。
+
+## v1.22 ACP 授权门禁与 control.acp 任务队列（2026-12-25，真实调用验证）
+
+v1.21 让 ACC 能通过 ACP 驱动外部 Agent，但“谁能跑、在哪个目录跑、跑几次”没接进 ACC 的授权体系，长任务也不能排队。v1.22 把这两块补齐：
+
+| 能力 | 入口 | 存储 | 关键语义 |
+| --- | --- | --- | --- |
+| 执行授权门禁 | `acc control acp --agent X --prompt P --cwd D` | `consent_grants`（action `control.acp`） | 默认必须命中 active 授权（agent + 工作区 + 次数/过期）才 spawn Agent；未命中 `grant_denied` 且 0ms 返回；命中扣减一次；`--dry-run` 只预览不扣减；`--no-grant` 显式绕过（仅调试） |
+| 路径边界 | 同一授权上的 `--allow-path` / `--deny-path` | 每次运行的 `permissions` / `scope_denials` | 授权匹配是工作区级（`enforce_paths=False`），路径边界由 ACP 客户端在每次工具调用上校验：`session/request_permission` 读 `toolCall.rawInput.path`，`fs/read_text_file` / `fs/write_text_file`、`terminal/create` 客户端侧二次校验；deny 优先，allow 非空时必须落在其内 |
+| 任务队列 | `acc control acp --enqueue [--idempotency-key]` → `acc job run [ID]` | `jobs`（kind `control.acp`） | 与 `control.send` 同一套 lease/attempts/retry 状态机；执行前按 `timeout+120s` 续租；失败可 `acc job retry` |
+| 审计 | `events`：`control.acp_turn_completed` / `failed` | payload | 新增 `grant_id`、`grant_bypassed`、`scope`、`scope_denials` |
+
+- 授权示例：`acc grant add --agent workbuddy-ai --action control.acp --workspace "E:\tmp\acc-acp-demo" --allow-path "E:\tmp\acc-acp-demo\allowed" --deny-path "E:\tmp\acc-acp-demo\secret" --max-runs 4 --expires-in 60`。
+- 两层约束同时生效：授权管“谁/在哪/几次/到何时”，`--allow` 管“这轮能做哪些类别（read/search/edit/execute…）”。
+- 边界：`execute` 的 rawInput 只有 command，只能校验 `terminal/create` 的 cwd，命令内部越界读写拦不住——需要更强隔离时不要给 `execute`；`max_spend_usd` 不适用（ACP 轮次无已知成本）；路径受限时拿不到路径的 `edit` 按 `path_required` 拒绝。
+- 验证：`prototype/test_acc_v22_acp_grant_jobs.py` 18 例；`control/v15/v18/v19/v20/v21/v22` 合计 82 例通过。真实调用（workbuddy-ai，GR-1）：无授权 `grant_denied` 0ms；授权内写 `allowed/hello.txt` 成功；写 `blocked/bad.txt` 被拒且未落盘；`--enqueue` → `JOB-1` → `job run` → processed。

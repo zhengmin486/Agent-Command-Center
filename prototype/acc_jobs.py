@@ -6,6 +6,7 @@
 - lease：worker claim 后持有限期租约，崩溃后租约过期可被重新 claim；
 - 状态机：queued -> claimed -> processed / failed / cancelled；
 - `control send --enqueue` 可把一次 headless 调用落成 `control.send` job，
+  `control acp --enqueue` 把一轮带工具的 ACP 调用落成 `control.acp` job；
   `job run [ID]` 执行并写回结果。
 
 不调用 LLM；所有状态在 SQLite，适合被 daemon / 外部 worker 共同消费。
@@ -20,6 +21,7 @@ import acc as kernel
 
 JOB_STATES = ("queued", "claimed", "processed", "failed", "cancelled")
 FINISH_STATES = ("processed", "failed")
+SUPPORTED_KINDS = ("control.send", "control.acp")
 
 
 def _iso_after(seconds: float) -> str:
@@ -266,9 +268,61 @@ def cancel_job(conn: sqlite3.Connection, job_id: str, reason: str = "", actor: s
     return get_job(conn, job_id)
 
 
+def _run_control_send_job(conn: sqlite3.Connection, job: dict, payload: dict, worker: str) -> dict:
+    im = __import__("acc_control")
+    channel = im.resolve_channel(
+        payload.get("agent"), install_dir=payload.get("install_dir"), conn=conn,
+        cli_path=payload.get("cli"),
+    )
+    result = im.run_headless(
+        channel, prompt=payload.get("prompt", ""), timeout=float(payload.get("timeout") or 300.0),
+        cwd=payload.get("cwd"), dry_run=bool(payload.get("dry_run")),
+        resume=payload.get("resume"), session_id=payload.get("session_id"),
+        cont=bool(payload.get("continue_latest")),
+        permission_mode=payload.get("permission_mode"), surface=payload.get("surface"),
+    )
+    if result.get("ok"):
+        return finish_job(conn, job["id"], "processed", result=result, worker=worker)
+    return finish_job(conn, job["id"], "failed", result=result,
+                      error=str(result.get("failure_reason") or result.get("detail") or "control failed"),
+                      worker=worker)
+
+
+def _run_control_acp_job(conn: sqlite3.Connection, job: dict, payload: dict, worker: str) -> dict:
+    """control.acp：经 ACP 让外部 Agent 带工具跑一轮；授权门禁与事件记录与 CLI 路径共用。"""
+    im = __import__("acc_control")
+    timeout = float(payload.get("timeout") or 600.0)
+    # ACP 一轮可能跑满 timeout；把 lease 续到 timeout+120s，避免长任务被其他 worker 误判过期重领
+    heartbeat_job(conn, job["id"], worker, lease_seconds=timeout + 120.0)
+    channel = im.resolve_channel(
+        payload.get("agent"), install_dir=payload.get("install_dir"), conn=conn,
+        cli_path=payload.get("cli"),
+    )
+    if not channel.get("executable") and not channel.get("script"):
+        return finish_job(conn, job["id"], "failed",
+                          error=f"{channel.get('agent_id')} 没有可用的 ACP 入口："
+                                f"{channel.get('probe_error') or channel.get('reason')}",
+                          worker=worker)
+    allow = im.parse_allow(payload.get("allow"))
+    result = im.run_acp(
+        channel, prompt=payload.get("prompt", ""), cwd=payload.get("cwd"),
+        model=payload.get("model"), timeout=timeout, allow=allow,
+        resume_session=payload.get("resume_session"), event_log=payload.get("event_log"),
+        conn=conn, require_grant=bool(payload.get("require_grant", True)),
+        consume_grant=True,
+    )
+    im._record_acp_turn(conn, channel, result, session=payload.get("session"))
+    if result.get("ok"):
+        im._record_acp_caps(conn, channel, result)
+        return finish_job(conn, job["id"], "processed", result=result, worker=worker)
+    return finish_job(conn, job["id"], "failed", result=result,
+                      error=str(result.get("failure_reason") or result.get("detail") or "acp failed"),
+                      worker=worker)
+
+
 def run_job(conn: sqlite3.Connection, job_id: str | None = None, *, worker: str = "acc-job-run",
             lease_seconds: float = 300.0) -> dict | None:
-    """领取并执行一个 job。当前只内置 control.send；其他 kind 会标记失败并提示外部 worker 处理。"""
+    """领取并执行一个 job。内置 control.send（一次性 headless）与 control.acp（带工具循环）。"""
     if job_id:
         with conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -291,27 +345,13 @@ def run_job(conn: sqlite3.Connection, job_id: str | None = None, *, worker: str 
         job = claim_job(conn, worker, lease_seconds=lease_seconds)
     if job is None:
         return None
-    if job["kind"] != "control.send":
+    if job["kind"] not in SUPPORTED_KINDS:
         return finish_job(conn, job["id"], "failed", error=f"unsupported job kind: {job['kind']}", worker=worker)
     payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
     try:
-        im = __import__("acc_control")
-        channel = im.resolve_channel(
-            payload.get("agent"), install_dir=payload.get("install_dir"), conn=conn,
-            cli_path=payload.get("cli"),
-        )
-        result = im.run_headless(
-            channel, prompt=payload.get("prompt", ""), timeout=float(payload.get("timeout") or 300.0),
-            cwd=payload.get("cwd"), dry_run=bool(payload.get("dry_run")),
-            resume=payload.get("resume"), session_id=payload.get("session_id"),
-            cont=bool(payload.get("continue_latest")),
-            permission_mode=payload.get("permission_mode"), surface=payload.get("surface"),
-        )
-        if result.get("ok"):
-            return finish_job(conn, job["id"], "processed", result=result, worker=worker)
-        return finish_job(conn, job["id"], "failed", result=result,
-                          error=str(result.get("failure_reason") or result.get("detail") or "control failed"),
-                          worker=worker)
+        if job["kind"] == "control.acp":
+            return _run_control_acp_job(conn, job, payload, worker)
+        return _run_control_send_job(conn, job, payload, worker)
     except Exception as e:
         return finish_job(conn, job["id"], "failed", error=str(e), worker=worker)
 
@@ -541,7 +581,7 @@ def add_parser(sub):
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_job_cancel)
 
-    x = sp.add_parser("run", help="直接执行 queued 的 control.send job；省略 ID 则领取下一个")
+    x = sp.add_parser("run", help="直接执行 queued 的 control.send / control.acp job；省略 ID 则领取下一个")
     x.add_argument("id", nargs="?", default=None)
     x.add_argument("--worker", default="acc-job-run")
     x.add_argument("--lease", type=float, default=300.0)

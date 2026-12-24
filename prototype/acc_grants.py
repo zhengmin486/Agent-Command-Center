@@ -209,8 +209,14 @@ def guess_workspace(payload, scope: str | None = None) -> str | None:
 
 def check_grant(conn: sqlite3.Connection, agent_id: str, action: str, *,
                  workspace: str | None = None, path: str | None = None,
-                 cost: float = 0.0, consume: bool = False) -> dict:
-    """校验是否存在匹配的 active grant；consume=True 时原子扣减一次/花费。"""
+                 cost: float = 0.0, consume: bool = False,
+                 enforce_paths: bool = True) -> dict:
+    """校验是否存在匹配的 active grant；consume=True 时原子扣减一次/花费。
+
+    enforce_paths=False：只校验 agent/action/workspace/配额，跳过 allowed_paths/denied_paths。
+    用于“工作区级门禁”——路径边界由下游（例如 ACP 的逐工具调用校验）单独执行，
+    避免 allowed_paths 收窄到子目录时，连 cwd 本身都不在 allowed 里而无法启动。
+    """
     expire_grants(conn)
     agent_id = str(agent_id or "").strip()
     action = str(action or "").strip()
@@ -235,12 +241,12 @@ def check_grant(conn: sqlite3.Connection, agent_id: str, action: str, *,
             if not _is_under(req_ws, Path(gws)):
                 rejections.append({"grant": g["id"], "reason": "workspace_mismatch"})
                 continue
-        if g["denied_paths"]:
+        if enforce_paths and g["denied_paths"]:
             target = req_path or req_ws
             if any(_is_under(target, Path(p)) for p in g["denied_paths"]):
                 rejections.append({"grant": g["id"], "reason": "path_denied"})
                 continue
-        if g["allowed_paths"]:
+        if enforce_paths and g["allowed_paths"]:
             if req_path is None:
                 rejections.append({"grant": g["id"], "reason": "path_required"})
                 continue

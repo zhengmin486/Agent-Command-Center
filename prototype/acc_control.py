@@ -900,31 +900,109 @@ def acp_argv(channel: dict) -> list[str]:
     return _entry_argv(channel, acp_flag)
 
 
-def parse_allow(text: str | None) -> tuple[str, ...]:
+ACP_ACTION = "control.acp"
+
+
+def parse_allow(text) -> tuple[str, ...]:
     acp_mod = __import__("acc_acp")
     if not text:
         return tuple(acp_mod.DEFAULT_ALLOW)
-    items = tuple(x.strip().lower() for x in str(text).split(",") if x.strip())
+    if isinstance(text, (list, tuple)):
+        items = tuple(str(x).strip().lower() for x in text if str(x).strip())
+    else:
+        items = tuple(x.strip().lower() for x in str(text).split(",") if x.strip())
+    if not items:
+        return tuple(acp_mod.DEFAULT_ALLOW)
     unknown = [x for x in items if x not in acp_mod.ALLOWABLE]
     if unknown:
         raise ValueError(f"未知工具类别：{unknown}（可选 {list(acp_mod.ALLOWABLE)}）")
     return items
 
 
+def _grant_summary(grant: dict | None) -> dict | None:
+    if not grant:
+        return None
+    keys = ("id", "agent_id", "action", "workspace", "allowed_paths", "denied_paths",
+            "max_runs", "used_runs", "remaining_runs", "expires_at", "status")
+    return {k: grant.get(k) for k in keys if k in grant}
+
+
+def check_acp_grant(conn: sqlite3.Connection, agent_id: str, workdir: str, *,
+                    consume: bool = True) -> dict:
+    """工作区级门禁：命中一条 active 的 control.acp 授权（路径边界交给逐工具调用校验）。"""
+    grants = __import__("acc_grants")
+    return grants.check_grant(
+        conn, agent_id, ACP_ACTION, workspace=workdir, path=None,
+        consume=consume, enforce_paths=False,
+    )
+
+
 def run_acp(channel: dict, *, prompt: str, cwd: str | None = None, model: str | None = None,
             timeout: float = 600.0, allow: tuple[str, ...] | None = None,
             resume_session: str | None = None, dry_run: bool = False,
-            event_log: str | None = None, **kwargs) -> dict:
-    """让外部 Agent 通过 ACP 跑一轮带工具的任务（改文件/跑命令受 allow 约束）。"""
+            event_log: str | None = None, conn: sqlite3.Connection | None = None,
+            require_grant: bool = True, consume_grant: bool = True, **kwargs) -> dict:
+    """让外部 Agent 通过 ACP 跑一轮带工具的任务。
+
+    两层约束：
+      1) 授权（consent_grants）：默认必须命中一条 control.acp 授权（agent + 工作区 + 次数/过期），
+         命中后扣减一次；其 allowed_paths/denied_paths 作为本轮工具可触达路径边界。
+      2) 工具类别白名单（allow）：read/search/edit/execute... 默认只读。
+    """
     acp_mod = __import__("acc_acp")
     argv = acp_argv(channel)
+    workdir = os.path.abspath(cwd) if cwd else os.getcwd()
     result = {"agent_id": channel["agent_id"], "transport": "acp", "argv": argv,
-              "cwd": cwd, "allow": list(allow or acp_mod.DEFAULT_ALLOW), "dry_run": dry_run,
+              "cwd": workdir, "allow": list(allow or acp_mod.DEFAULT_ALLOW), "dry_run": dry_run,
+              "grant": None, "grant_bypassed": False, "scope": {}, "scope_denials": [],
               "ok": False, "failure_reason": None, "detail": None, "text": "",
               "thought": "", "tools": [], "permissions": [], "stop_reason": None,
               "session_id": resume_session, "events": [], "duration_ms": 0}
+
+    def _grant_hint() -> str:
+        return (f"未命中 {ACP_ACTION} 授权，拒绝执行。先授权：acc grant add --agent {channel['agent_id']}"
+                f" --action {ACP_ACTION} --workspace \"{workdir}\" [--allow-path DIR] [--deny-path DIR]"
+                " [--max-runs N] [--expires-in MIN]")
+
+    if require_grant:
+        if conn is None:
+            result["failure_reason"] = "grant_unavailable"
+            result["detail"] = "未提供数据库连接，无法校验 " + ACP_ACTION + " 授权"
+            return result
+        gres = check_acp_grant(conn, channel["agent_id"], workdir, consume=False)
+        if dry_run:
+            # 预览不扣减
+            if gres.get("allowed"):
+                result["grant"] = _grant_summary(gres.get("grant"))
+            else:
+                result["failure_reason"] = "grant_denied"
+                result["detail"] = _grant_hint()
+            return result
+        if not gres.get("allowed"):
+            result["failure_reason"] = "grant_denied"
+            rejected = "; ".join(f"{r.get('grant')}:{r.get('reason')}"
+                                 for r in (gres.get("rejections") or [])[:6])
+            result["detail"] = _grant_hint() + (f"（{rejected}）" if rejected else "")
+            return result
+        if consume_grant:
+            gres = check_acp_grant(conn, channel["agent_id"], workdir, consume=True)
+            if not gres.get("allowed"):
+                result["failure_reason"] = "grant_denied"
+                result["detail"] = "授权在扣减时失效：" + "; ".join(
+                    f"{r.get('grant')}:{r.get('reason')}" for r in (gres.get("rejections") or [])[:6])
+                return result
+        grant = gres.get("grant") or {}
+        result["grant"] = _grant_summary(grant)
+        result["scope"] = {
+            "allowed_paths": grant.get("allowed_paths") or [],
+            "denied_paths": grant.get("denied_paths") or [],
+        }
+    else:
+        result["grant_bypassed"] = True
+
     if dry_run:
         return result
+
     def _log(event: dict) -> None:
         if not event_log:
             return
@@ -934,15 +1012,48 @@ def run_acp(channel: dict, *, prompt: str, cwd: str | None = None, model: str | 
         except OSError:
             pass
     out = acp_mod.run_turn(
-        argv, prompt, cwd=cwd, model=model, timeout=timeout,
+        argv, prompt, cwd=workdir, model=model, timeout=timeout,
         allow=tuple(allow or acp_mod.DEFAULT_ALLOW), env=channel.get("env") or {},
         session_id=resume_session, resume=bool(resume_session), on_event=_log,
+        scope=result["scope"] or None,
     )
     for key in ("ok", "failure_reason", "detail", "text", "thought", "tools",
-                "permissions", "stop_reason", "session_id", "events", "duration_ms"):
+                "permissions", "scope_denials", "stop_reason", "session_id", "events", "duration_ms"):
         result[key] = out.get(key)
     result["agent_info"] = out.get("agent_info") or {}
     return result
+
+
+def _print_acp_result(agent_id: str, result: dict) -> None:
+    status = "OK" if result["ok"] else f"失败({result['failure_reason']})"
+    if result["dry_run"]:
+        status = "DRY-RUN" if result["failure_reason"] is None else f"DRY-RUN（将被拒绝: {result['failure_reason']}）"
+    print(f"{agent_id} -> ACP {status}  {result['duration_ms']}ms  session={result['session_id']}")
+    print(f"  argv: {' '.join(result['argv'])}")
+    print(f"  cwd: {result['cwd']}")
+    print(f"  allow: {','.join(result['allow'])}")
+    if result.get("grant_bypassed"):
+        print("  授权: 已绕过（--no-grant，仅调试）")
+    elif result.get("grant"):
+        g = result["grant"]
+        left = f"，剩余 {g['remaining_runs']} 次" if g.get("remaining_runs") is not None else ""
+        print(f"  授权: {g['id']} {g['action']} · {g['agent_id']} · {g['workspace']}{left}")
+        if g.get("allowed_paths") or g.get("denied_paths"):
+            print(f"  路径边界: allow={g.get('allowed_paths') or '不限'} deny={g.get('denied_paths') or '无'}")
+    if result["detail"]:
+        print(f"  detail: {result['detail']}")
+    if result["tools"]:
+        print("  工具调用:")
+        for tool in result["tools"]:
+            print(f"    - {tool.get('title') or tool.get('id')} [{tool.get('status')}]")
+    if result["permissions"]:
+        denied = [p for p in result["permissions"] if not p.get("allowed")]
+        print(f"  授权决定 {len(result['permissions'])} 次，拒绝 {len(denied)} 次")
+    if result.get("scope_denials"):
+        print(f"  路径边界拒绝 {len(result['scope_denials'])} 次")
+    if result["text"]:
+        print("  回复:")
+        print("    " + result["text"].replace("\n", "\n    ")[:2000])
 
 
 def cmd_control_acp(args) -> None:
@@ -951,13 +1062,31 @@ def cmd_control_acp(args) -> None:
         allow = parse_allow(args.allow)
     except ValueError as exc:
         kernel.die(str(exc))
+    if getattr(args, "enqueue", False):
+        job_mod = __import__("acc_jobs")
+        payload = {
+            "agent": args.agent, "prompt": args.prompt, "cwd": args.cwd, "model": args.model,
+            "timeout": args.timeout, "allow": list(allow), "resume_session": args.resume_session,
+            "install_dir": args.install_dir, "cli": args.cli, "event_log": args.event_log,
+            "require_grant": not args.no_grant,
+        }
+        job = job_mod.submit_job(conn, args.agent, "control.acp", payload,
+                                 key=getattr(args, "idempotency_key", None))
+        if args.format == "json":
+            print(json.dumps(job, ensure_ascii=False, indent=2))
+        else:
+            suffix = "（幂等命中，未重复创建）" if job.get("deduplicated") else ""
+            print(f"已入队 {job['id']} [{job['state']}] control.acp → {args.agent}{suffix}")
+            print("  执行: acc job run   （或 acc job run --id " + job["id"] + "）")
+        raise SystemExit(0)
     channel = resolve_channel(args.agent, install_dir=args.install_dir, conn=conn,
                               cli_path=getattr(args, "cli", None))
     if not args.dry_run and not channel.get("executable") and not channel.get("script"):
         kernel.die(f"{args.agent} 没有可用的 ACP 入口：{channel.get('probe_error') or channel.get('reason')}")
     result = run_acp(channel, prompt=args.prompt, cwd=args.cwd, model=args.model,
                      timeout=args.timeout, allow=allow, resume_session=args.resume_session,
-                     dry_run=args.dry_run, event_log=args.event_log)
+                     dry_run=args.dry_run, event_log=args.event_log, conn=conn,
+                     require_grant=not args.no_grant)
     if not args.dry_run:
         _record_acp_turn(conn, channel, result, session=args.session)
         if result["ok"]:
@@ -966,29 +1095,16 @@ def cmd_control_acp(args) -> None:
         payload = dict(result)
         if not args.events:
             payload.pop("events", None)
+            payload.pop("scope_denials", None)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        status = "OK" if result["ok"] else f"失败({result['failure_reason']})"
-        print(f"{args.agent} -> ACP {status}  {result['duration_ms']}ms  session={result['session_id']}")
-        print(f"  argv: {' '.join(result['argv'])}")
-        print(f"  allow: {','.join(result['allow'])}")
-        if result["detail"]:
-            print(f"  detail: {result['detail']}")
-        if result["tools"]:
-            print("  工具调用:")
-            for tool in result["tools"]:
-                print(f"    - {tool.get('title') or tool.get('id')} [{tool.get('status')}]")
-        if result["permissions"]:
-            denied = [p for p in result["permissions"] if not p.get("allowed")]
-            print(f"  授权决定 {len(result['permissions'])} 次，拒绝 {len(denied)} 次")
-        if result["text"]:
-            print("  回复:")
-            print("    " + result["text"].replace("\n", "\n    ")[:2000])
+        _print_acp_result(args.agent, result)
     raise SystemExit(0 if result["ok"] or args.dry_run else 1)
 
 
 def _record_acp_turn(conn: sqlite3.Connection, channel: dict, result: dict,
                      *, session: str | None = None) -> None:
+    grant = result.get("grant") or {}
     payload = {
         "agent_id": channel["agent_id"], "transport": "acp", "ok": result["ok"],
         "failure_reason": result["failure_reason"], "detail": result["detail"],
@@ -996,6 +1112,9 @@ def _record_acp_turn(conn: sqlite3.Connection, channel: dict, result: dict,
         "allow": result["allow"], "session_id": result["session_id"],
         "stop_reason": result["stop_reason"], "tools": result["tools"],
         "permissions": result["permissions"], "cwd": result.get("cwd"),
+        "grant_id": grant.get("id"), "grant_bypassed": bool(result.get("grant_bypassed")),
+        "scope": result.get("scope") or {},
+        "scope_denials": result.get("scope_denials") or [],
         "reply_excerpt": (result["text"] or "")[:1000],
     }
     key = f"acp:{channel['agent_id']}:{result['session_id'] or '-'}:{int(time.time() * 1000)}"
@@ -1594,6 +1713,8 @@ def add_parser(sub) -> None:
     x.add_argument("--model", default=None, help="ACP session/new 的模型 id")
     x.add_argument("--allow", default="read,search",
                    help="放行的工具类别，逗号分隔：read,search,think,fetch,edit,execute,other（默认只读）")
+    x.add_argument("--no-grant", action="store_true",
+                   help="绕过 consent_grants 的 control.acp 授权门禁（仅调试；默认必须命中授权）")
     x.add_argument("--resume-session", default=None, help="ACP 原生 sessionId，走 session/load 恢复")
     x.add_argument("--session", default=None, help="记录事件用的 ACC Session ID")
     x.add_argument("--install-dir", default=None)
@@ -1601,7 +1722,10 @@ def add_parser(sub) -> None:
     x.add_argument("--timeout", type=float, default=600.0)
     x.add_argument("--event-log", default=None, help="把 ACP 事件流按 JSONL 追加写入该文件")
     x.add_argument("--events", action="store_true", help="--format json 时包含完整事件流")
-    x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--dry-run", action="store_true", help="只打印入口/授权预览，不扣减、不执行")
+    x.add_argument("--enqueue", action="store_true",
+                   help="v1.22：不执行，落成 control.acp job 入队（配 --idempotency-key 幂等；用 acc job run 执行）")
+    x.add_argument("--idempotency-key", default=None, help="v1.22：入队幂等 key")
     x.add_argument("--format", default="text", choices=["text", "json"])
     x.set_defaults(func=cmd_control_acp)
 

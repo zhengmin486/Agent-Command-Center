@@ -520,6 +520,17 @@
 - 边界：ACP 客户端目前只支持文本 prompt（图片/音频按协议声明 `false`）；终端输出截断到 30k 字符；权限策略是类别白名单，未接 `consent_grants` 的作用域校验，也未做“同一 toolCall 多次询问”的缓存；`jobs` 队列尚未内置 `control.acp` kind。
 - 验证：`prototype/test_acc_v21_acp.py` 8 例通过（合成 ACP Agent，覆盖握手、拒绝、放行+终端执行、resume、缺二进制、规格 argv、allow 解析）；与 `test_acc_v18_external_cli`、`test_acc_v15_control_verify` 合计 30 例通过。真实调用：`acc control acp --agent workbuddy-ai --prompt 读取 hello.txt --allow read,search` 返回 `workbuddy-ai-direct-ok`（2.1s，1 次 read_file）；`--allow read,search,edit,execute` 在 `E:\tmp\acc-acp-demo` 写出 `fizzbuzz.py` 并执行 `python fizzbuzz.py`，回贴 1–15 输出（2.8s，write_file + bash 各一次，拒绝 0 次）。
 
+### DEC-055：ACP 执行接入 consent_grants 授权，control.acp 进入持久任务队列（v1.22）
+- 状态：Accepted（2026-12-25，用户“可以”批准 v1.21 收尾时提出的两项后续）
+- 背景：v1.21 的 `acc control acp` 只有 `--allow` 类别白名单，任何人只要能在同一台机器上调 CLI 就能让外部 Agent 改文件/跑命令，ACC 的 `consent_grants` 作用域授权体系没管到这条执行通道；同时 `jobs` 只内置 `control.send`，长耗时的 ACP 调用无法排队/重试。
+- 决定：
+  1. **默认必须命中 `control.acp` 授权**：`run_acp` 在 spawn Agent 之前先调 `acc_grants.check_grant(agent, "control.acp", workspace=abspath(cwd), enforce_paths=False)`；未命中返回 `failure_reason=grant_denied` 并给出 `acc grant add` 提示，**不启动 Agent 进程**。命中后扣减一次（`max_runs`），`--dry-run` 只预览不扣减；`--no-grant` 可显式绕过并记 `grant_bypassed=true`（仅调试）。
+  2. **授权路径边界下沉到逐工具调用**：`check_grant` 增加 `enforce_paths=True` 开关（默认行为不变）；ACP 门禁以“工作区级”匹配（不因 allowed_paths 收窄到子目录而无法启动），匹配到的 `allowed_paths` / `denied_paths` 作为 `scope` 传给 `acc_acp`：`session/request_permission` 按 `toolCall.rawInput.path` 判定，`fs/read_text_file`/`fs/write_text_file`/`terminal/create` 在客户端侧再校验一次（未授权类别直接报错，不落盘/不执行）；`fs.write` 还要求 `edit` 在 allow 里、`fs.read` 要求 `read`、终端要求 `execute`。路径受限时拿不到路径的 `edit` 记 `path_required` 拒绝；`execute` 的 rawInput 只有 command，按 `terminal/create` 的 cwd 兜底（命令自身可触达范围超出 cwd 是已知边界，见 ADAPTER_MATRIX）。
+  3. **`control.acp` 成为 jobs 内置 kind**：`acc control acp --enqueue [--idempotency-key]` 把一轮 ACP 调用落成 job；`acc job run [ID]` 执行 `control.acp`（`_run_control_acp_job`），执行前按 `timeout+120s` 续租避免长任务被误判过期，结束后 `processed/failed` + `result` 写回，失败可 `acc job retry` 重试。授权门禁与事件记录（`control.acp_turn_*`）与 CLI 路径共用 `run_acp` / `_record_acp_turn`。
+  4. **事件与输出可审计**：events payload 增加 `grant_id`、`grant_bypassed`、`scope`、`scope_denials`；文本输出显示命中的授权、剩余次数、路径边界与“路径边界拒绝 N 次”。
+- 边界：`max_spend_usd` 不适用（ACP 轮次无已知成本，cost 记 0）；`execute` 命令内部对 deny/allow 路径的读写无法静态拦截，需要更强隔离时应不给 `execute` 或走沙箱；两次授权检查（consume=False 预检 → consume=True 扣减）在同一进程内完成，极端并发下第二次失败会返回 grant_denied 而不是部分执行。
+- 验证：新增 `prototype/test_acc_v22_acp_grant_jobs.py` 18 例（无授权拒绝且不 spawn、工作区不匹配、扣减与耗尽、allowed/denied 路径读写拒绝与放行、无路径 edit 拒绝、execute 的 cwd 越界拒绝/界内放行、绕过标记、dry-run 不扣减、control.* 通配、enforce_paths 默认语义不变、job 提交→processed、缺授权失败→retry→成功、CLI `--enqueue` + `job run`、未知 kind）；`test_acc_control`、`test_acc_v15_control_verify`、`test_acc_v18_external_cli`、`test_acc_v19_control_plane`、`test_acc_v20_claims`、`test_acc_v21_acp` 合计 82 例通过。真实调用（workbuddy-ai，GR-1：workspace `E:\tmp\acc-acp-demo`，allow `allowed`，deny `secret`，max_runs 4）：无授权时 `grant_denied` 0ms；授权内写 `allowed/hello.txt` 成功并读回（3.1s，剩余 3 次）；写 `blocked/bad.txt` 被拒（授权决定 1 次拒绝 1 次，路径边界拒绝 1 次，文件未生成）；`control acp --enqueue` → `JOB-1` → `job run` → processed，写出 `allowed/job.txt`，剩余 1 次。
+
 ## Proposed / Open
 
 ### DEC-007：候选技术栈

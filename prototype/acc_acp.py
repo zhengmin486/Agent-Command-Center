@@ -49,6 +49,29 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _is_under(child: Path, root: Path) -> bool:
+    try:
+        child.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _tool_path(tool_call: dict) -> str | None:
+    """从 session/request_permission 的 toolCall 里取目标路径（rawInput.path 等）。"""
+    raw = tool_call.get("rawInput")
+    if isinstance(raw, dict):
+        for key in ("path", "file_path", "filePath", "target_file", "file",
+                    "directory", "dir", "cwd"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    for loc in tool_call.get("locations") or []:
+        if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
+            return loc["path"].strip()
+    return None
+
+
 class _Terminal:
     """一个由客户端托管的终端：Agent 让客户端跑的命令都落在这里。"""
 
@@ -138,13 +161,19 @@ class AcpClient:
     """一条 ACP 会话的客户端：spawn Agent 子进程，收发 JSON-RPC，托管工具副作用。"""
 
     def __init__(self, argv: list[str], *, cwd: str | None = None, env: dict | None = None,
-                 on_event=None, allow: tuple[str, ...] = DEFAULT_ALLOW, debug: bool = False):
+                 on_event=None, allow: tuple[str, ...] = DEFAULT_ALLOW, debug: bool = False,
+                 scope: dict | None = None):
         self.argv = [str(a) for a in argv]
         self.cwd = cwd or os.getcwd()
         self.env = dict(env or {})
         self.on_event = on_event
         self.allow = tuple(a for a in allow if a)
         self.debug = debug
+        # scope 来自 consent_grants：allowed_paths / denied_paths 约束工具可触达的路径
+        scope = scope or {}
+        self.allowed_paths = [Path(p).expanduser().resolve() for p in (scope.get("allowed_paths") or [])]
+        self.denied_paths = [Path(p).expanduser().resolve() for p in (scope.get("denied_paths") or [])]
+        self.scope_active = bool(self.allowed_paths or self.denied_paths)
         self.events: list[dict] = []
         self.permissions: list[dict] = []
         self.terminals: dict[str, _Terminal] = {}
@@ -408,11 +437,43 @@ class AcpClient:
             return
         self._fail(req_id, -32601, f"ACC 未实现该客户端方法: {method}")
 
+    def _scope_check(self, raw_path: str) -> tuple[bool, str]:
+        """路径是否在授权边界内：denied 优先，其次 allowed（为空表示不限）。"""
+        if not self.scope_active:
+            return True, ""
+        try:
+            target = self._inside_workspace(raw_path)
+        except (OSError, ValueError):
+            return False, "path_unresolvable"
+        for denied in self.denied_paths:
+            if _is_under(target, denied):
+                return False, "path_denied"
+        if self.allowed_paths and not any(_is_under(target, allowed) for allowed in self.allowed_paths):
+            return False, "path_not_allowed"
+        return True, ""
+
+    def _deny_scope(self, what: str, target: str, reason: str) -> None:
+        self.events.append({"kind": "scope_denied", "what": what, "target": str(target),
+                            "reason": reason, "ts": _now_ms()})
+
     def _permission_outcome(self, params: dict) -> dict:
         tool_call = params.get("toolCall") or {}
         kind = str(tool_call.get("kind") or "other").lower()
+        path = _tool_path(tool_call)
         options = params.get("options") or []
         allowed = kind in self.allow
+        reason = "" if allowed else "kind_not_allowed"
+        if allowed and self.scope_active:
+            if path:
+                ok, why = self._scope_check(path)
+                if not ok:
+                    allowed, reason = False, why
+            elif kind == "edit":
+                # edit 带路径才校验得了边界；拿不到路径就按未授权处理
+                allowed, reason = False, "path_required"
+            # execute：rawInput 只有 command，命令的实际触达范围由 terminal/create 的 cwd 校验兜底
+        if not allowed and reason and reason not in ("kind_not_allowed",):
+            self._deny_scope("permission:" + kind, path or "", reason)
         want = "allow" if allowed else "reject"
         chosen = None
         for option in options:
@@ -426,7 +487,9 @@ class AcpClient:
             "tool_call_id": tool_call.get("toolCallId"),
             "title": tool_call.get("title"),
             "kind": kind,
+            "path": path,
             "allowed": allowed,
+            "reason": reason or None,
             "option_id": (chosen or {}).get("optionId"),
             "ts": _now_ms(),
         }
@@ -445,6 +508,10 @@ class AcpClient:
             # 双保险：即使 Agent 跳过了权限询问，也不在未授权类别下执行命令
             raise AcpError("本次运行未授权执行命令类别（allow 里没有 execute）")
         cwd = params.get("cwd") or self.cwd
+        ok, why = self._scope_check(cwd)
+        if not ok:
+            self._deny_scope("terminal", str(cwd), why)
+            raise AcpError(f"授权边界拒绝终端执行（{why}）：cwd={cwd}")
         env = os.environ.copy()
         env.update(self.env)
         terminal_id = f"acc-t{len(self.terminals) + 1}-{uuid.uuid4().hex[:6]}"
@@ -461,7 +528,14 @@ class AcpClient:
         return target.resolve()
 
     def _read_text(self, params: dict) -> str:
-        path = self._inside_workspace(str(params.get("path") or ""))
+        if "read" not in self.allow and "other" not in self.allow:
+            raise AcpError("本次运行未授权读取文件（allow 里没有 read）")
+        raw = str(params.get("path") or "")
+        ok, why = self._scope_check(raw)
+        if not ok:
+            self._deny_scope("fs.read", raw, why)
+            raise AcpError(f"授权边界拒绝读取（{why}）：{raw}")
+        path = self._inside_workspace(raw)
         text = path.read_text(encoding="utf-8", errors="replace")
         line = params.get("line")
         limit = params.get("limit")
@@ -473,7 +547,14 @@ class AcpClient:
         return text
 
     def _write_text(self, params: dict) -> None:
-        path = self._inside_workspace(str(params.get("path") or ""))
+        if "edit" not in self.allow and "other" not in self.allow:
+            raise AcpError("本次运行未授权写文件（allow 里没有 edit）")
+        raw = str(params.get("path") or "")
+        ok, why = self._scope_check(raw)
+        if not ok:
+            self._deny_scope("fs.write", raw, why)
+            raise AcpError(f"授权边界拒绝写入（{why}）：{raw}")
+        path = self._inside_workspace(raw)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(params.get("content") or ""), encoding="utf-8")
 
@@ -531,19 +612,21 @@ def run_turn(argv: list[str], prompt: str, *, cwd: str | None = None, model: str
              timeout: float = 600.0, allow: tuple[str, ...] = DEFAULT_ALLOW,
              env: dict | None = None, session_id: str | None = None,
              resume: bool = False, additional_directories: list[str] | None = None,
-             on_event=None, debug: bool = False) -> dict:
+             on_event=None, debug: bool = False, scope: dict | None = None) -> dict:
     """跑一轮 ACP：新建（或恢复）会话 → 发指令 → 收文本/工具痕迹 → 关进程。
 
     allow 决定 edit（改文件）/ execute（跑命令）是否放行；默认只读。
+    scope（来自 consent_grants）进一步把工具可触达路径限制在 allowed_paths / denied_paths 内。
     """
     started = time.time()
     result = {
         "ok": False, "text": "", "thought": "", "tools": [], "permissions": [],
-        "events": [], "stop_reason": None, "session_id": session_id, "agent_info": {},
+        "scope_denials": [], "events": [], "stop_reason": None, "session_id": session_id, "agent_info": {},
         "argv": [str(a) for a in argv], "cwd": cwd, "model": model, "allow": list(allow),
-        "duration_ms": 0, "failure_reason": None, "detail": None,
+        "scope": dict(scope or {}), "duration_ms": 0, "failure_reason": None, "detail": None,
     }
-    client = AcpClient(argv, cwd=cwd, env=env, on_event=on_event, allow=allow, debug=debug)
+    client = AcpClient(argv, cwd=cwd, env=env, on_event=on_event, allow=allow, debug=debug,
+                       scope=scope)
     try:
         init = client.start()
         result["agent_info"] = (init or {}).get("agentInfo") or {}
@@ -570,6 +653,7 @@ def run_turn(argv: list[str], prompt: str, *, cwd: str | None = None, model: str
                         tool["status"] = event.get("status") or tool["status"]
         result["tools"] = tools
         result["permissions"] = client.permissions
+        result["scope_denials"] = [e for e in client.events if e.get("kind") == "scope_denied"]
         result["events"] = client.events
         result["ok"] = result["stop_reason"] == "end_turn"
         if not result["ok"]:
