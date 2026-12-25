@@ -32,6 +32,8 @@ import time
 import uuid
 from pathlib import Path
 
+from acc_contracts import select_permission_option
+
 PROTOCOL_VERSION = 1
 
 # 工具类别（ACP toolCall.kind）→ 是否默认放行
@@ -474,15 +476,10 @@ class AcpClient:
             # execute：rawInput 只有 command，命令的实际触达范围由 terminal/create 的 cwd 校验兜底
         if not allowed and reason and reason not in ("kind_not_allowed",):
             self._deny_scope("permission:" + kind, path or "", reason)
-        want = "allow" if allowed else "reject"
-        chosen = None
-        for option in options:
-            option_kind = str(option.get("kind") or "").lower()
-            if option_kind.startswith(want):
-                chosen = option
-                break
-        if chosen is None and options:
-            chosen = options[0] if allowed else options[-1]
+        chosen = select_permission_option(options, allowed=allowed, fail_closed=True)
+        if chosen is None and allowed:
+            allowed, reason = False, "option_unmatched"
+            self._deny_scope("permission:" + kind, path or "", reason)
         decision = {
             "tool_call_id": tool_call.get("toolCallId"),
             "title": tool_call.get("title"),

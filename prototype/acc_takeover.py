@@ -20,6 +20,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import acc as kernel
+from acc_contracts import ApprovalStatus, resolve_prior_approval
 
 ACTION = "takeover.execute"
 DEFAULT_TTL_MINUTES = 30
@@ -94,17 +95,26 @@ def request_takeover(conn, handoff_id: str, *, risk: str = "medium", ttl_minutes
             (ACTION, scope, payload_text),
         ).fetchone()
         if latest is not None:
-            if latest["status"] == "pending" and kernel._approval_expired(latest):
+            raw_status = latest["status"]
+            try:
+                contract_status = ApprovalStatus(raw_status)
+            except ValueError:
+                contract_status = ApprovalStatus.DENIED
+            now_utc = datetime.now(timezone.utc)
+            is_expired = kernel._approval_expired(latest)
+            exp_utc = (now_utc - timedelta(seconds=1)) if is_expired else (now_utc + timedelta(seconds=1))
+            prior_action = resolve_prior_approval(contract_status, expires_at=exp_utc, now=now_utc)
+            if prior_action == "skip_expired":
                 # 未决定的审批已过期：不自动重试（等待用户/人工重新发起）。
                 return _approval_result(latest, "skipped", {"reason": "prior_expired"})
-            if latest["status"] == "approved" and kernel._approval_expired(latest):
+            if prior_action == "request_new":
                 # 用户批准后未在有效期内执行：已批准审批已失效，不能复用“死审批”，
                 # 允许继续走下面流程重新发起一次 pending 审批（不自动批准）。
                 latest = None
-            elif latest["status"] in ("pending", "approved"):
+            elif prior_action == "reuse":
                 return _approval_result(latest, "reused")
             else:
-                return _approval_result(latest, "skipped", {"reason": f"prior_{latest['status']}"})
+                return _approval_result(latest, "skipped", {"reason": f"prior_{raw_status}"})
     existing = conn.execute(
         "SELECT * FROM approvals WHERE work_id=? AND agent_id=? AND action=? AND scope=?"
         " AND payload=? AND status='pending' ORDER BY id",
