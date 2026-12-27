@@ -29,6 +29,7 @@ ACC 具有**双重身份**（DEC-010）：
 
 > 注：`trials/` 下的实测/试运行报告、运行库与截图仅保存在本地，不随公开仓库分发；正文中出现的 `trials/...` 路径均指本地试验记录。
 
+- [外部工具链协调：magpie / CC-Switch / DSH Go 与 ACC（安装现状、职责边界、端口与 Key 的冲突规则、待拍板项）](docs/TOOLCHAIN_COORDINATION.md)
 - [原型 ACC v0.11：WorkBuddy 本地只读观察层（自动发现 + 增量游标 + 规则分类 + Attempt 联动；叠加 v0.10 本地 OAuth MCP、v0.9 真实对象验证）](prototype/README.md)
 - v0.11 WorkBuddy 本地观察层试验报告（只读 SQLite/JSONL、零 LLM 调用、事件幂等、stale 不自动接管）
 - [v0.10 本地 OAuth 2.1 + 远程 MCP 接入说明（内置 AS/RS、CIMD 优先 + DCR 兜底、配对码 + 聊天批准、12 个只读工具、本地启动/边界，以及 ChatGPT Secure MCP Tunnel 试点）](docs/MCP_OAUTH.md)
